@@ -55,58 +55,11 @@ func (w *ProcStateWatcher) Observe(root *fsutil.Root, hostID string, now time.Ti
 		seen[key] = true
 		old, had := w.prev[key]
 		w.prev[key] = st
-		if !had {
-			// 首次观察：只对"当前就存在可执行匿名映射"立即告警，其余作为基线。
-			if len(st.AnonExec) > 0 {
-				out = append(out, selfEvent("BEH-024", st, hostID, now,
-					"服务进程存在可执行匿名内存映射（疑似内存马/无文件加载）",
-					"可执行匿名映射: "+strings.Join(st.AnonExec, ", "), "T1027"))
-			}
-			continue
+		var oldState *model.ProcState
+		if had {
+			oldState = old
 		}
-		if old.UID != st.UID || old.EUID != st.EUID || old.CapEff != st.CapEff {
-			out = append(out, selfEvent("BEH-025", st, hostID, now,
-				"服务进程身份/权限运行期发生变化",
-				fmt.Sprintf("uid %d→%d, euid %d→%d, capEff %s→%s", old.UID, st.UID, old.EUID, st.EUID, old.CapEff, st.CapEff), "T1068"))
-		}
-		prevMaps := toSet(old.MappedFiles)
-		for _, m := range st.MappedFiles {
-			if prevMaps[m] || !isSuspiciousLibPath(m) {
-				continue
-			}
-			if isDBServer(st.Comm) && isDBPluginPath(m) {
-				out = append(out, selfEvent("BEH-026", st, hostID, now,
-					"数据库/缓存进程加载异常模块（UDF/插件/模块）",
-					"新增加载模块: "+m, "T1505"))
-			} else {
-				out = append(out, selfEvent("BEH-023", st, hostID, now,
-					"服务进程加载异常动态库/模块",
-					"新增动态库: "+m, "T1574"))
-			}
-		}
-		prevAnon := toSet(old.AnonExec)
-		var newAnon []string
-		for _, a := range st.AnonExec {
-			if !prevAnon[a] {
-				newAnon = append(newAnon, a)
-			}
-		}
-		if len(newAnon) > 0 {
-			out = append(out, selfEvent("BEH-024", st, hostID, now,
-				"服务进程新增可执行匿名内存映射（疑似内存马/无文件加载）",
-				"新增可执行匿名映射: "+strings.Join(newAnon, ", "), "T1027"))
-		}
-		prevOpen := toSet(old.OpenWrite)
-		for _, f := range st.OpenWrite {
-			if prevOpen[f] {
-				continue
-			}
-			if classifyPath(f) != "" {
-				out = append(out, selfEvent("BEH-021", st, hostID, now,
-					"服务进程写模式打开敏感文件",
-					"以写模式打开: "+f, "T1098"))
-			}
-		}
+		out = append(out, evaluateProcState(st, oldState, !had, hostID, now)...)
 	}
 	// 清理已退出进程的基线。
 	for key := range w.prev {
@@ -115,6 +68,100 @@ func (w *ProcStateWatcher) Observe(root *fsutil.Root, hostID string, now time.Ti
 		}
 	}
 	return out
+}
+
+// evaluateProcState 对比服务进程状态并产出事件。
+// first=true 表示首次观察：不再无条件信任为基线——敏感目录下的 .so/插件、写模式打开敏感文件、
+// 可执行匿名映射（非 JIT 运行时）在首次观察时同样告警，避免"先注入后启动 Agent"的盲区。
+func evaluateProcState(st *model.ProcState, old *model.ProcState, first bool, hostID string, now time.Time) []model.BehaviorEvent {
+	var out []model.BehaviorEvent
+	var prevMaps, prevAnon, prevOpen map[string]bool
+	if old != nil {
+		prevMaps = toSet(old.MappedFiles)
+		prevAnon = toSet(old.AnonExec)
+		prevOpen = toSet(old.OpenWrite)
+	}
+	suffix := ""
+	if first {
+		suffix = "（首次观察即发现可疑状态，非运行期新增）"
+	}
+	if !first && (old.UID != st.UID || old.EUID != st.EUID || old.CapEff != st.CapEff) {
+		out = append(out, selfEvent("BEH-025", st, hostID, now,
+			"服务进程身份/权限运行期发生变化",
+			fmt.Sprintf("uid %d→%d, euid %d→%d, capEff %s→%s", old.UID, st.UID, old.EUID, st.EUID, old.CapEff, st.CapEff), "T1068"))
+	}
+	jit := isJITRuntime(st.Comm, st.Exe)
+	for _, m := range st.MappedFiles {
+		if prevMaps[m] || !isSuspiciousLibPath(m) {
+			continue
+		}
+		if isDBServer(st.Comm) && isDBPluginPath(m) {
+			out = append(out, selfEvent("BEH-026", st, hostID, now,
+				"数据库/缓存进程加载异常模块（UDF/插件/模块）",
+				"新增加载模块: "+m+suffix, "T1505"))
+		} else {
+			out = append(out, selfEvent("BEH-023", st, hostID, now,
+				"服务进程加载异常动态库/模块",
+				"新增动态库: "+m+suffix, "T1574"))
+		}
+	}
+	var newAnon []string
+	for _, a := range st.AnonExec {
+		if prevAnon[a] {
+			continue
+		}
+		// Java/V8/PHP 等 JIT 运行时存在合法的匿名可执行内存；仅对 memfd 特征或非 JIT 进程告警。
+		if isMemfdMapping(a) || !jit {
+			newAnon = append(newAnon, a)
+		}
+	}
+	if len(newAnon) > 0 {
+		out = append(out, selfEvent("BEH-024", st, hostID, now,
+			"服务进程新增可执行匿名内存映射（疑似内存马/无文件加载）",
+			"新增可执行匿名映射: "+strings.Join(newAnon, ", ")+suffix, "T1027"))
+	}
+	for _, f := range st.OpenWrite {
+		if prevOpen[f] || classifyPath(f) == "" {
+			continue
+		}
+		out = append(out, selfEvent("BEH-021", st, hostID, now,
+			"服务进程写模式打开敏感文件",
+			"以写模式打开: "+f+suffix, "T1098"))
+	}
+	return out
+}
+
+// jitRuntimes 合法使用匿名可执行内存（JIT）的运行时进程名。
+var jitRuntimes = map[string]bool{
+	"java": true, "javaw": true, "node": true, "nodejs": true, "dotnet": true, "mono": true,
+	"v8": true, "d8": true, "chromium": true, "chrome": true, "electron": true,
+	"php": true, "php-fpm": true, "luajit": true, "pypy": true, "pypy3": true,
+	"ruby": true, "deno": true, "bun": true, "beam.smp": true, "julia": true,
+}
+
+// isJITRuntime 判断进程是否为 JIT 运行时（Java/V8/PHP/Ruby 等）。
+func isJITRuntime(comm, exe string) bool {
+	c := normalizeComm(comm)
+	if jitRuntimes[c] {
+		return true
+	}
+	// php8.x / php-fpm8.x / java 路径等前缀匹配
+	for _, p := range []string{"php", "java", "node", "pypy"} {
+		if strings.HasPrefix(c, p) {
+			return true
+		}
+	}
+	l := strings.ToLower(exe)
+	for _, kw := range []string{"/jvm/", "/java", "/node", "/php", "/dotnet", "/luajit", "/pypy"} {
+		if strings.Contains(l, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func isMemfdMapping(s string) bool {
+	return strings.Contains(strings.ToLower(s), "memfd:")
 }
 
 func selfEvent(rule string, st *model.ProcState, hostID string, now time.Time, title, detail, mitre string) model.BehaviorEvent {

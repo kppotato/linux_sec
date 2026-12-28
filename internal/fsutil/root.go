@@ -181,7 +181,7 @@ func (r *Root) Glob(pattern string) []string {
 
 // WalkOptions 目录遍历选项。
 type WalkOptions struct {
-	MaxDepth   int    // 最大深度，0 表示不限
+	MaxDepth   int      // 最大深度，0 表示不限
 	SkipDirs   []string // 逻辑路径前缀，命中则跳过
 	SkipHidden bool
 	FollowLink bool

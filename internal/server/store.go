@@ -16,12 +16,12 @@ import (
 
 // Store 基于文件的报告存储（零外部依赖，单进程安全）。
 type Store struct {
-	mu       sync.RWMutex
-	dir      string
-	agents   map[string]*model.AgentInfo
-	index    []model.ReportIndex
-	maxKeep  int
-	online   time.Duration
+	mu      sync.RWMutex
+	dir     string
+	agents  map[string]*model.AgentInfo
+	index   []model.ReportIndex
+	maxKeep int
+	online  time.Duration
 }
 
 // NewStore 打开/初始化数据目录。

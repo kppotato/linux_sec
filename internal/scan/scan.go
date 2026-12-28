@@ -18,11 +18,11 @@ const Version = "1.0.0"
 
 // Options 巡检运行参数。
 type Options struct {
-	Root  *fsutil.Root
-	Cfg   *config.Config
-	Only  []string // 仅运行指定检查项
-	Skip  []string // 跳过指定检查项
-	Now   time.Time
+	Root *fsutil.Root
+	Cfg  *config.Config
+	Only []string // 仅运行指定检查项
+	Skip []string // 跳过指定检查项
+	Now  time.Time
 }
 
 // Select 判断检查项是否被选中。

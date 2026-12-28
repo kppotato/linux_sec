@@ -3,8 +3,11 @@ package behavior
 import (
 	"fmt"
 	"net"
+	"os"
+	"strconv"
 	"strings"
 
+	"mtime.com/linux_Sentinel_Sec/internal/fsutil"
 	"mtime.com/linux_Sentinel_Sec/internal/model"
 )
 
@@ -34,7 +37,10 @@ func isLoopbackOrEmpty(ip string) bool {
 
 // EvaluateNetEvent 对一条网络连接事件套用规则，返回行为事件（0 或 1 条）。
 func EvaluateNetEvent(ev model.NetEvent, hostID string) []model.BehaviorEvent {
-	if !ev.Success || ev.Direction != "outbound" || ev.RemoteIP == "" || ev.RemotePort <= 0 {
+	if ev.Direction != "outbound" || ev.RemoteIP == "" || ev.RemotePort <= 0 {
+		return nil
+	}
+	if !ev.Success || ev.State == "failed" {
 		return nil
 	}
 	if isLoopbackOrEmpty(ev.RemoteIP) {
@@ -71,6 +77,9 @@ func EvaluateNetEvent(ev model.NetEvent, hostID string) []model.BehaviorEvent {
 		Network:   []model.NetEvent{ev},
 		Source:    ev.Source,
 	}
+	if ev.EventID != "" {
+		e.EventID = ev.EventID
+	}
 	e.Evidence = append(e.Evidence, model.Evidence{Kind: "socket", Value: ev.Proto + " -> " + remote})
 	if ev.Exe != "" {
 		e.Evidence = append(e.Evidence, model.Evidence{Kind: "exe", Value: ev.Exe})
@@ -99,3 +108,39 @@ func EvaluateFileEvents(events []model.FileEvent, hostID string) []model.Behavio
 
 // 避免 strings 未使用（保留给后续规则扩展）。
 var _ = strings.ToLower
+
+// ResolveNetProto 通过 /proc/<pid>/fd/<fd> 反查 socket inode，在 /proc/<pid>/net/{tcp,tcp6,udp,udp6}
+// 中确定真实协议（audit 的 connect/accept/bind 记录不直接携带 socket 类型）。
+// 进程已退出或无法读取时保持解析器给出的默认协议（tcp/tcp6）。
+func ResolveNetProto(root *fsutil.Root, ev *model.NetEvent) {
+	if root == nil || ev == nil || ev.FD <= 0 || ev.Proc.PID <= 0 {
+		return
+	}
+	base := "/proc/" + strconv.Itoa(ev.Proc.PID)
+	link, err := os.Readlink(root.Path(base + "/fd/" + strconv.Itoa(ev.FD)))
+	if err != nil {
+		return
+	}
+	if !strings.HasPrefix(link, "socket:[") || !strings.HasSuffix(link, "]") {
+		return
+	}
+	inode := strings.TrimSuffix(strings.TrimPrefix(link, "socket:["), "]")
+	for _, f := range []struct{ path, proto string }{
+		{"/net/tcp", "tcp"}, {"/net/tcp6", "tcp6"}, {"/net/udp", "udp"}, {"/net/udp6", "udp6"},
+	} {
+		lines, err := root.ReadLines(base + f.path)
+		if err != nil {
+			continue
+		}
+		for i, line := range lines {
+			if i == 0 {
+				continue
+			}
+			fields := strings.Fields(line)
+			if len(fields) >= 10 && fields[9] == inode {
+				ev.Proto = f.proto
+				return
+			}
+		}
+	}
+}

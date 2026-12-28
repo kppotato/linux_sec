@@ -92,16 +92,16 @@ type CheckStat struct {
 
 // Meta 报告元信息。
 type Meta struct {
-	Tool       string    `json:"tool"`
-	Version    string    `json:"version"`
-	Root       string    `json:"root"`
-	Hostname   string    `json:"hostname"`
-	OS         string    `json:"os,omitempty"`
-	Kernel     string    `json:"kernel,omitempty"`
-	StartedAt  time.Time `json:"started_at"`
-	FinishedAt time.Time `json:"finished_at"`
+	Tool       string        `json:"tool"`
+	Version    string        `json:"version"`
+	Root       string        `json:"root"`
+	Hostname   string        `json:"hostname"`
+	OS         string        `json:"os,omitempty"`
+	Kernel     string        `json:"kernel,omitempty"`
+	StartedAt  time.Time     `json:"started_at"`
+	FinishedAt time.Time     `json:"finished_at"`
 	Duration   time.Duration `json:"duration_ns"`
-	RecentDays int       `json:"recent_days"`
+	RecentDays int           `json:"recent_days"`
 }
 
 // Summary 各等级数量汇总。
@@ -116,12 +116,12 @@ type Summary struct {
 
 // Report 一次完整巡检的结果。
 type Report struct {
-	Meta     Meta       `json:"meta"`
-	Summary  Summary    `json:"summary"`
-	Score    int        `json:"score"`
-	Grade    string     `json:"grade"`
+	Meta     Meta        `json:"meta"`
+	Summary  Summary     `json:"summary"`
+	Score    int         `json:"score"`
+	Grade    string      `json:"grade"`
 	Stats    []CheckStat `json:"stats"`
-	Findings []Finding  `json:"findings"`
+	Findings []Finding   `json:"findings"`
 }
 
 // Add 追加发现项。

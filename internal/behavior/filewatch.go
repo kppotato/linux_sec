@@ -179,6 +179,9 @@ func EvaluateFileEvent(ev model.FileEvent, hostID string) []model.BehaviorEvent 
 		Files:     []model.FileEvent{ev},
 		Source:    ev.Source,
 	}
+	if ev.EventID != "" {
+		e.EventID = ev.EventID
+	}
 	if ev.OldPath != "" {
 		e.Evidence = append(e.Evidence, model.Evidence{Kind: "file", Value: "rename " + ev.OldPath + " -> " + ev.Path})
 	} else {

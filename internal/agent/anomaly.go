@@ -36,26 +36,26 @@ const (
 // anomalyState Agent 本地维护的异常状态（按指纹去重）。
 // Kind: finding（静态发现项，走持续/恢复状态机） / behavior（一次性行为事件，不自动恢复）。
 type anomalyState struct {
-	Fingerprint  string             `json:"fingerprint"`
-	Kind         string             `json:"kind,omitempty"`
-	Status       string             `json:"status"` // active / resolved
-	Rule         string             `json:"rule"`
-	Check        string             `json:"check,omitempty"`
-	Severity     model.Severity     `json:"severity"`
-	Score        int                `json:"score,omitempty"`
-	Title        string             `json:"title"`
-	Target       string             `json:"target,omitempty"`
-	Detail       string             `json:"detail,omitempty"`
-	Advice       string             `json:"advice,omitempty"`
-	MITRE        string             `json:"mitre,omitempty"`
-	Chain        []model.ProcNode   `json:"chain,omitempty"`
+	Fingerprint  string              `json:"fingerprint"`
+	Kind         string              `json:"kind,omitempty"`
+	Status       string              `json:"status"` // active / resolved
+	Rule         string              `json:"rule"`
+	Check        string              `json:"check,omitempty"`
+	Severity     model.Severity      `json:"severity"`
+	Score        int                 `json:"score,omitempty"`
+	Title        string              `json:"title"`
+	Target       string              `json:"target,omitempty"`
+	Detail       string              `json:"detail,omitempty"`
+	Advice       string              `json:"advice,omitempty"`
+	MITRE        string              `json:"mitre,omitempty"`
+	Chain        []model.ProcNode    `json:"chain,omitempty"`
 	Container    *model.ContainerRef `json:"container,omitempty"`
-	FirstSeen    time.Time          `json:"first_seen"`
-	LastSeen     time.Time          `json:"last_seen"`
-	LastReported time.Time          `json:"last_reported,omitempty"`
-	ResolvedAt   time.Time          `json:"resolved_at,omitempty"`
-	Count        int                `json:"count"`
-	Misses       int                `json:"misses,omitempty"`
+	FirstSeen    time.Time           `json:"first_seen"`
+	LastSeen     time.Time           `json:"last_seen"`
+	LastReported time.Time           `json:"last_reported,omitempty"`
+	ResolvedAt   time.Time           `json:"resolved_at,omitempty"`
+	Count        int                 `json:"count"`
+	Misses       int                 `json:"misses,omitempty"`
 }
 
 // Tracker 本地异常状态机：发现项按指纹去重、连续 3 轮消失上报恢复；

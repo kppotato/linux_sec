@@ -142,6 +142,7 @@ type NetEvent struct {
 	Direction  string        `json:"direction"` // outbound / inbound / listen
 	State      string        `json:"state"`     // established / syn_sent / closed
 	Success    bool          `json:"success"`
+	FD         int           `json:"fd,omitempty"` // 进程 fd（用于反查 socket 类型 tcp/udp）
 	Container  *ContainerRef `json:"container,omitempty"`
 	Source     string        `json:"source"` // auditd / ebpf / proc-snapshot
 }
@@ -172,14 +173,15 @@ type SourceStatus struct {
 
 // CollectStatus 统一采集健康状态（随心跳上报）。
 type CollectStatus struct {
-	ProcessSource SourceStatus `json:"process_source"`
-	FileSource    SourceStatus `json:"file_source"`
-	NetworkSource SourceStatus `json:"network_source"`
-	AuditSource   SourceStatus `json:"audit_source"`
-	EBPFSource    SourceStatus `json:"ebpf_source"`
-	Degraded      bool         `json:"collect_degraded"`
-	LostEvents    int64        `json:"lost_events"`
-	LastSuccess   time.Time    `json:"last_success_time"`
+	ProcessSource    SourceStatus `json:"process_source"`
+	FileSource       SourceStatus `json:"file_source"`
+	NetworkSource    SourceStatus `json:"network_source"`
+	AuditSource      SourceStatus `json:"audit_source"`
+	EBPFSource       SourceStatus `json:"ebpf_source"`
+	Degraded         bool         `json:"collect_degraded"`
+	LostEvents       int64        `json:"lost_events"`
+	IncidentOverflow int          `json:"incident_overflow,omitempty"` // 超过本地节点上限的未关闭入侵节点数（不静默删除）
+	LastSuccess      time.Time    `json:"last_success_time"`
 }
 
 // DegradedNow 判断当前是否处于"采集不完整、无法判断"状态。
@@ -200,32 +202,32 @@ type StateChange struct {
 
 // IntrusionNode 入侵节点：一次具体入侵事件（Incident）。
 type IntrusionNode struct {
-	IncidentID     string        `json:"incident_id"`
-	CorrelationKey string        `json:"correlation_key"`
-	Fingerprint    string        `json:"fingerprint,omitempty"`
-	AgentID        string        `json:"agent_id"`
-	Hostname       string        `json:"hostname,omitempty"`
-	Container      *ContainerRef `json:"container,omitempty"`
-	State          string        `json:"state"` // open / ongoing / quiet / unknown / closed
-	Severity       Severity      `json:"severity"`
-	Score          int           `json:"score"`
-	EntryRule      string        `json:"entry_rule"`
-	EntryTitle     string        `json:"entry_title"`
-	ServiceProc    *ProcRef      `json:"service_proc,omitempty"`
-	EntryProc      *ProcRef      `json:"entry_proc,omitempty"`
-	FirstSeen      time.Time     `json:"first_seen"`
-	LastSeen       time.Time     `json:"last_seen"`
-	Count          int           `json:"count"`
-	Chain          []ProcNode    `json:"chain,omitempty"`
+	IncidentID     string          `json:"incident_id"`
+	CorrelationKey string          `json:"correlation_key"`
+	Fingerprint    string          `json:"fingerprint,omitempty"`
+	AgentID        string          `json:"agent_id"`
+	Hostname       string          `json:"hostname,omitempty"`
+	Container      *ContainerRef   `json:"container,omitempty"`
+	State          string          `json:"state"` // open / ongoing / quiet / unknown / closed
+	Severity       Severity        `json:"severity"`
+	Score          int             `json:"score"`
+	EntryRule      string          `json:"entry_rule"`
+	EntryTitle     string          `json:"entry_title"`
+	ServiceProc    *ProcRef        `json:"service_proc,omitempty"`
+	EntryProc      *ProcRef        `json:"entry_proc,omitempty"`
+	FirstSeen      time.Time       `json:"first_seen"`
+	LastSeen       time.Time       `json:"last_seen"`
+	Count          int             `json:"count"`
+	Chain          []ProcNode      `json:"chain,omitempty"`
 	Signals        []BehaviorEvent `json:"signals,omitempty"`
-	Network        []NetEvent    `json:"network,omitempty"`
-	Files          []FileEvent   `json:"files,omitempty"`
-	Evidence       []Evidence    `json:"evidence,omitempty"`
-	DataComplete   bool          `json:"data_complete"`
-	StateReason    string        `json:"state_reason,omitempty"`
-	ClosedBy       string        `json:"closed_by,omitempty"`
-	ClosedAt       time.Time     `json:"closed_at,omitempty"`
-	StateHistory   []StateChange `json:"state_history,omitempty"`
+	Network        []NetEvent      `json:"network,omitempty"`
+	Files          []FileEvent     `json:"files,omitempty"`
+	Evidence       []Evidence      `json:"evidence,omitempty"`
+	DataComplete   bool            `json:"data_complete"`
+	StateReason    string          `json:"state_reason,omitempty"`
+	ClosedBy       string          `json:"closed_by,omitempty"`
+	ClosedAt       time.Time       `json:"closed_at,omitempty"`
+	StateHistory   []StateChange   `json:"state_history,omitempty"`
 }
 
 // IncidentReport Agent 上报的入侵节点增量（POST /api/v1/agent/incident）。

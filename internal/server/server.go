@@ -275,7 +275,8 @@ func handleIncident(astore *AnomalyStore, w http.ResponseWriter, r *http.Request
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "agent_id": rep.AgentID, "accepted": accepted})
 }
 
-func handleReport(store *Store, w http.ResponseWriter, r *http.Request) {	var rep model.AgentReport
+func handleReport(store *Store, w http.ResponseWriter, r *http.Request) {
+	var rep model.AgentReport
 	if err := decodeBody(w, r, 32<<20, &rep); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json: " + err.Error()})
 		return

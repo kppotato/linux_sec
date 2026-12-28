@@ -42,3 +42,5 @@
 -a always,exit -F arch=b32 -S connect -F key=sentinel_net
 -a always,exit -F arch=b64 -S accept -F key=sentinel_net
 -a always,exit -F arch=b64 -S accept4 -F key=sentinel_net
+-a always,exit -F arch=b64 -S bind -F key=sentinel_net
+-a always,exit -F arch=b32 -S bind -F key=sentinel_net

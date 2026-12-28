@@ -1,10 +1,15 @@
 package behavior
 
 import (
+	"bytes"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -28,7 +33,6 @@ type auditEntry struct {
 	saddr   string
 	args    []string
 	argc    int
-	syscall string
 	success bool
 	pid     int
 	ppid    int
@@ -40,57 +44,125 @@ type auditEntry struct {
 	cwd     string
 }
 
-// 常见 x86_64 syscall 号到名称的映射（audit 日志里 syscall= 是数字）。
-var auditSyscallNames = map[string]string{
-	"2": "open", "257": "openat", "437": "openat2",
-	"59": "execve", "322": "execveat",
-	"42": "connect", "43": "accept", "49": "bind",
-	"87": "unlink", "263": "unlinkat",
-	"82": "rename", "264": "renameat", "265": "renameat2",
-	"90": "chmod", "91": "fchmod", "268": "fchmodat",
+// 常见 audit 架构标识（audit 记录中的 arch= 字段，十六进制小写）。
+const (
+	archX8664   = "c000003e"
+	archI386    = "40000003"
+	archAArch64 = "c00000b7"
+)
+
+// 各架构下关注的 syscall 编号 → 规范名称。
+// 说明：不同架构 syscall 编号不同，必须按 arch 查表；未知架构/编号计入 Unsupported，不静默忽略。
+var auditArchTables = map[string]map[string]string{
+	archX8664: {
+		"59": "execve", "322": "execveat",
+		"2": "open", "257": "openat", "437": "openat2",
+		"42": "connect", "43": "accept", "288": "accept4", "49": "bind",
+		"87": "unlink", "263": "unlinkat",
+		"82": "rename", "264": "renameat", "316": "renameat2",
+		"90": "chmod", "91": "fchmod", "268": "fchmodat",
+	},
+	archI386: {
+		"11": "execve", "358": "execveat",
+		"5": "open", "295": "openat", "437": "openat2",
+		"362": "connect", "361": "accept", "364": "accept4", "359": "bind",
+		"10": "unlink", "301": "unlinkat",
+		"38": "rename", "302": "renameat", "353": "renameat2",
+		"15": "chmod", "94": "fchmod", "306": "fchmodat",
+	},
+	archAArch64: {
+		"221": "execve", "281": "execveat",
+		"56": "openat", "437": "openat2",
+		"203": "connect", "202": "accept", "242": "accept4", "200": "bind",
+		"35": "unlinkat",
+		"38": "renameat", "276": "renameat2",
+		"52": "fchmod", "53": "fchmodat",
+	},
 }
 
-func auditSyscall(fields map[string]string) string {
-	s := fields["syscall"]
-	if s == "" {
-		return ""
+// knownSyscallNames 解析器支持的规范 syscall 名称集合。
+var knownSyscallNames = map[string]bool{
+	"execve": true, "execveat": true,
+	"open": true, "openat": true, "openat2": true,
+	"connect": true, "accept": true, "accept4": true, "bind": true,
+	"unlink": true, "unlinkat": true,
+	"rename": true, "renameat": true, "renameat2": true,
+	"chmod": true, "fchmod": true, "fchmodat": true,
+}
+
+// AuditStats 解析统计：未知架构/未知 syscall 等无法解析的记录数（不静默忽略）。
+type AuditStats struct {
+	Unsupported        int
+	UnsupportedSamples []string
+}
+
+// resolveAuditSyscall 按 arch 解析 syscall 名称；未知架构/编号返回 ok=false。
+func resolveAuditSyscall(e *auditEntry) (name string, ok bool) {
+	raw := strings.TrimSpace(e.fields["syscall"])
+	if raw == "" {
+		return "", false
 	}
-	if n, ok := auditSyscallNames[s]; ok {
-		return n
+	// 某些配置下 audit 直接输出名称（syscall=execve）。
+	if _, err := strconv.Atoi(raw); err != nil {
+		n := strings.ToLower(raw)
+		if knownSyscallNames[n] {
+			return n, true
+		}
+		return "", false
 	}
-	if _, err := strconv.Atoi(s); err == nil {
-		return "" // 未知 syscall 号
+	arch := strings.ToLower(strings.TrimSpace(e.fields["arch"]))
+	table, hasArch := auditArchTables[arch]
+	if !hasArch {
+		return "", false
 	}
-	return strings.ToLower(s)
+	n, ok := table[raw]
+	return n, ok
 }
 
 // ParseAuditLog 解析一段 audit.log 内容，返回执行、文件、网络三类事件。
 func ParseAuditLog(data []byte) (execs []model.ExecEvent, files []model.FileEvent, nets []model.NetEvent) {
+	execs, files, nets, _ = ParseAuditLogWithStats(data)
+	return
+}
+
+// ParseAuditLogWithStats 同 ParseAuditLog，额外返回无法解析的记录统计。
+func ParseAuditLogWithStats(data []byte) (execs []model.ExecEvent, files []model.FileEvent, nets []model.NetEvent, stats AuditStats) {
 	entries := parseAuditEntries(string(data))
 	for _, e := range entries {
-		switch auditSyscall(e.fields) {
+		sys, ok := resolveAuditSyscall(e)
+		if !ok {
+			if e.fields["syscall"] != "" {
+				stats.Unsupported++
+				if len(stats.UnsupportedSamples) < 10 {
+					stats.UnsupportedSamples = append(stats.UnsupportedSamples,
+						fmt.Sprintf("arch=%s syscall=%s", e.fields["arch"], e.fields["syscall"]))
+				}
+			}
+			continue
+		}
+		switch sys {
 		case "execve", "execveat":
-			if ev, ok := e.toExecEvent(); ok {
+			if ev, ok := e.toExecEvent(sys); ok {
 				execs = append(execs, ev)
 			}
 		case "open", "openat", "openat2":
-			if ev, ok := e.toOpenEvent(); ok {
+			if ev, ok := e.toOpenEvent(sys); ok {
 				files = append(files, ev)
 			}
 		case "unlink", "unlinkat":
-			if ev, ok := e.toFileEvent("unlink"); ok {
+			if ev, ok := e.toFileEvent(sys, "unlink"); ok {
 				files = append(files, ev)
 			}
 		case "rename", "renameat", "renameat2":
-			if ev, ok := e.toRenameEvent(); ok {
+			if ev, ok := e.toRenameEvent(sys); ok {
 				files = append(files, ev)
 			}
 		case "chmod", "fchmod", "fchmodat":
-			if ev, ok := e.toFileEvent("chmod"); ok {
+			if ev, ok := e.toFileEvent(sys, "chmod"); ok {
 				files = append(files, ev)
 			}
-		case "connect":
-			if ev, ok := e.toConnectEvent(); ok {
+		case "connect", "accept", "accept4", "bind":
+			if ev, ok := e.toNetEvent(sys); ok {
 				nets = append(nets, ev)
 			}
 		}
@@ -220,7 +292,6 @@ func parseAuditKV(s string) map[string]string {
 		}
 		key := strings.TrimSpace(s[i : i+eq])
 		if strings.ContainsAny(key, " \"") {
-			// 不是合法 key（如 PROCTITLE 的 proctitle="..." 已含 = 在值里），跳过本段
 			sp := strings.IndexAny(s[i:], " \t")
 			if sp < 0 {
 				break
@@ -296,7 +367,14 @@ func (e *auditEntry) comm() string {
 	return base
 }
 
-func (e *auditEntry) toExecEvent() (model.ExecEvent, bool) {
+// auditEventID 基于 audit 身份生成事件唯一 ID：arch + 时间戳 + 序列号 + syscall + 对象。
+// 同一进程同一毫秒内连续多个操作因 seq/对象不同而不会碰撞；与"事件指纹"（相似行为识别）分离。
+func auditEventID(kind string, e *auditEntry, sys, object string) string {
+	seed := fmt.Sprintf("audit|%s|%s|%s|%d|%d|%s|%s|%s", kind, e.fields["arch"], e.seq, e.ts.UnixNano(), e.pid, sys, e.key, object)
+	return "aud-" + shortHash(seed)
+}
+
+func (e *auditEntry) toExecEvent(sys string) (model.ExecEvent, bool) {
 	if e.pid <= 0 {
 		return model.ExecEvent{}, false
 	}
@@ -305,7 +383,7 @@ func (e *auditEntry) toExecEvent() (model.ExecEvent, bool) {
 		cmd = e.exe
 	}
 	ev := model.ExecEvent{
-		EventID:  EventID("audit-exec", "", e.procKey(), e.ts),
+		EventID:  auditEventID("exec", e, sys, cmd),
 		Time:     e.ts,
 		Proc:     e.procKey(),
 		PPID:     e.ppid,
@@ -324,39 +402,46 @@ func (e *auditEntry) toExecEvent() (model.ExecEvent, bool) {
 	return ev, true
 }
 
-func (e *auditEntry) toOpenEvent() (model.FileEvent, bool) {
+func (e *auditEntry) toOpenEvent(sys string) (model.FileEvent, bool) {
 	if len(e.paths) == 0 {
 		return model.FileEvent{}, false
 	}
-	sys := auditSyscall(e.fields)
-	flags := int64(0)
+	path := e.paths[0]
 	switch sys {
-	case "open":
-		// open(pathname, flags)：a1 = flags（十六进制）
-		flags, _ = strconv.ParseInt(e.fields["a1"], 16, 64)
-	case "openat":
-		// openat(dirfd, pathname, flags, mode)：a2 = flags（十六进制）
-		flags, _ = strconv.ParseInt(e.fields["a2"], 16, 64)
+	case "open", "openat":
+		flags := int64(0)
+		if sys == "open" {
+			// open(pathname, flags)：a1 = flags（十六进制）
+			flags, _ = strconv.ParseInt(e.fields["a1"], 16, 64)
+		} else {
+			// openat(dirfd, pathname, flags, mode)：a2 = flags（十六进制）
+			flags, _ = strconv.ParseInt(e.fields["a2"], 16, 64)
+		}
+		// O_WRONLY(1) | O_RDWR(2) | O_CREAT(64) | O_TRUNC(512)
+		if flags&(1|2|64|512) == 0 {
+			return model.FileEvent{}, false // 只读打开不产生文件事件
+		}
+		op := "open_write"
+		if flags&64 != 0 {
+			op = "create"
+		}
+		return e.fileEvent(path, "", op, sys), true
+	case "openat2":
+		// openat2 的打开标志在 struct open_how 指针里，audit 不直接给出；
+		// 无法确定是否写入时标记为 unknown，交由规则层忽略（不产生高危告警）。
+		return e.fileEvent(path, "", "unknown", sys), true
 	}
-	// O_WRONLY(1) | O_RDWR(2) | O_CREAT(64) | O_TRUNC(512)
-	if sys != "openat2" && flags&(1|2|64|512) == 0 {
-		return model.FileEvent{}, false // 只读打开不产生文件事件
-	}
-	op := "open_write"
-	if flags&64 != 0 {
-		op = "create"
-	}
-	return e.fileEvent(e.paths[0], "", op), true
+	return model.FileEvent{}, false
 }
 
-func (e *auditEntry) toFileEvent(op string) (model.FileEvent, bool) {
+func (e *auditEntry) toFileEvent(sys, op string) (model.FileEvent, bool) {
 	if len(e.paths) == 0 {
 		return model.FileEvent{}, false
 	}
-	return e.fileEvent(e.paths[0], "", op), true
+	return e.fileEvent(e.paths[0], "", op, sys), true
 }
 
-func (e *auditEntry) toRenameEvent() (model.FileEvent, bool) {
+func (e *auditEntry) toRenameEvent(sys string) (model.FileEvent, bool) {
 	if len(e.paths) == 0 {
 		return model.FileEvent{}, false
 	}
@@ -368,10 +453,10 @@ func (e *auditEntry) toRenameEvent() (model.FileEvent, bool) {
 	if newPath == "" {
 		return model.FileEvent{}, false
 	}
-	return e.fileEvent(newPath, oldPath, "rename"), true
+	return e.fileEvent(newPath, oldPath, "rename", sys), true
 }
 
-func (e *auditEntry) fileEvent(path, oldPath, op string) model.FileEvent {
+func (e *auditEntry) fileEvent(path, oldPath, op, sys string) model.FileEvent {
 	if path != "" && !strings.HasPrefix(path, "/") && e.cwd != "" {
 		path = strings.TrimRight(e.cwd, "/") + "/" + path
 	}
@@ -391,11 +476,12 @@ func (e *auditEntry) fileEvent(path, oldPath, op string) model.FileEvent {
 		OldPath:   oldPath,
 		Source:    "auditd",
 	}
-	ev.EventID = EventID("audit-file", op, ev.Proc, e.ts)
+	ev.EventID = auditEventID("file", e, sys, op+"|"+oldPath+"|"+path)
 	return ev
 }
 
-func (e *auditEntry) toConnectEvent() (model.NetEvent, bool) {
+// toNetEvent 处理 connect（出站）、accept/accept4（入站）、bind（监听）。
+func (e *auditEntry) toNetEvent(sys string) (model.NetEvent, bool) {
 	if e.pid <= 0 || e.saddr == "" {
 		return model.NetEvent{}, false
 	}
@@ -404,23 +490,53 @@ func (e *auditEntry) toConnectEvent() (model.NetEvent, bool) {
 		return model.NetEvent{}, false
 	}
 	ev := model.NetEvent{
-		Time:       e.ts,
-		Proc:       e.procKey(),
-		PPID:       e.ppid,
-		Exe:        e.exe,
-		Comm:       e.comm(),
-		Proto:      "tcp",
-		RemoteIP:   ip,
-		RemotePort: port,
-		Direction:  "outbound",
-		State:      "syn_sent",
-		Success:    e.success,
-		Source:     "auditd",
+		Time:    e.ts,
+		Proc:    e.procKey(),
+		PPID:    e.ppid,
+		Exe:     e.exe,
+		Comm:    e.comm(),
+		Proto:   "tcp",
+		Success: e.success,
+		Source:  "auditd",
 	}
 	if family == 10 {
 		ev.Proto = "tcp6"
 	}
-	ev.EventID = EventID("audit-net", "connect", ev.Proc, e.ts)
+	switch sys {
+	case "connect":
+		ev.Direction = "outbound"
+		ev.RemoteIP, ev.RemotePort = ip, port
+		ev.FD, _ = strconv.Atoi(e.fields["a0"])
+		if e.success {
+			ev.State = "established"
+		} else {
+			ev.State = "failed"
+		}
+	case "accept", "accept4":
+		ev.Direction = "inbound"
+		ev.RemoteIP, ev.RemotePort = ip, port
+		ev.FD = e.exit // accept 返回的新 fd 在 exit 中
+		if e.success && ev.FD < 0 {
+			ev.FD = 0
+		}
+		if e.success {
+			ev.State = "established"
+		} else {
+			ev.State = "failed"
+		}
+	case "bind":
+		ev.Direction = "listen"
+		ev.LocalIP, ev.LocalPort = ip, port
+		ev.FD, _ = strconv.Atoi(e.fields["a0"])
+		if e.success {
+			ev.State = "listen"
+		} else {
+			ev.State = "failed"
+		}
+	default:
+		return model.NetEvent{}, false
+	}
+	ev.EventID = auditEventID("net", e, sys, fmt.Sprintf("%s|%s:%d|%s:%d|%d", ev.Direction, ev.LocalIP, ev.LocalPort, ev.RemoteIP, ev.RemotePort, ev.FD))
 	return ev, true
 }
 
@@ -449,6 +565,309 @@ func parseSockaddr(saddr string) (family int, ip string, port int, ok bool) {
 		return family, ip, port, true
 	}
 	return family, "", 0, false
+}
+
+// ---------------- 增量读取 audit.log（Agent 用，持久化游标 + 轮转处理） ----------------
+
+// auditCursor 持久化读取游标（文件身份 + 偏移），用于 Agent 重启后续读、避免监控空窗。
+type auditCursor struct {
+	Path      string `json:"path"`
+	Dev       uint64 `json:"dev"`
+	Ino       uint64 `json:"ino"`
+	Offset    int64  `json:"offset"`
+	UpdatedAt int64  `json:"updated_at"`
+}
+
+const auditDefaultMaxBytesPerPoll = 2 << 20 // 单轮读取上限 2MB，避免日志积压时一次性分配大量内存
+
+// AuditTailer 增量读取 audit.log：持久化游标、inode 轮转检测、单轮读取上限、未知架构统计。
+type AuditTailer struct {
+	Path            string
+	StatePath       string // 游标持久化路径；为空表示仅内存（不跨重启）
+	MaxBytesPerPoll int64
+
+	offset      int64 // 已确认（Commit）偏移
+	readPos     int64 // 本轮读取位置（Poll 推进，Commit 后落盘）
+	dev, ino    uint64
+	seen        bool
+	unsupported int64
+	lostBytes   int64
+	lastGap     bool
+	committed   bool
+}
+
+// NewAuditTailer 创建仅内存游标的增量读取器（测试/临时用）。
+func NewAuditTailer(path string) *AuditTailer {
+	return &AuditTailer{Path: path, MaxBytesPerPoll: auditDefaultMaxBytesPerPoll}
+}
+
+// NewPersistentAuditTailer 创建带持久化游标的增量读取器（Agent 用）。
+func NewPersistentAuditTailer(path, statePath string) *AuditTailer {
+	return &AuditTailer{Path: path, StatePath: statePath, MaxBytesPerPoll: auditDefaultMaxBytesPerPoll}
+}
+
+// Available 判断日志文件是否存在可读。
+func (t *AuditTailer) Available() bool {
+	if t == nil || t.Path == "" {
+		return false
+	}
+	_, err := os.Stat(t.Path)
+	return err == nil
+}
+
+// Unsupported 返回无法解析（未知架构/未知 syscall）的记录数。
+func (t *AuditTailer) Unsupported() int64 {
+	if t == nil {
+		return 0
+	}
+	return t.unsupported
+}
+
+// LostBytes 返回因轮转文件缺失/不可读导致的可能丢失字节数。
+func (t *AuditTailer) LostBytes() int64 {
+	if t == nil {
+		return 0
+	}
+	return t.lostBytes
+}
+
+func (t *AuditTailer) loadCursor() (auditCursor, bool) {
+	if t.StatePath == "" {
+		return auditCursor{}, false
+	}
+	data, err := os.ReadFile(t.StatePath)
+	if err != nil {
+		return auditCursor{}, false
+	}
+	var c auditCursor
+	if err := json.Unmarshal(data, &c); err != nil || c.Path != t.Path {
+		return auditCursor{}, false
+	}
+	return c, true
+}
+
+func (t *AuditTailer) saveCursor(off int64, dev, ino uint64) {
+	if t.StatePath == "" {
+		return
+	}
+	c := auditCursor{Path: t.Path, Dev: dev, Ino: ino, Offset: off, UpdatedAt: time.Now().UnixNano()}
+	data, err := json.Marshal(c)
+	if err != nil {
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(t.StatePath), 0o755); err != nil {
+		return
+	}
+	tmp := t.StatePath + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return
+	}
+	_ = os.Rename(tmp, t.StatePath)
+}
+
+// Commit 确认本轮已解析事件已进入持久化队列/状态后推进并落盘游标。
+// 崩溃时未 Commit 的日志会在下次启动被重读，由 EventID（含 audit seq）幂等去重。
+func (t *AuditTailer) Commit() {
+	if t == nil {
+		return
+	}
+	t.offset = t.readPos
+	t.saveCursor(t.offset, t.dev, t.ino)
+}
+
+// findRotated 在日志目录中按旧 inode 查找被轮转的文件（如 audit.log.1）。
+func (t *AuditTailer) findRotated() (string, int64, bool) {
+	dir := filepath.Dir(t.Path)
+	base := filepath.Base(t.Path)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return "", 0, false
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || name == base || !strings.HasPrefix(name, base) {
+			continue
+		}
+		p := filepath.Join(dir, name)
+		fi, err := os.Stat(p)
+		if err != nil {
+			continue
+		}
+		dev, ino := fileIdentity(fi)
+		if dev == t.dev && ino == t.ino {
+			return p, fi.Size(), true
+		}
+	}
+	return "", 0, false
+}
+
+// readRotatedTail 读取轮转前旧文件从 offset 到末尾的剩余内容（带上限）。
+func (t *AuditTailer) readRotatedTail() ([]byte, bool) {
+	p, size, ok := t.findRotated()
+	if !ok {
+		return nil, false
+	}
+	if size <= t.offset {
+		return nil, true
+	}
+	n := size - t.offset
+	if n > t.MaxBytesPerPoll {
+		n = t.MaxBytesPerPoll
+	}
+	f, err := os.Open(p)
+	if err != nil {
+		return nil, false
+	}
+	defer f.Close()
+	if _, err := f.Seek(t.offset, 0); err != nil {
+		return nil, false
+	}
+	buf := make([]byte, n)
+	m, _ := io.ReadFull(f, buf)
+	buf = buf[:m]
+	// 只消费到最后一个换行。
+	if i := bytes.LastIndexByte(buf, '\n'); i >= 0 {
+		return buf[:i+1], true
+	}
+	return nil, true
+}
+
+// Poll 读取自上次以来的新增完整行并解析事件。
+// 首次运行（无持久化游标）：从当前末尾开始，不回放历史日志（避免首次安装告警风暴），并记录初始游标；
+// 之后的重启：从持久化游标续读，Agent 停机期间产生的事件会被补采；
+// 检测到 inode 变化（日志轮转）：先补读旧文件剩余部分，再从新文件开头读。
+func (t *AuditTailer) Poll() (execs []model.ExecEvent, files []model.FileEvent, nets []model.NetEvent, err error) {
+	if t == nil || t.Path == "" {
+		return nil, nil, nil, errors.New("audit tailer not configured")
+	}
+	if t.MaxBytesPerPoll <= 0 {
+		t.MaxBytesPerPoll = auditDefaultMaxBytesPerPoll
+	}
+	f, err := os.Open(t.Path)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	dev, ino := fileIdentity(fi)
+	size := fi.Size()
+
+	var preExecs []model.ExecEvent
+	var preFiles []model.FileEvent
+	var preNets []model.NetEvent
+
+	if !t.seen {
+		t.seen = true
+		if cur, ok := t.loadCursor(); ok {
+			if cur.Dev == dev && cur.Ino == ino && cur.Offset <= size {
+				// 同一文件：从持久化游标续读（补采停机期间事件）。
+				t.offset, t.readPos = cur.Offset, cur.Offset
+				t.dev, t.ino = dev, ino
+			} else {
+				// 停机期间发生轮转：先尝试补读旧文件剩余部分。
+				t.dev, t.ino = cur.Dev, cur.Ino
+				t.offset, t.readPos = cur.Offset, cur.Offset
+				if data, found := t.readRotatedTail(); found {
+					if len(data) > 0 {
+						preExecs, preFiles, preNets, _ = t.parseAndCount(data)
+					}
+				} else {
+					t.lostBytes += cur.Offset
+					t.lastGap = true
+				}
+				// 新文件从头开始读。
+				t.dev, t.ino = dev, ino
+				t.offset, t.readPos = 0, 0
+			}
+		} else {
+			// 首次安装：从末尾开始，只建立初始游标。
+			t.dev, t.ino = dev, ino
+			t.offset, t.readPos = size, size
+			t.saveCursor(t.offset, t.dev, t.ino)
+			return nil, nil, nil, nil
+		}
+	} else if dev != t.dev || ino != t.ino {
+		// 运行期间日志轮转：先补读旧文件剩余部分，再从新文件 0 偏移读取。
+		if data, found := t.readRotatedTail(); found {
+			if len(data) > 0 {
+				preExecs, preFiles, preNets, _ = t.parseAndCount(data)
+			}
+		} else {
+			t.lostBytes += t.offset
+			t.lastGap = true
+		}
+		t.dev, t.ino = dev, ino
+		t.offset, t.readPos = 0, 0
+	}
+
+	if t.readPos > size {
+		// 文件被截断但 inode 未变：从头读取。
+		t.readPos = 0
+		t.offset = 0
+	}
+	if size == t.readPos {
+		return preExecs, preFiles, preNets, nil
+	}
+	n := size - t.readPos
+	if n > t.MaxBytesPerPoll {
+		n = t.MaxBytesPerPoll
+	}
+	buf := make([]byte, n)
+	if _, err := f.Seek(t.readPos, io.SeekStart); err != nil {
+		return preExecs, preFiles, preNets, err
+	}
+	m, rerr := io.ReadFull(f, buf)
+	if rerr != nil && rerr != io.ErrUnexpectedEOF {
+		return preExecs, preFiles, preNets, rerr
+	}
+	buf = buf[:m]
+	lastNL := bytes.LastIndexByte(buf, '\n')
+	if lastNL < 0 {
+		if t.readPos+int64(m) < size {
+			// 单行超过读取上限：跳到下一个换行，避免卡死。
+			t.readPos += int64(m)
+			t.skipToNewline(f, size)
+			return preExecs, preFiles, preNets, nil
+		}
+		// 末尾半行尚未写完，留待下次。
+		return preExecs, preFiles, preNets, nil
+	}
+	consumed := buf[:lastNL+1]
+	t.readPos += int64(len(consumed))
+	ex, fi2, ne, _ := t.parseAndCount(consumed)
+	execs = append(preExecs, ex...)
+	files = append(preFiles, fi2...)
+	nets = append(preNets, ne...)
+	return execs, files, nets, nil
+}
+
+func (t *AuditTailer) parseAndCount(data []byte) (execs []model.ExecEvent, files []model.FileEvent, nets []model.NetEvent, stats AuditStats) {
+	execs, files, nets, stats = ParseAuditLogWithStats(data)
+	t.unsupported += int64(stats.Unsupported)
+	return
+}
+
+// skipToNewline 丢弃超长行，前进到下一个换行之后。
+func (t *AuditTailer) skipToNewline(f *os.File, size int64) {
+	buf := make([]byte, 4096)
+	for t.readPos < size {
+		n := size - t.readPos
+		if n > int64(len(buf)) {
+			n = int64(len(buf))
+		}
+		m, _ := f.ReadAt(buf[:n], t.readPos)
+		if m <= 0 {
+			return
+		}
+		if i := bytes.IndexByte(buf[:m], '\n'); i >= 0 {
+			t.readPos += int64(i) + 1
+			return
+		}
+		t.readPos += int64(m)
+	}
 }
 
 // EvaluateExecEvent 对一条 auditd 执行事件套用行为规则（父子链规则 + 新进程规则）。
@@ -486,11 +905,12 @@ func EvaluateExecEvent(ev model.ExecEvent, root *fsutil.Root, hostID string) []m
 	if out == nil {
 		return nil
 	}
-	attachContext(out, hostID, &p)
 	out.Source = "auditd"
-	if out.EventID == "" {
+	if ev.EventID != "" {
 		out.EventID = ev.EventID
 	}
+	attachContext(out, hostID, &p)
+	out.Source = "auditd"
 	return []model.BehaviorEvent{*out}
 }
 
@@ -513,69 +933,4 @@ func readProcBrief(root *fsutil.Root, pid int) (Proc, bool) {
 		p.Exe = target
 	}
 	return p, true
-}
-
-// AuditTailer 增量读取 audit.log，按轮返回新增内容解析出的事件。
-type AuditTailer struct {
-	Path   string
-	offset int64
-	seen   bool
-}
-
-// NewAuditTailer 创建 audit 日志增量读取器。
-func NewAuditTailer(path string) *AuditTailer {
-	return &AuditTailer{Path: path}
-}
-
-// Available 判断日志文件是否存在可读。
-func (t *AuditTailer) Available() bool {
-	if t == nil || t.Path == "" {
-		return false
-	}
-	_, err := os.Stat(t.Path)
-	return err == nil
-}
-
-// Poll 读取自上次以来新增的完整行并解析事件；首次调用从文件末尾开始（避免启动时回放历史）。
-func (t *AuditTailer) Poll() (execs []model.ExecEvent, files []model.FileEvent, nets []model.NetEvent, err error) {
-	if t == nil || t.Path == "" {
-		return nil, nil, nil, errors.New("audit tailer not configured")
-	}
-	f, err := os.Open(t.Path)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	defer f.Close()
-	st, err := f.Stat()
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	size := st.Size()
-	if !t.seen {
-		t.seen = true
-		// 首次从当前末尾开始，避免回放历史日志造成告警风暴。
-		t.offset = size
-		return nil, nil, nil, nil
-	}
-	if size < t.offset { // 日志轮转/截断
-		t.offset = 0
-	}
-	if size == t.offset {
-		return nil, nil, nil, nil
-	}
-	if _, err := f.Seek(t.offset, 0); err != nil {
-		return nil, nil, nil, err
-	}
-	buf := make([]byte, size-t.offset)
-	n, _ := f.Read(buf)
-	buf = buf[:n]
-	// 只消费到最后一个换行，未写完的行留到下次。
-	lastNL := strings.LastIndexByte(string(buf), '\n')
-	if lastNL < 0 {
-		return nil, nil, nil, nil
-	}
-	consumed := buf[:lastNL+1]
-	t.offset += int64(len(consumed))
-	execs, files, nets = ParseAuditLog(consumed)
-	return execs, files, nets, nil
 }

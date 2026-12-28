@@ -12,7 +12,10 @@ import (
 )
 
 func TestRedact(t *testing.T) {
-	cases := []struct{ in, wantSub string; wantNot string }{
+	cases := []struct {
+		in, wantSub string
+		wantNot     string
+	}{
 		{`mysql -uroot -pSecret123 -e "show databases"`, "-p***", "Secret123"},
 		{`curl -H "Authorization: Bearer abc.def.ghi" http://x`, "Authorization: Bearer ***", "abc.def.ghi"},
 		{`app --password=hunter2 --token tok123`, "--password=***", "hunter2"},

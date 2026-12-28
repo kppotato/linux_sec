@@ -508,26 +508,59 @@ func (t *IncidentTracker) MarkDirty(incidentID string) {
 	t.dirty[incidentID] = true
 }
 
+// pruneLocked 只淘汰已关闭（closed）的节点，并把被淘汰节点归档到独立追加文件。
+// open/ongoing/quiet/unknown 等活动节点绝不静默删除；超出上限时由 Overflow() 上报容量告警。
 func (t *IncidentTracker) pruneLocked() {
 	if len(t.nodes) <= t.opts.MaxNodes {
 		return
 	}
-	// 优先淘汰最旧的已关闭节点，其次最久未活动的节点。
-	list := make([]*model.IntrusionNode, 0, len(t.nodes))
+	var closed []*model.IntrusionNode
 	for _, n := range t.nodes {
-		list = append(list, n)
-	}
-	sort.Slice(list, func(i, j int) bool {
-		ci := list[i].State == model.StateClosed
-		cj := list[j].State == model.StateClosed
-		if ci != cj {
-			return ci
+		if n.State == model.StateClosed {
+			closed = append(closed, n)
 		}
-		return list[i].LastSeen.Before(list[j].LastSeen)
-	})
-	for i := 0; i < len(list)-t.opts.MaxNodes; i++ {
-		delete(t.nodes, list[i].IncidentID)
 	}
+	sort.Slice(closed, func(i, j int) bool { return closed[i].LastSeen.Before(closed[j].LastSeen) })
+	excess := len(t.nodes) - t.opts.MaxNodes
+	for i := 0; i < len(closed) && excess > 0; i++ {
+		t.archiveNodeLocked(closed[i])
+		delete(t.nodes, closed[i].IncidentID)
+		excess--
+	}
+}
+
+// Overflow 返回超出本地节点上限的未关闭节点数量（>0 表示存储容量告警，需人工介入/扩容）。
+func (t *IncidentTracker) Overflow() int {
+	if t == nil {
+		return 0
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if n := len(t.nodes) - t.opts.MaxNodes; n > 0 {
+		return n
+	}
+	return 0
+}
+
+// archiveNodeLocked 把被淘汰的已关闭节点追加写入 <state>/incidents-archive.jsonl，保留完整证据。
+func (t *IncidentTracker) archiveNodeLocked(n *model.IntrusionNode) {
+	if t.path == "" || n == nil {
+		return
+	}
+	archive := strings.TrimSuffix(t.path, ".json") + "-archive.jsonl"
+	data, err := json.Marshal(n)
+	if err != nil {
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(archive), 0o755); err != nil {
+		return
+	}
+	f, err := os.OpenFile(archive, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	_, _ = f.Write(append(data, '\n'))
 }
 
 // ---------------- 持久化 ----------------

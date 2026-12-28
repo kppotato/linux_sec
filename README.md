@@ -57,6 +57,13 @@ Linux 主机安全巡检平台：**Agent（虚机 / 容器 / 数据库服务器�
 - **auditd 规则模板**：`deploy/sentinel-audit.rules`（`install -m 640 ... /etc/audit/rules.d/sentinel.rules && augenrules --load`）。
 - **新增接口**：`POST /api/v1/agent/incident`（入侵节点增量上报，按 `incident_id` 幂等、按 `event_id` 去重信号）、`GET /api/v1/incidents?agent=&state=&severity=&q=`、`GET /api/v1/incidents/{id}?agent=`、`POST /api/v1/incidents/{id}/close?agent=`；Web 页面新增"入侵节点"面板（入口服务、进程链、文件/网络/证据、状态与人工关闭）。
 - **配置**（`config.yaml`）：`dedup_window_min`、`quiet_after_min`、`incident_window_sec`、`audit_log`、`audit_enabled`、`proc_state_enabled`、`max_events_per_container_per_min`。
+- **可靠性细节（代码评审修复）**：
+  - audit 解析按 `arch` 查表（x86_64 / i386 / aarch64），未知架构/未知 syscall 计入 `Unsupported` 并在采集状态中提示，不静默忽略；`openat2` 无法确定写入属性时标记 `operation=unknown`，不产生高危告警。
+  - audit 游标持久化到 `<state-dir>/audit-cursor.json`：首次安装从末尾开始避免回放历史，重启后从游标续读补采停机期间事件；记录 `dev/ino` 检测日志轮转，先补读旧文件尾部再读新文件；单轮读取上限 2MB，游标在事件进入队列后才提交；后台 1s 增量消费（队列满时背压不丢事件）。
+  - audit 事件 ID 含 `arch + 时间戳 + seq + syscall + 对象`，同一进程同一毫秒的多个操作不会碰撞；与事件指纹分离。
+  - 服务进程自身监测：Java/V8/PHP 等 JIT 运行时的匿名可执行映射不误报 `BEH-024`（memfd 特征仍告警）；首次观察即对可疑 `.so`/插件、写模式敏感文件、非 JIT 匿名可执行映射告警，避免"先注入后启动 Agent"的盲区。
+  - 入侵节点达上限只淘汰已关闭节点并归档到 `<state-dir>/incidents-archive.jsonl`；`open/ongoing/quiet/unknown` 活动节点绝不静默删除，超限通过 `collect_status.incident_overflow` 告警。
+  - 网络事件支持 `connect`（出站）、`accept/accept4`（入站）、`bind`（监听），区分成功/失败，并通过 `/proc/<pid>/fd/<fd>` 反查 socket inode 识别 tcp/udp（`ResolveNetProto`）。
 - **说明**：容器重启/重建/消失等生命周期事件、镜像/资产台账不在本链路范围内；本链路只关注"运行中环境出现异常行为并定位入侵节点"。
 
 ### 非侵入与性能保证

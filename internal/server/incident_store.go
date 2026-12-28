@@ -301,23 +301,34 @@ func itoaServer(n int) string {
 	return string(b[i:])
 }
 
-// pruneIncidents 保留最近 incidentMaxPerAgent 条（优先淘汰最旧的已关闭节点）。
+// pruneIncidents 超过上限时只淘汰最旧的已关闭节点；未关闭（open/ongoing/quiet/unknown）
+// 的攻击记录绝不静默删除（宁可超限也不丢证据）。
 func pruneIncidents(list []*model.IntrusionNode, now time.Time) []*model.IntrusionNode {
 	if len(list) <= incidentMaxPerAgent {
 		return list
 	}
-	sort.SliceStable(list, func(i, j int) bool {
-		ci := list[i].State == model.StateClosed
-		cj := list[j].State == model.StateClosed
-		if ci != cj {
-			return ci
+	closed := make([]*model.IntrusionNode, 0)
+	for _, n := range list {
+		if n.State == model.StateClosed {
+			closed = append(closed, n)
 		}
-		return list[i].LastSeen.Before(list[j].LastSeen)
-	})
-	drop := len(list) - incidentMaxPerAgent
-	kept := list[drop:]
-	out := make([]*model.IntrusionNode, 0, len(kept))
-	out = append(out, kept...)
+	}
+	sort.Slice(closed, func(i, j int) bool { return closed[i].LastSeen.Before(closed[j].LastSeen) })
+	excess := len(list) - incidentMaxPerAgent
+	drop := map[string]bool{}
+	for i := 0; i < len(closed) && excess > 0; i++ {
+		drop[closed[i].IncidentID] = true
+		excess--
+	}
+	if len(drop) == 0 {
+		return list // 全是未关闭节点：保留，不丢证据
+	}
+	out := make([]*model.IntrusionNode, 0, len(list)-len(drop))
+	for _, n := range list {
+		if !drop[n.IncidentID] {
+			out = append(out, n)
+		}
+	}
 	return out
 }
 

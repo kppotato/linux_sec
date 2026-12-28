@@ -160,12 +160,17 @@ func Execute(args []string) int {
 		go watchProcs(ctx, root, eng, opt.ProcWatchInterval, opt.Verbose)
 	}
 
-	// auditd 事件源（可选）：execve / 文件操作 / connect；不可用时自动降级。
+	// auditd 事件源（可选）：execve / 文件操作 / connect；持久化游标 + 轮转处理 + 后台 1s 增量消费。
 	var tailer *behavior.AuditTailer
+	var pump *auditPump
 	if opt.AuditEnabled && root.IsLive() {
-		tailer = behavior.NewAuditTailer(opt.AuditLog)
+		tailer = behavior.NewPersistentAuditTailer(opt.AuditLog, filepath.Join(opt.StateDir, "audit-cursor.json"))
 		if tailer.Available() {
-			fmt.Printf("[agent] auditd 事件采集: 开启 log=%s\n", opt.AuditLog)
+			pump = newAuditPump(root, agentID, tailer)
+			if !opt.Once {
+				go pump.run(ctx)
+			}
+			fmt.Printf("[agent] auditd 事件采集: 开启 log=%s（后台增量消费，游标持久化）\n", opt.AuditLog)
 		} else {
 			fmt.Printf("[agent] auditd 事件采集: 日志不可用(%s)，降级为 /proc 快照\n", opt.AuditLog)
 		}
@@ -197,31 +202,26 @@ func Execute(args []string) int {
 		}
 		now := time.Now()
 
-		// 0) 采集健康状态 + auditd 事件 + 服务进程自身状态（统一并入本轮行为事件）。
+		// 0) 采集健康状态 + auditd 事件（后台队列）+ 服务进程自身状态（统一并入本轮行为事件）。
 		status := buildCollectStatus(root, tailer, opt, now)
-		if tailer != nil {
-			execs, files, nets, aerr := tailer.Poll()
-			if aerr != nil {
-				status.AuditSource = model.SourceStatus{State: "unavailable", Reason: aerr.Error()}
-				status.FileSource = model.SourceStatus{State: "unavailable", Reason: "auditd 不可用"}
-				status.NetworkSource = model.SourceStatus{State: "unavailable", Reason: "auditd 不可用"}
-			} else {
-				status.AuditSource = model.SourceStatus{State: "ok", Events: int64(len(execs) + len(files) + len(nets)), LastEvent: now}
-				status.FileSource = model.SourceStatus{State: "ok", Events: int64(len(files)), LastEvent: now}
-				status.NetworkSource = model.SourceStatus{State: "ok", Events: int64(len(nets)), LastEvent: now}
-				for i := range execs {
-					execs[i].Container = containers.ResolveContainer(root, execs[i].Proc.PID)
-					rep.Events = append(rep.Events, behavior.EvaluateExecEvent(execs[i], root, agentID)...)
-				}
-				for i := range files {
-					files[i].Container = containers.ResolveContainer(root, files[i].Proc.PID)
-				}
-				rep.Events = append(rep.Events, behavior.EvaluateFileEvents(files, agentID)...)
-				for i := range nets {
-					nets[i].Container = containers.ResolveContainer(root, nets[i].Proc.PID)
-				}
-				rep.Events = append(rep.Events, behavior.EvaluateNetEvents(nets, agentID)...)
+		if pump != nil {
+			if opt.Once {
+				pump.pollOnce()
 			}
+			rep.Events = append(rep.Events, pump.Drain()...)
+			if evs, ok, reason := pump.Status(); ok {
+				status.AuditSource = model.SourceStatus{State: "ok", Events: evs, LastEvent: now, Reason: reason}
+				status.FileSource = model.SourceStatus{State: "ok", Events: evs, LastEvent: now, Reason: reason}
+				status.NetworkSource = model.SourceStatus{State: "ok", Events: evs, LastEvent: now, Reason: reason}
+			} else {
+				if reason == "" {
+					reason = "audit 采集异常"
+				}
+				status.AuditSource = model.SourceStatus{State: "unavailable", Reason: reason}
+				status.FileSource = model.SourceStatus{State: "unavailable", Reason: reason}
+				status.NetworkSource = model.SourceStatus{State: "unavailable", Reason: reason}
+			}
+			status.LostEvents += pump.LostBytes()
 		}
 		if opt.ProcState && root.IsLive() {
 			rep.Events = append(rep.Events, procWatcher.Observe(root, agentID, now)...)
@@ -232,6 +232,10 @@ func Execute(args []string) int {
 		// 1) 入侵节点聚合与状态机（行为事件 → 入侵节点，含状态推进）。
 		incNodes := incTracker.Feed(rep.Events, now, complete)
 		rep.ActiveIncidents, rep.UnknownIncidents = incTracker.Stats()
+		status.IncidentOverflow = incTracker.Overflow()
+		if status.IncidentOverflow > 0 {
+			fmt.Fprintf(os.Stderr, "[agent] 警告: 未关闭入侵节点超出本地上限 %d 个，未删除任何活动证据，请尽快处置或扩容\n", status.IncidentOverflow)
+		}
 
 		// 2) 本地异常状态机：发现项 open/resolve；行为事件一次性上报。
 		events, activeCount := tracker.Observe(rep, now)

@@ -64,15 +64,15 @@ type BehaviorConfig struct {
 // Default 返回默认配置。
 func Default() *Config {
 	return &Config{
-		RecentDays:     7,
-		LogDays:        7,
-		MaxFileSize:    8 << 20,
+		RecentDays:          7,
+		LogDays:             7,
+		MaxFileSize:         8 << 20,
 		MaxFindingsPerCheck: 200,
-		SUIDDirs: []string{"/bin", "/sbin", "/usr/bin", "/usr/sbin", "/usr/local", "/opt", "/tmp", "/var/tmp", "/dev/shm", "/home"},
-		RecentDirs: []string{"/etc", "/usr/bin", "/usr/sbin", "/usr/local/bin", "/usr/local/sbin", "/bin", "/sbin", "/root/.ssh", "/var/spool/cron"},
-		AuthLogFiles: []string{"/var/log/secure", "/var/log/auth.log", "/var/log/auth.log.1", "/var/log/secure-2*"},
-		SuspiciousPorts: []int{4444, 4445, 1337, 31337, 6667, 6666, 5555, 8888, 9001, 1080, 3389, 5900, 6379, 11211, 27017},
-		WhitelistUsers: []string{"root"},
+		SUIDDirs:            []string{"/bin", "/sbin", "/usr/bin", "/usr/sbin", "/usr/local", "/opt", "/tmp", "/var/tmp", "/dev/shm", "/home"},
+		RecentDirs:          []string{"/etc", "/usr/bin", "/usr/sbin", "/usr/local/bin", "/usr/local/sbin", "/bin", "/sbin", "/root/.ssh", "/var/spool/cron"},
+		AuthLogFiles:        []string{"/var/log/secure", "/var/log/auth.log", "/var/log/auth.log.1", "/var/log/secure-2*"},
+		SuspiciousPorts:     []int{4444, 4445, 1337, 31337, 6667, 6666, 5555, 8888, 9001, 1080, 3389, 5900, 6379, 11211, 27017},
+		WhitelistUsers:      []string{"root"},
 		Behavior: BehaviorConfig{
 			DedupWindowMin:              5,
 			QuietAfterMin:               15,

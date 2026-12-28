@@ -4,9 +4,9 @@ import "time"
 
 // RuntimeInfo 描述被检对象是容器 / 虚拟机 / 物理机。
 type RuntimeInfo struct {
-	Type             string `json:"type"`                       // container / vm / physical / unknown
-	Virt             string `json:"virt,omitempty"`             // docker / containerd / kvm / vmware / hyperv ...
-	ContainerID      string `json:"container_id,omitempty"`     // 容器 ID（短）
+	Type             string `json:"type"`                        // container / vm / physical / unknown
+	Virt             string `json:"virt,omitempty"`              // docker / containerd / kvm / vmware / hyperv ...
+	ContainerID      string `json:"container_id,omitempty"`      // 容器 ID（短）
 	ContainerRuntime string `json:"container_runtime,omitempty"` // docker / containerd / cri-o / podman / lxc / kubernetes
 	Kubernetes       bool   `json:"kubernetes,omitempty"`
 	Privileged       bool   `json:"privileged,omitempty"`
@@ -161,35 +161,35 @@ type AgentReport struct {
 	// CollectStatus 本轮采集健康状态（各采集源状态、降级、丢失事件数）。
 	CollectStatus *CollectStatus `json:"collect_status,omitempty"`
 	// ActiveIncidents / UnknownIncidents 本轮入侵节点统计。
-	ActiveIncidents  int `json:"active_incidents,omitempty"`
-	UnknownIncidents int `json:"unknown_incidents,omitempty"`
+	ActiveIncidents  int     `json:"active_incidents,omitempty"`
+	UnknownIncidents int     `json:"unknown_incidents,omitempty"`
 	Report           *Report `json:"report"`
 }
 
 // ReportIndex 报告索引（列表页用，不加载完整发现项）。
 type ReportIndex struct {
-	ReportID  string    `json:"report_id"`
-	AgentID   string    `json:"agent_id"`
-	SentAt    time.Time `json:"sent_at"`
-	Trigger   string    `json:"trigger,omitempty"`
-	Score     int       `json:"score"`
-	Grade     string    `json:"grade"`
-	Summary   Summary   `json:"summary"`
-	DurationMs int64    `json:"duration_ms,omitempty"`
+	ReportID   string    `json:"report_id"`
+	AgentID    string    `json:"agent_id"`
+	SentAt     time.Time `json:"sent_at"`
+	Trigger    string    `json:"trigger,omitempty"`
+	Score      int       `json:"score"`
+	Grade      string    `json:"grade"`
+	Summary    Summary   `json:"summary"`
+	DurationMs int64     `json:"duration_ms,omitempty"`
 }
 
 // Overview 服务端总览接口返回。
 type Overview struct {
-	AgentsTotal  int              `json:"agents_total"`
-	Online       int              `json:"online"`
-	Offline      int              `json:"offline"`
-	AvgScore     float64          `json:"avg_score"`
-	Summary      Summary          `json:"summary"`
-	RuntimeCount map[string]int   `json:"runtime_count"`
-	CheckHits    map[string]int   `json:"check_hits"`
-	Recent       []RecentFinding  `json:"recent"`
-	Agents       []AgentInfo      `json:"agents"`
-	GeneratedAt  time.Time        `json:"generated_at"`
+	AgentsTotal  int             `json:"agents_total"`
+	Online       int             `json:"online"`
+	Offline      int             `json:"offline"`
+	AvgScore     float64         `json:"avg_score"`
+	Summary      Summary         `json:"summary"`
+	RuntimeCount map[string]int  `json:"runtime_count"`
+	CheckHits    map[string]int  `json:"check_hits"`
+	Recent       []RecentFinding `json:"recent"`
+	Agents       []AgentInfo     `json:"agents"`
+	GeneratedAt  time.Time       `json:"generated_at"`
 	// ContainersTotal 纳管主机上发现的容器总数。
 	ContainersTotal int `json:"containers_total"`
 	// EventsTotal 各主机最近一次上报携带的行为事件总数。
@@ -198,10 +198,10 @@ type Overview struct {
 
 // RecentFinding 跨主机的重点发现项。
 type RecentFinding struct {
-	AgentID   string    `json:"agent_id"`
-	Hostname  string    `json:"hostname"`
-	Runtime   string    `json:"runtime"`
-	ReportID  string    `json:"report_id"`
-	Finding   Finding   `json:"finding"`
-	SeenAt    time.Time `json:"seen_at"`
+	AgentID  string    `json:"agent_id"`
+	Hostname string    `json:"hostname"`
+	Runtime  string    `json:"runtime"`
+	ReportID string    `json:"report_id"`
+	Finding  Finding   `json:"finding"`
+	SeenAt   time.Time `json:"seen_at"`
 }
