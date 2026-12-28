@@ -65,7 +65,8 @@ Linux 主机安全巡检平台：**Agent（虚机 / 容器 / 数据库服务器�
   - 入侵节点达上限只淘汰已关闭节点并归档到 `<state-dir>/incidents-archive.jsonl`；`open/ongoing/quiet/unknown` 活动节点绝不静默删除，超限通过 `collect_status.incident_overflow` 告警。
   - 网络事件支持 `connect`（出站）、`accept/accept4`（入站）、`bind`（监听），区分成功/失败，并通过 `/proc/<pid>/fd/<fd>` 反查 socket inode 识别 tcp/udp（`ResolveNetProto`）。
   - 进程身份一致性：`ProcessKey` 支持 `Incomplete` 标记，audit 事件通过 `EnrichProcessKeys` 从 `/proc/<pid>/stat` 补齐 `StartTime`；进程已退出等无法确认 StartTime 时不参与按身份的跨源合并。`IncidentTracker.Feed` 按 `EventID` 与「完整 ProcessKey + 规则 + 2s 窗口」去重，auditd 与 `/proc` 快照重复上报只记一次信号，并优先保留 auditd 精确证据。
-  - 采集可信度分级：`collect_status.health` 区分 `healthy / partial / degraded / overloaded / unavailable` 并给出 `health_reasons`（未知 syscall、轮转缺口、队列丢弃、内核 audit lost、预算截断等），明确“没有发现异常 ≠ 没有攻击”。Linux 下启用 `--perf` 时 Agent 自动设置 `nice=10`，业务优先于监控进程。
+  - audit 跨批事件组装：增量读取以 `(timestamp, seq)` 为键维护有界 `pending`（≤256）/ `emitted`（≤4096）缓存与 30s TTL；日志启用 `EOE` 结束标记时只在 EOE 到达后输出完整事件，避免 2MB 读取边界或轮转把一条 SYSCALL/PATH/EXECVE/EOE 事件拆开误报；未启用 EOE 的旧日志按原有即时输出语义处理。
+  - 采集可信度分级：`collect_status.health` 区分 `healthy / partial / degraded / overloaded / unavailable` 并给出 `health_reasons`（未知 syscall、轮转缺口、队列丢弃、内核 audit lost、预算截断、spool 淘汰等），明确“没有发现异常 ≠ 没有攻击”。Linux 下启用 `--perf` 时 Agent 自动设置 `nice=10`，业务优先于监控进程。
 - **说明**：容器重启/重建/消失等生命周期事件、镜像/资产台账不在本链路范围内；本链路只关注"运行中环境出现异常行为并定位入侵节点"。
 
 ### 非侵入与性能保证
@@ -94,6 +95,8 @@ Linux 主机安全巡检平台：**Agent（虚机 / 容器 / 数据库服务器�
 - **统一 ResourceManager**（`internal/agent/resource.go`）：周期性采集 Agent 自身 CPU（`/proc/self/stat`）、RSS（`/proc/self/status`）、Goroutine 数、队列长度/丢弃数、扫描耗时、内核 `audit_backlog` / `audit_lost`，按 `normal / pressure / critical` 三态管理；进入降级需连续 3 次超限、恢复需连续 6 次正常（滞回，且 `critical → pressure → normal` 逐级恢复）。
 - **按需深检**：`maps/fd/fdinfo` 只在 `NORMAL/PRESSURE` 下按预算执行，`CRITICAL` 暂停并保留已有基线（恢复后不会误报为新增映射）；`--proc-state-interval` 可独立降低深检频率。
 - **有界扫描预算**（`internal/behavior/budget.go`）：`/proc` 快照与容器归属解析受时间 + 条目双上限约束；同 cgroup 进程的 `ContainerRef` 按 cgroup 内容缓存，避免逐进程重复读 `root/etc/hostname`；巡检目录遍历 `WalkOptions.MaxEntries` 默认 20000。
+- **服务进程自身状态两阶段深检**（`internal/behavior/procstate.go`）：阶段一只读 `comm/stat` 轻量筛选服务角色，普通进程不消耗深检预算；阶段二仅对服务角色做 `maps/fd/fdinfo/status` 深检，使用 `budget.Deadline()` 逐阶段检查截止时间、单进程最多 100ms、maps 上限 1MB、FD 上限 512、单轮最多深检 64 个服务进程，并按轮转起点推进避免高 PID 服务进程长期饿死。Go 普通文件读取无法强制中断，因此以“分阶段截止时间 + 读取大小/条目上限”控制实际耗时，并记录 `TimedOut` 与 `Truncated`。**只有 `Complete=true` 的完整扫描才清理历史基线**；被预算/数量截断时保留未检查进程的旧基线，避免误判退出后下轮重新“首次观察”造成重复告警。
+- **本地 spool 磁盘容量保护**（`internal/agent/spool.go`）：总容量 100MB、单文件 256KB、普通事件保留 7 天；容量不足时“普通优先、最旧优先”淘汰，高危事件（`incident-*` 与 Critical/High 异常）优先保留，仍不足时记录 `spool_dropped_total` 并在 `collect_status.perf` / `health_reasons` 中显式上报，绝不静默占满业务磁盘。
 - **优先级有界队列**（`internal/agent/auditpump.go`）：Critical/High 队列 4096、普通队列 2048；队列接近 90% 时暂停消费且不提交 audit 游标；溢出优先淘汰普通事件，记录 `event_queue_dropped_total`，与内核 `audit_lost_total` 严格区分。
 - **可观察性**：心跳 `collect_status.perf` 上报全部指标与降级原因，Web 主机卡片显示 `Agent 正常/资源压力/严重压力 · RSS · CPU`；`--perf=false` 或 `performance_enabled: false` 可关闭自适应降级（仅保留静态上限）。
 - **新增参数/配置**：`--perf`、`--proc-state-interval`；`config.yaml` 的 `performance_enabled`、`max_proc_scan_ms`、`max_proc_scan`、`pressure_rss_mb`、`critical_rss_mb`、`max_spool_per_round`。
@@ -268,6 +271,7 @@ go build -o bin/linux_Sentinel_Sec .
 
 - systemd：`deploy/sentinel-server.service`、`deploy/sentinel-agent.service`
 - Docker / Compose：`deploy/Dockerfile`、`deploy/docker-compose.yml`（只部署服务端；Agent 直接装在物理机/虚拟机上，不进入业务容器）
+- **上报安全**：当前内建为 `http://` + `Authorization: Bearer <token>`，上报内容包含命令行、进程链、内网地址与证据；生产环境应在服务端前置 HTTPS/TLS 反向代理（或内网专线），不要明文跨不可信网络传输。原生 HTTPS 校验、双向 TLS 与 Token 轮换尚未内置，列入后续批次。
 
 ## 单机 CLI 模式（不依赖服务端）
 

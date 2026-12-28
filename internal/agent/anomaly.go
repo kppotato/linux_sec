@@ -491,34 +491,25 @@ func pushIncidents(ctx context.Context, opt Options, rep *model.IncidentReport) 
 
 // spoolIncidents 入侵节点上报失败时暂存本地，下周期补发。
 func spoolIncidents(dir string, rep *model.IncidentReport) (string, error) {
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return "", err
-	}
 	data, err := json.Marshal(rep)
 	if err != nil {
 		return "", err
 	}
-	path := filepath.Join(dir, fmt.Sprintf("incident-%d.json", time.Now().UnixNano()))
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return "", err
-	}
-	return path, os.Rename(tmp, path)
+	return spoolWrite(dir, "incident-", data, true, 0)
 }
 
 // spoolAnomalies 异常上报失败时暂存本地，下周期补发。
 func spoolAnomalies(dir string, rep *model.AnomalyReport) (string, error) {
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return "", err
-	}
 	data, err := json.Marshal(rep)
 	if err != nil {
 		return "", err
 	}
-	path := filepath.Join(dir, fmt.Sprintf("anomaly-%d.json", time.Now().UnixNano()))
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return "", err
+	highRisk := false
+	for _, ev := range rep.Events {
+		if ev.Severity == model.Critical || ev.Severity == model.High {
+			highRisk = true
+			break
+		}
 	}
-	return path, os.Rename(tmp, path)
+	return spoolWrite(dir, "anomaly-", data, highRisk, 0)
 }

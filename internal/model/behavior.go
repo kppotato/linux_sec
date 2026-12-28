@@ -190,6 +190,7 @@ type PerfStatus struct {
 	QueueLength         int     `json:"event_queue_length"`
 	QueueCapacity       int     `json:"event_queue_capacity"`
 	QueueDropped        int64   `json:"event_queue_dropped_total"`
+	SpoolDropped        int64   `json:"spool_dropped_total,omitempty"`
 	AuditBacklog        int64   `json:"audit_backlog,omitempty"`
 	AuditBacklogLimit   int64   `json:"audit_backlog_limit,omitempty"`
 	AuditLost           int64   `json:"audit_lost_total,omitempty"`

@@ -120,6 +120,7 @@ func (rm *ResourceManager) Sample(now time.Time, queueLen, queueCap int, queueDr
 		QueueLength:         queueLen,
 		QueueCapacity:       queueCap,
 		QueueDropped:        queueDropped,
+		SpoolDropped:        SpoolDropped(),
 		AuditBacklog:        backlog,
 		AuditBacklogLimit:   limit,
 		AuditLost:           kernelLost,
@@ -348,6 +349,9 @@ func EvaluateCollectHealth(cs *model.CollectStatus, perf *model.PerfStatus, scan
 		}
 		if perf.AuditLost > 0 {
 			reasons = append(reasons, "Linux 内核 audit 事件丢失")
+		}
+		if perf.SpoolDropped > 0 {
+			reasons = append(reasons, "本地 spool 容量保护已淘汰/拒绝事件")
 		}
 	}
 	for _, src := range []struct {

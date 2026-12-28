@@ -49,6 +49,14 @@ func (b *ScanBudget) Allow() bool {
 	return true
 }
 
+// Deadline 返回本轮扫描截止时间（零值表示不限）。
+func (b *ScanBudget) Deadline() time.Time {
+	if b == nil {
+		return time.Time{}
+	}
+	return b.deadline
+}
+
 // Expired 判断时间预算是否已耗尽。
 func (b *ScanBudget) Expired() bool {
 	if b == nil || b.deadline.IsZero() {

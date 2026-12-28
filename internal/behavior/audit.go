@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -24,25 +25,34 @@ import (
 
 // auditEntry 一条 audit 事件（同一 msg=audit(ts:seq) 的多条记录合并）。
 type auditEntry struct {
-	ts      time.Time
-	seq     string
-	order   int
-	typ     string
-	fields  map[string]string
-	paths   []string
-	saddr   string
-	args    []string
-	argc    int
-	success bool
-	pid     int
-	ppid    int
-	uid     int
-	euid    int
-	exit    int
-	exe     string
-	key     string
-	cwd     string
+	ts        time.Time
+	seq       string
+	order     int
+	typ       string
+	fields    map[string]string
+	paths     []string
+	saddr     string
+	args      []string
+	argc      int
+	success   bool
+	pid       int
+	ppid      int
+	uid       int
+	euid      int
+	exit      int
+	exe       string
+	key       string
+	cwd       string
+	eoe       bool      // 已收到 EOE（end of event）结束标记
+	firstSeen time.Time // 首次进入组装缓存的时间（离线回放旧日志时避免按 ts 立即超时）
 }
+
+// 跨读取批次的 audit 事件组装缓存上限与 TTL。
+const (
+	auditAssemblyMaxPending = 256
+	auditAssemblyMaxEmitted = 4096
+	auditAssemblyTTL        = 30 * time.Second
+)
 
 // 常见 audit 架构标识（audit 记录中的 arch= 字段，十六进制小写）。
 const (
@@ -127,7 +137,10 @@ func ParseAuditLog(data []byte) (execs []model.ExecEvent, files []model.FileEven
 
 // ParseAuditLogWithStats 同 ParseAuditLog，额外返回无法解析的记录统计。
 func ParseAuditLogWithStats(data []byte) (execs []model.ExecEvent, files []model.FileEvent, nets []model.NetEvent, stats AuditStats) {
-	entries := parseAuditEntries(string(data))
+	return convertAuditEntries(parseAuditEntries(string(data)))
+}
+
+func convertAuditEntries(entries []*auditEntry) (execs []model.ExecEvent, files []model.FileEvent, nets []model.NetEvent, stats AuditStats) {
 	for _, e := range entries {
 		sys, ok := resolveAuditSyscall(e)
 		if !ok {
@@ -229,6 +242,124 @@ func parseAuditEntries(content string) []*auditEntry {
 		}
 	}
 	return list
+}
+
+// parseAuditEntriesIncremental 按 (ts, seq) 跨读取批次组装 audit 事件。
+// 一个 audit 事件由多条记录组成（SYSCALL/PATH/CWD/EXECVE/EOE），可能被 2MB 读取边界
+// 或日志轮转拆分为多次 Poll；pending 缓存跨批保留未完整事件，emitted 防止重复输出。
+func parseAuditEntriesIncremental(content string, pending map[string]*auditEntry, emitted map[string]time.Time, seenEOE *bool, now time.Time) []*auditEntry {
+	for _, line := range strings.Split(content, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		typ := lineField(line, "type")
+		if typ == "" {
+			continue
+		}
+		ts, seq, rest, ok := parseAuditMsg(line)
+		if !ok {
+			continue
+		}
+		k := seq + ":" + ts.Format("2006-01-02T15:04:05")
+		if _, done := emitted[k]; done {
+			continue
+		}
+		e := pending[k]
+		if e == nil {
+			e = &auditEntry{ts: ts, seq: seq, fields: map[string]string{}, firstSeen: now}
+			pending[k] = e
+		}
+		switch typ {
+		case "EOE":
+			e.eoe = true
+			*seenEOE = true
+		case "SYSCALL":
+			e.typ = "SYSCALL"
+			fields := parseAuditKV(rest)
+			for kk, vv := range fields {
+				e.fields[kk] = vv
+			}
+			e.pid, _ = strconv.Atoi(e.fields["pid"])
+			e.ppid, _ = strconv.Atoi(e.fields["ppid"])
+			e.uid, _ = strconv.Atoi(e.fields["uid"])
+			e.euid, _ = strconv.Atoi(e.fields["euid"])
+			e.exit, _ = strconv.Atoi(e.fields["exit"])
+			e.success = e.fields["success"] == "yes"
+			e.exe = e.fields["exe"]
+			e.key = e.fields["key"]
+		case "EXECVE":
+			fields := parseAuditKV(rest)
+			e.argc, _ = strconv.Atoi(fields["argc"])
+			for i := 0; i < e.argc; i++ {
+				v := fields["a"+strconv.Itoa(i)]
+				e.args = append(e.args, decodeAuditValue(v))
+			}
+		case "PATH":
+			fields := parseAuditKV(rest)
+			e.paths = append(e.paths, decodeAuditValue(fields["name"]))
+		case "CWD":
+			fields := parseAuditKV(rest)
+			e.cwd = decodeAuditValue(fields["cwd"])
+		case "SOCKADDR":
+			fields := parseAuditKV(rest)
+			e.saddr = fields["saddr"]
+		}
+	}
+	// 输出已完整（EOE 到达）、日志不含 EOE 或超 TTL 的组装事件。
+	var out []*auditEntry
+	for k, e := range pending {
+		if !*seenEOE || e.eoe || now.Sub(e.firstSeen) > auditAssemblyTTL {
+			out = append(out, e)
+			delete(pending, k)
+			emitted[k] = now
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].ts.Equal(out[j].ts) {
+			return out[i].ts.Before(out[j].ts)
+		}
+		return out[i].seq < out[j].seq
+	})
+	pruneAuditCache(pending, auditAssemblyMaxPending, now)
+	pruneAuditCacheTime(emitted, auditAssemblyMaxEmitted, now)
+	return out
+}
+
+func pruneAuditCache(cache map[string]*auditEntry, max int, now time.Time) {
+	for k, e := range cache {
+		if now.Sub(e.firstSeen) > auditAssemblyTTL {
+			delete(cache, k)
+		}
+	}
+	for len(cache) > max {
+		var oldest string
+		var at time.Time
+		for k, e := range cache {
+			if oldest == "" || e.firstSeen.Before(at) {
+				oldest, at = k, e.firstSeen
+			}
+		}
+		delete(cache, oldest)
+	}
+}
+
+func pruneAuditCacheTime(cache map[string]time.Time, max int, now time.Time) {
+	for k, at := range cache {
+		if now.Sub(at) > auditAssemblyTTL {
+			delete(cache, k)
+		}
+	}
+	for len(cache) > max {
+		var oldest string
+		var at time.Time
+		for k, v := range cache {
+			if oldest == "" || v.Before(at) {
+				oldest, at = k, v
+			}
+		}
+		delete(cache, oldest)
+	}
 }
 
 // lineField 提取行首的 key=value（如 type=SYSCALL）。
@@ -596,6 +727,9 @@ type AuditTailer struct {
 	lostBytes   int64
 	lastGap     bool
 	committed   bool
+	pending     map[string]*auditEntry // 跨读取批次组装未完整事件
+	emitted     map[string]time.Time   // 已输出事件键，防止跨批重复
+	seenEOE     bool                   // 日志中是否出现 EOE 结束标记
 }
 
 // NewAuditTailer 创建仅内存游标的增量读取器（测试/临时用）。
@@ -847,7 +981,14 @@ func (t *AuditTailer) Poll() (execs []model.ExecEvent, files []model.FileEvent, 
 }
 
 func (t *AuditTailer) parseAndCount(data []byte) (execs []model.ExecEvent, files []model.FileEvent, nets []model.NetEvent, stats AuditStats) {
-	execs, files, nets, stats = ParseAuditLogWithStats(data)
+	if t.pending == nil {
+		t.pending = map[string]*auditEntry{}
+	}
+	if t.emitted == nil {
+		t.emitted = map[string]time.Time{}
+	}
+	entries := parseAuditEntriesIncremental(string(data), t.pending, t.emitted, &t.seenEOE, time.Now())
+	execs, files, nets, stats = convertAuditEntries(entries)
 	t.unsupported += int64(stats.Unsupported)
 	return
 }

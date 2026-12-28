@@ -271,7 +271,9 @@ func Execute(args []string) int {
 		perf := rm.Sample(now, queueLen, queueCap, queueDropped, 0, auditLost,
 			scanDur, scanCount, deepSkipped)
 		status.Perf = perf
-		EvaluateCollectHealth(&status, perf, scanTruncated, deepSkipped > lastDeepSkipped)
+		procRes := procWatcher.ScanResult()
+		EvaluateCollectHealth(&status, perf, scanTruncated,
+			procRes.Truncated || deepSkipped > lastDeepSkipped)
 		lastDeepSkipped = deepSkipped
 		rep.CollectStatus = &status
 		complete := !status.DegradedNow()
@@ -467,19 +469,12 @@ func pushReport(ctx context.Context, opt Options, rep *model.AgentReport) error 
 
 // spoolReport 把报告暂存到本地队列。
 func spoolReport(dir string, rep *model.AgentReport) (string, error) {
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return "", err
-	}
 	data, err := json.Marshal(rep)
 	if err != nil {
 		return "", err
 	}
-	path := filepath.Join(dir, rep.ReportID+".json")
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return "", err
-	}
-	return path, os.Rename(tmp, path)
+	// 完整报告属于低优先级普通事件，受 spool 总量/单文件/保留期上限保护。
+	return spoolWrite(dir, "", data, false, 0)
 }
 
 // drainSpool 尝试补发暂存队列，返回成功条数；maxFiles<=0 时不限制（兼容旧调用）。
