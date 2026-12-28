@@ -1,0 +1,14 @@
+bin/
+*.exe
+testdata/fixtures/
+testdata/fixture-root/
+testdata/server-data/
+testdata/agent-state/
+testdata/demo-output.txt
+testdata/*.log
+sentinel-state/
+data/
+*.log
+.idea/
+.vscode/
+.workbuddy-ai/

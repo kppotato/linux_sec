@@ -1,0 +1,15 @@
+[Unit]
+Description=Linux Sentinel Sec Agent (主机安全巡检采集)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# 建议用 root 运行以读取 /etc/shadow、/proc/*/environ；权限不足时对应检查项会自动跳过并标注
+ExecStart=/usr/local/bin/sentinel agent --server http://10.0.0.5:8080 --token change-me --interval 5m --state-dir /var/lib/sentinel-agent --config /etc/sentinel/config.yaml
+Restart=always
+RestartSec=5
+StateDirectory=sentinel-agent
+
+[Install]
+WantedBy=multi-user.target

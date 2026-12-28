@@ -1,0 +1,31 @@
+# linux_Sentinel_Sec 默认配置（精简 YAML 子集）
+# 修改后无需重新编译，运行时通过 --config 指定即可。
+
+# 判定“近期变更”的天数窗口
+recent_days: 7
+# 登录日志回溯天数（用于 wtmp 统计）
+log_days: 7
+# 单文件读取上限（字节）
+max_file_size: 8388608
+# 单个检查项最多输出的发现数，防止刷屏
+max_findings_per_check: 200
+
+# SUID/SGID 扫描目录
+suid_dirs: [/bin, /sbin, /usr/bin, /usr/sbin, /usr/local, /opt, /tmp, /var/tmp, /dev/shm, /home]
+# 近期变更扫描目录
+recent_dirs: [/etc, /usr/bin, /usr/sbin, /usr/local/bin, /usr/local/sbin, /bin, /sbin, /root/.ssh, /var/spool/cron]
+# 认证日志候选路径（支持通配）
+auth_log_files: [/var/log/secure, /var/log/auth.log, /var/log/auth.log.1, /var/log/secure-2*]
+# 需要告警的监听端口
+suspicious_ports: [4444, 4445, 1337, 31337, 6667, 6666, 5555, 8888, 9001, 1080, 3389, 5900, 6379, 11211, 27017]
+
+# 白名单（不告警）
+whitelist_ips: []
+whitelist_users: [root]
+
+# 忽略的路径前缀
+exclude_paths: []
+
+# 仅运行 / 跳过检查项（留空表示按命令行参数）
+enabled_checks: []
+disabled_checks: []

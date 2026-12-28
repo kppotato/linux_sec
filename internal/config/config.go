@@ -1,0 +1,248 @@
+// Package config 提供巡检配置加载。支持一个精简的 YAML 子集
+// （顶层 key: value、行内列表 [a, b]、块列表 "- item"、# 注释），
+// 不引入第三方依赖，保证离线可编译。
+package config
+
+import (
+	"bufio"
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+)
+
+// Config 巡检配置。
+type Config struct {
+	// RecentDays 判定“近期变更”的天数窗口，默认 7。
+	RecentDays int `yaml:"recent_days"`
+	// LogDays 日志回溯天数（仅用于提示），默认 7。
+	LogDays int `yaml:"log_days"`
+	// MaxFileSize 单文件读取上限（字节），默认 8MB。
+	MaxFileSize int64 `yaml:"max_file_size"`
+	// SUIDDirs SUID/SGID 扫描目录，默认常见系统与可写目录。
+	SUIDDirs []string `yaml:"suid_dirs"`
+	// RecentDirs 近期变更扫描目录。
+	RecentDirs []string `yaml:"recent_dirs"`
+	// WhitelistIPs 登录/爆破白名单 IP。
+	WhitelistIPs []string `yaml:"whitelist_ips"`
+	// WhitelistUsers 账号白名单用户（不参与弱口令/空口令等告警）。
+	WhitelistUsers []string `yaml:"whitelist_users"`
+	// ExcludePaths 检查时忽略的路径前缀。
+	ExcludePaths []string `yaml:"exclude_paths"`
+	// EnabledChecks 仅运行这些检查项（为空表示全部）。
+	EnabledChecks []string `yaml:"enabled_checks"`
+	// DisabledChecks 跳过的检查项。
+	DisabledChecks []string `yaml:"disabled_checks"`
+	// MaxFindingsPerCheck 单个检查项最多输出的发现数（防刷屏），默认 200。
+	MaxFindingsPerCheck int `yaml:"max_findings_per_check"`
+	// AuthLogFiles 认证日志候选路径。
+	AuthLogFiles []string `yaml:"auth_log_files"`
+	// SuspiciousPorts 需要关注的监听端口。
+	SuspiciousPorts []int `yaml:"suspicious_ports"`
+}
+
+// Default 返回默认配置。
+func Default() *Config {
+	return &Config{
+		RecentDays:     7,
+		LogDays:        7,
+		MaxFileSize:    8 << 20,
+		MaxFindingsPerCheck: 200,
+		SUIDDirs: []string{"/bin", "/sbin", "/usr/bin", "/usr/sbin", "/usr/local", "/opt", "/tmp", "/var/tmp", "/dev/shm", "/home"},
+		RecentDirs: []string{"/etc", "/usr/bin", "/usr/sbin", "/usr/local/bin", "/usr/local/sbin", "/bin", "/sbin", "/root/.ssh", "/var/spool/cron"},
+		AuthLogFiles: []string{"/var/log/secure", "/var/log/auth.log", "/var/log/auth.log.1", "/var/log/secure-2*"},
+		SuspiciousPorts: []int{4444, 4445, 1337, 31337, 6667, 6666, 5555, 8888, 9001, 1080, 3389, 5900, 6379, 11211, 27017},
+		WhitelistUsers: []string{"root"},
+	}
+}
+
+// Load 加载配置文件；路径不存在时返回默认配置与 nil 错误。
+func Load(path string) (*Config, error) {
+	cfg := Default()
+	if strings.TrimSpace(path) == "" {
+		return cfg, nil
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return cfg, nil
+		}
+		return nil, err
+	}
+	defer f.Close()
+
+	kv := map[string][]string{}
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	currentKey := ""
+	for sc.Scan() {
+		raw := sc.Text()
+		line := strings.TrimSpace(stripComment(raw))
+		if line == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "- ") || line == "-" {
+			if currentKey == "" {
+				continue
+			}
+			item := strings.TrimSpace(strings.TrimPrefix(line, "-"))
+			kv[currentKey] = append(kv[currentKey], unquote(item))
+			continue
+		}
+		idx := strings.Index(line, ":")
+		if idx < 0 {
+			continue
+		}
+		key := strings.TrimSpace(line[:idx])
+		val := strings.TrimSpace(line[idx+1:])
+		currentKey = key
+		if val == "" {
+			// 可能是块列表开始
+			if _, ok := kv[key]; !ok {
+				kv[key] = nil
+			}
+			continue
+		}
+		if strings.HasPrefix(val, "[") && strings.HasSuffix(val, "]") {
+			inner := strings.TrimSpace(val[1 : len(val)-1])
+			if inner != "" {
+				for _, part := range strings.Split(inner, ",") {
+					kv[key] = append(kv[key], unquote(strings.TrimSpace(part)))
+				}
+			}
+			continue
+		}
+		kv[key] = []string{unquote(val)}
+	}
+	if err := sc.Err(); err != nil {
+		return nil, err
+	}
+
+	for k, vs := range kv {
+		if len(vs) == 0 {
+			continue
+		}
+		v := vs[0]
+		switch k {
+		case "recent_days":
+			if n, err := strconv.Atoi(v); err == nil && n > 0 {
+				cfg.RecentDays = n
+			}
+		case "log_days":
+			if n, err := strconv.Atoi(v); err == nil && n > 0 {
+				cfg.LogDays = n
+			}
+		case "max_file_size":
+			if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
+				cfg.MaxFileSize = n
+			}
+		case "max_findings_per_check":
+			if n, err := strconv.Atoi(v); err == nil && n > 0 {
+				cfg.MaxFindingsPerCheck = n
+			}
+		case "suid_dirs":
+			cfg.SUIDDirs = vs
+		case "recent_dirs":
+			cfg.RecentDirs = vs
+		case "whitelist_ips":
+			cfg.WhitelistIPs = vs
+		case "whitelist_users":
+			cfg.WhitelistUsers = vs
+		case "exclude_paths":
+			cfg.ExcludePaths = vs
+		case "enabled_checks":
+			cfg.EnabledChecks = vs
+		case "disabled_checks":
+			cfg.DisabledChecks = vs
+		case "auth_log_files":
+			cfg.AuthLogFiles = vs
+		case "suspicious_ports":
+			var ports []int
+			for _, s := range vs {
+				if n, err := strconv.Atoi(s); err == nil {
+					ports = append(ports, n)
+				}
+			}
+			if len(ports) > 0 {
+				cfg.SuspiciousPorts = ports
+			}
+		}
+	}
+	return cfg, nil
+}
+
+func stripComment(line string) string {
+	inSingle, inDouble := false, false
+	for i := 0; i < len(line); i++ {
+		switch line[i] {
+		case '\'':
+			if !inDouble {
+				inSingle = !inSingle
+			}
+		case '"':
+			if !inSingle {
+				inDouble = !inDouble
+			}
+		case '#':
+			if !inSingle && !inDouble {
+				if i == 0 || line[i-1] == ' ' || line[i-1] == '\t' {
+					return line[:i]
+				}
+			}
+		}
+	}
+	return line
+}
+
+func unquote(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) >= 2 {
+		if (s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'') {
+			return s[1 : len(s)-1]
+		}
+	}
+	return s
+}
+
+// Contains 判断列表是否包含目标（忽略大小写与首尾空白）。
+func Contains(list []string, target string) bool {
+	target = strings.TrimSpace(strings.ToLower(target))
+	for _, s := range list {
+		if strings.ToLower(strings.TrimSpace(s)) == target {
+			return true
+		}
+	}
+	return false
+}
+
+// ContainsInt 判断整型列表是否包含目标。
+func ContainsInt(list []int, target int) bool {
+	for _, v := range list {
+		if v == target {
+			return true
+		}
+	}
+	return false
+}
+
+// HasPrefixAny 判断路径是否命中任一前缀。
+func HasPrefixAny(path string, prefixes []string) bool {
+	for _, p := range prefixes {
+		p = strings.TrimRight(strings.TrimSpace(p), "/")
+		if p == "" {
+			continue
+		}
+		if path == p || strings.HasPrefix(path, p+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// Validate 基础校验。
+func (c *Config) Validate() error {
+	if c.RecentDays <= 0 {
+		return fmt.Errorf("recent_days 必须为正整数")
+	}
+	return nil
+}

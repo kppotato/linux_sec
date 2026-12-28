@@ -1,0 +1,16 @@
+services:
+  # 只部署服务端；Agent 直接安装在物理机/虚拟机上（见 deploy/sentinel-agent.service），不进入容器
+  sentinel-server:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    container_name: sentinel-server
+    command: ["server", "--listen", ":8080", "--data", "/data", "--token", "${SENTINEL_TOKEN:-change-me}"]
+    ports:
+      - "8080:8080"
+    volumes:
+      - sentinel-data:/data
+    restart: unless-stopped
+
+volumes:
+  sentinel-data:

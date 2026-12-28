@@ -1,0 +1,369 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Linux Sentinel Sec · 主机入侵与异常监控</title>
+<style>
+  :root{
+    --bg:#f3f5f9; --card:#ffffff; --text:#1f2329; --muted:#646a73; --line:#e5e8ef;
+    --critical:#d93025; --high:#e8710a; --medium:#e0a800; --low:#1a73e8; --info:#80868b;
+    --accent:#2563eb; --ok:#188038; --shadow:0 1px 3px rgba(16,24,40,.06),0 1px 2px rgba(16,24,40,.04);
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;padding:0;background:var(--bg);color:var(--text);font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}
+  a{color:var(--accent);text-decoration:none}
+  .wrap{max-width:1400px;margin:0 auto;padding:20px 24px 60px}
+  header.top{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-bottom:18px;flex-wrap:wrap}
+  .brand{display:flex;align-items:center;gap:12px}
+  .logo{width:38px;height:38px;border-radius:10px;background:linear-gradient(135deg,#2563eb,#0ea5e9);display:flex;align-items:center;justify-content:center;color:#fff;font-weight:700;font-size:16px}
+  .brand h1{font-size:19px;margin:0;font-weight:650}
+  .brand small{display:block;color:var(--muted);font-size:12px;font-weight:400}
+  .top-actions{display:flex;align-items:center;gap:10px;color:var(--muted);font-size:12px}
+  .btn{border:1px solid var(--line);background:#fff;color:var(--text);border-radius:8px;padding:7px 12px;cursor:pointer;font-size:13px}
+  .btn:hover{border-color:#c9d2e0;background:#f8fafc}
+  .btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  .btn.small{padding:4px 9px;font-size:12px}
+  .kpis{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px;margin-bottom:16px}
+  .kpi{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px 18px;box-shadow:var(--shadow)}
+  .kpi .label{color:var(--muted);font-size:12px;margin-bottom:6px}
+  .kpi .value{font-size:26px;font-weight:700;line-height:1.2}
+  .kpi .sub{font-size:12px;color:var(--muted);margin-top:4px}
+  .kpi.crit .value{color:var(--critical)} .kpi.warn .value{color:var(--high)} .kpi.good .value{color:var(--ok)}
+  .panel{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px 18px;box-shadow:var(--shadow);margin-bottom:16px}
+  .panel h3{margin:0 0 12px;font-size:14px;font-weight:650;display:flex;justify-content:space-between;align-items:center;gap:10px}
+  .panel h3 span.hint{font-weight:400;color:var(--muted);font-size:12px}
+  .toolbar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:12px}
+  .toolbar input[type=search]{border:1px solid var(--line);border-radius:8px;padding:7px 10px;font-size:13px;background:#fff;color:var(--text);outline:none;min-width:220px}
+  .toolbar input[type=search]:focus{border-color:var(--accent)}
+  .chips{display:flex;gap:6px;flex-wrap:wrap}
+  .chip{border:1px solid var(--line);background:#fff;border-radius:999px;padding:4px 11px;font-size:12px;cursor:pointer;color:var(--muted);user-select:none}
+  .chip.active{background:#e8f0fe;border-color:#b6cdfb;color:#1d4ed8;font-weight:600}
+  .agents{display:grid;grid-template-columns:repeat(auto-fill,minmax(330px,1fr));gap:14px}
+  .agent{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:15px 16px;box-shadow:var(--shadow);cursor:pointer;transition:border-color .15s,transform .15s}
+  .agent:hover{border-color:#b9c8e6;transform:translateY(-1px)}
+  .agent.compromised{border-color:#f3b4ae;background:#fffafa}
+  .agent .head{display:flex;justify-content:space-between;align-items:flex-start;gap:10px}
+  .agent .host{font-size:15px;font-weight:650;word-break:break-all}
+  .agent .id{font-size:11px;color:var(--muted);font-family:ui-monospace,Menlo,Consolas,monospace}
+  .status{display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--muted);white-space:nowrap}
+  .status i{width:8px;height:8px;border-radius:50%;display:inline-block}
+  .status.on i{background:#22c55e;box-shadow:0 0 0 3px rgba(34,197,94,.15)}
+  .status.off i{background:#9aa3af}
+  .score-row{display:flex;align-items:center;gap:12px;margin:12px 0 8px}
+  .score{font-size:30px;font-weight:750;line-height:1;min-width:56px}
+  .grade{font-size:12px;color:var(--muted)}
+  .mini-sev{display:flex;gap:6px;flex-wrap:wrap;font-size:11px}
+  .mini-sev span{padding:1px 7px;border-radius:999px;background:#f3f4f6;color:var(--muted)}
+  .mini-sev .s-critical{background:#fdecea;color:#b3261e;font-weight:600}
+  .mini-sev .s-high{background:#fef0e3;color:#b45309;font-weight:600}
+  .badges{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
+  .badge{font-size:11px;padding:2px 8px;border-radius:6px;background:#f3f4f6;color:#4b5563;border:1px solid #e5e7eb}
+  .badge.rt-container{background:#ecfeff;color:#0e7490;border-color:#cffafe}
+  .badge.rt-vm{background:#eef2ff;color:#4338ca;border-color:#e0e7ff}
+  .badge.rt-physical{background:#f0fdf4;color:#15803d;border-color:#dcfce7}
+  .badge.role-db{background:#fdf2f8;color:#9d174d;border-color:#fce7f3}
+  .badge.danger{background:#fdecea;color:#b3261e;border-color:#f8c9c4;font-weight:600}
+  .badge.warnb{background:#fef0e3;color:#b45309;border-color:#f8d3ae;font-weight:600}
+  .meta-line{font-size:12px;color:var(--muted);margin-top:8px;display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap}
+  .reasons{font-size:12px;color:#b3261e;margin-top:6px;line-height:1.5}
+  .sev-tag{font-size:11px;font-weight:700;padding:2px 7px;border-radius:6px;white-space:nowrap}
+  .sev-tag.critical{background:#fdecea;color:#b3261e}
+  .sev-tag.high{background:#fef0e3;color:#b45309}
+  .sev-tag.medium{background:#fef7db;color:#8a6100}
+  .sev-tag.low{background:#e8f0fe;color:#1d4ed8}
+  .sev-tag.info{background:#f1f3f5;color:#5f6368}
+  .empty{color:var(--muted);text-align:center;padding:30px 10px;font-size:13px}
+  .finding{border:1px solid var(--line);border-radius:10px;padding:11px 13px;background:#fff;margin-bottom:8px}
+  .finding .fhead{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+  .finding .fid{font-size:11px;color:var(--muted);font-family:ui-monospace,Menlo,Consolas,monospace}
+  .finding .ftitle{font-weight:600;font-size:13px}
+  .finding .frow{font-size:12px;color:#4b5563;margin-top:5px;word-break:break-word}
+  .finding .frow b{color:#374151;font-weight:600}
+  .target{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:11.5px;background:#f3f4f6;border-radius:4px;padding:0 4px}
+  .chain{display:flex;flex-wrap:wrap;align-items:center;gap:4px;font-size:12px}
+  .chain .arrow{color:#9aa3af}
+  details.fold{margin-top:10px}
+  details.fold>summary{cursor:pointer;color:var(--muted);font-size:12px;user-select:none;padding:4px 0}
+  .drawer-mask{position:fixed;inset:0;background:rgba(15,23,42,.35);display:none;z-index:40}
+  .drawer{position:fixed;top:0;right:0;bottom:0;width:min(860px,96vw);background:#f7f8fb;z-index:41;display:none;flex-direction:column;box-shadow:-8px 0 30px rgba(15,23,42,.18)}
+  .drawer.open,.drawer-mask.open{display:flex}
+  .drawer-head{background:#fff;border-bottom:1px solid var(--line);padding:16px 20px;display:flex;justify-content:space-between;align-items:flex-start;gap:12px}
+  .drawer-head h2{margin:0;font-size:17px}
+  .drawer-head .sub{font-size:12px;color:var(--muted);margin-top:3px}
+  .drawer-body{overflow:auto;padding:16px 20px 40px;display:flex;flex-direction:column;gap:14px}
+  .info-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px 16px}
+  .info-grid .k{font-size:11px;color:var(--muted)}
+  .info-grid .v{font-size:13px;word-break:break-all}
+  .toast{position:fixed;left:50%;bottom:26px;transform:translateX(-50%);background:#111827;color:#fff;padding:8px 16px;border-radius:8px;font-size:13px;opacity:0;transition:opacity .2s;z-index:60;pointer-events:none}
+  .toast.show{opacity:.92}
+  @media(max-width:1000px){.kpis{grid-template-columns:repeat(2,1fr)}}
+  @media(max-width:640px){.wrap{padding:14px}.kpis{grid-template-columns:1fr}.info-grid{grid-template-columns:1fr 1fr}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="top">
+    <div class="brand">
+      <div class="logo">S</div>
+      <div>
+        <h1>Linux Sentinel Sec <small>主机入侵与异常监控 · 本地判定 · 异常才上报 · 相同异常只报一次</small></h1>
+      </div>
+    </div>
+    <div class="top-actions">
+      <span id="updatedAt">加载中…</span>
+      <button class="btn small" id="autoBtn" title="自动刷新">自动刷新: 开</button>
+      <button class="btn small primary" id="refreshBtn">立即刷新</button>
+    </div>
+  </header>
+
+  <section class="kpis" id="kpis"></section>
+
+  <div class="panel">
+    <h3>活动异常 <span class="hint" id="anomalyHint"></span></h3>
+    <div class="toolbar">
+      <div class="chips" id="sevChips"></div>
+      <input type="search" id="anomalyQ" placeholder="搜索异常标题 / 主机 / 进程 / 路径…">
+    </div>
+    <div id="anomalies"></div>
+  </div>
+
+  <div class="panel">
+    <h3>主机 <span class="hint" id="hostHint"></span></h3>
+    <div class="toolbar">
+      <input type="search" id="hostQ" placeholder="搜索主机名 / ID / 角色 / 标签…">
+    </div>
+    <div class="agents" id="hosts"></div>
+    <details class="fold" id="normalFold" style="display:none">
+      <summary id="normalSummary"></summary>
+      <div class="agents" id="normalHosts" style="margin-top:10px"></div>
+    </details>
+  </div>
+</div>
+
+<div class="drawer-mask" id="mask"></div>
+<aside class="drawer" id="drawer">
+  <div class="drawer-head">
+    <div>
+      <h2 id="dHost">-</h2>
+      <div class="sub" id="dSub"></div>
+    </div>
+    <button class="btn small" id="dClose">关闭</button>
+  </div>
+  <div class="drawer-body" id="dBody"></div>
+</aside>
+<div class="toast" id="toast"></div>
+
+<script>
+const $ = id => document.getElementById(id);
+const SEV_LABEL = {critical:"严重", high:"高危", medium:"中危", low:"低危", info:"提示"};
+const RT_LABEL = {container:"容器", vm:"虚拟机", physical:"物理机", unknown:"未知"};
+const ROLE_MAP = {mysql:"MySQL",mariadb:"MariaDB",tidb:"TiDB",tikv:"TiKV",pd:"PD",tiflash:"TiFlash","tidb-binlog":"TiDB Binlog","tidb-cdc":"TiCDC",postgresql:"PostgreSQL",mongodb:"MongoDB",redis:"Redis",memcached:"Memcached",clickhouse:"ClickHouse",elasticsearch:"Elasticsearch",nginx:"Nginx",apache:"Apache",tomcat:"Tomcat",node:"Node.js","php-fpm":"PHP-FPM",kafka:"Kafka",rabbitmq:"RabbitMQ",docker:"Docker",containerd:"containerd",kubelet:"Kubelet"};
+const state = {overview:null, detail:null, sev:"", q:"", hostQ:"", auto:true, timer:null, currentId:null};
+
+function esc(s){return String(s==null?"":s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
+function toast(msg){const t=$("toast");t.textContent=msg;t.classList.add("show");setTimeout(()=>t.classList.remove("show"),1800);}
+function fmtTime(s){if(!s)return "-";const d=new Date(s);if(isNaN(d))return s;const p=n=>String(n).padStart(2,"0");return `${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;}
+function ago(s){if(!s)return "-";const t=new Date(s).getTime();if(isNaN(t))return "-";const sec=Math.max(0,(Date.now()-t)/1000);if(sec<60)return Math.floor(sec)+" 秒前";if(sec<3600)return Math.floor(sec/60)+" 分钟前";if(sec<86400)return Math.floor(sec/3600)+" 小时前";return Math.floor(sec/86400)+" 天前";}
+function roleText(role){const [cat,name]=role.split(":");return (ROLE_MAP[name]||name)+(cat==="database"?" 数据库":"");}
+
+async function api(path){
+  const resp = await fetch(path, {cache:"no-store"});
+  if(!resp.ok) throw new Error("HTTP "+resp.status);
+  return resp.json();
+}
+
+async function refresh(){
+  try{
+    state.overview = await api("/api/v1/overview");
+    $("updatedAt").textContent = "更新于 "+fmtTime(state.overview.generated_at);
+    renderAll();
+    if(state.currentId){ await loadDetail(state.currentId, true); }
+  }catch(e){ $("updatedAt").textContent = "刷新失败: "+e.message; }
+}
+
+function renderAll(){
+  renderKpis();
+  renderAnomalies();
+  renderHosts();
+}
+
+function renderKpis(){
+  const ov = state.overview; if(!ov) return;
+  const sc = ov.severity_counts || {};
+  $("kpis").innerHTML = `
+    <div class="kpi"><div class="label">纳管主机</div><div class="value">${ov.hosts_total||0}</div><div class="sub">在线 ${ov.hosts_online||0} · 离线 ${ov.hosts_offline||0}</div></div>
+    <div class="kpi ${(ov.active_anomalies||0)>0?'crit':'good'}"><div class="label">活动异常</div><div class="value">${ov.active_anomalies||0}</div><div class="sub">严重 ${sc.critical||0} · 高危 ${sc.high||0} · 受影响主机 ${ov.hosts_at_risk||0}</div></div>
+    <div class="kpi ${(ov.hosts_compromised||0)>0?'crit':'good'}"><div class="label">疑似被控制主机</div><div class="value">${ov.hosts_compromised||0}</div><div class="sub">行为事件 / 后门账号 / 特权容器 / 挖矿等</div></div>
+    <div class="kpi"><div class="label">已恢复异常</div><div class="value">${ov.resolved_anomalies||0}</div><div class="sub">连续 3 轮未再检出自动恢复 · 相同异常只报一次</div></div>`;
+}
+
+function anomalyMatches(a){
+  if(state.sev && a.severity !== state.sev) return false;
+  const q = state.q.toLowerCase();
+  if(q){
+    const hay = [a.title,a.hostname,a.agent_id,a.target,a.detail,a.rule,a.advice].join(" ").toLowerCase();
+    if(!hay.includes(q)) return false;
+  }
+  return true;
+}
+
+function chainHtml(chain){
+  if(!chain || !chain.length) return "";
+  const nodes = chain.map(n=>`<span class="target">${esc(n.comm)}(${n.pid}${n.uid!=null?" · uid="+n.uid:""})</span>`).join(`<span class="arrow">→</span>`);
+  const last = chain[chain.length-1];
+  const cmd = last && last.cmdline ? `<div class="frow"><b>命令行</b> <span class="target">${esc(last.cmdline)}</span></div>` : "";
+  return `<div class="frow"><b>进程链</b> <span class="chain">${nodes}</span></div>${cmd}`;
+}
+
+function anomalyCard(a, showHost){
+  return `<div class="finding">
+    <div class="fhead">
+      <span class="sev-tag ${esc(a.severity)}">${SEV_LABEL[a.severity]||esc(a.severity)}</span>
+      <span class="fid">${esc(a.rule||"")}</span>
+      <span class="ftitle">${esc(a.title)}</span>
+      ${showHost?`<a href="#" class="fid host-link" data-host="${esc(a.agent_id)}" style="margin-left:auto">${esc(a.hostname||a.agent_id)}</a>`:`<span class="fid" style="margin-left:auto">${fmtTime(a.last_seen)}</span>`}
+    </div>
+    ${showHost?`<div class="frow"><b>主机</b> ${esc(a.hostname||a.agent_id)} · <b>首次</b> ${fmtTime(a.first_seen)} · <b>最近</b> ${fmtTime(a.last_seen)}${a.count>1?` · 累计 ${a.count} 次`:""}</div>`:""}
+    ${a.target?`<div class="frow"><b>目标</b> <span class="target">${esc(a.target)}</span></div>`:""}
+    ${chainHtml(a.chain)}
+    ${a.detail?`<div class="frow"><b>证据</b> ${esc(a.detail)}</div>`:""}
+    ${a.advice?`<div class="frow"><b>建议</b> ${esc(a.advice)}</div>`:""}
+    ${a.mitre?`<div class="frow"><b>ATT&CK</b> ${esc(a.mitre)}</div>`:""}
+  </div>`;
+}
+
+function renderAnomalies(){
+  const ov = state.overview; if(!ov) return;
+  const all = ov.active || [];
+  const sc = ov.severity_counts || {};
+  const shown = all.filter(anomalyMatches);
+  $("anomalyHint").textContent = `活动 ${all.length} 条 · 严重 ${sc.critical||0} · 高危 ${sc.high||0}`;
+  $("sevChips").innerHTML = `
+    <span class="chip ${state.sev===''?'active':''}" data-sev="">全部 ${all.length}</span>
+    <span class="chip ${state.sev==='critical'?'active':''}" data-sev="critical">严重 ${sc.critical||0}</span>
+    <span class="chip ${state.sev==='high'?'active':''}" data-sev="high">高危 ${sc.high||0}</span>`;
+  $("anomalies").innerHTML = shown.map(a=>anomalyCard(a, true)).join("") || `<div class="empty">当前没有活动异常</div>`;
+  document.querySelectorAll("#sevChips .chip").forEach(el=>el.addEventListener("click",()=>{state.sev=el.dataset.sev;renderAnomalies();}));
+  document.querySelectorAll(".host-link").forEach(el=>el.addEventListener("click",e=>{e.preventDefault();openHost(el.dataset.host);}));
+}
+
+function hostMatches(h){
+  const q = state.hostQ.toLowerCase();
+  if(!q) return true;
+  const hay = [h.hostname,h.id,(h.system?.roles||[]).join(" "),(h.tags||[]).join(" "),h.runtime?.type||"",(h.compromise_reasons||[]).join(" ")].join(" ").toLowerCase();
+  return hay.includes(q);
+}
+
+function hostCard(h){
+  const rt = h.runtime?.type || "unknown";
+  const roles = (h.system?.roles||[]).map(r=>`<span class="badge ${r.startsWith('database:')?'role-db':''}">${esc(roleText(r))}</span>`).join("");
+  const tags = (h.tags||[]).map(t=>`<span class="badge">${esc(t)}</span>`).join("");
+  const scoreColor = h.score>=75?"#188038":(h.score>=60?"#b45309":"#d93025");
+  const reasons = (h.compromise_reasons||[]).length ? `<div class="reasons">被控制信号：${h.compromise_reasons.map(esc).join("；")}</div>` : "";
+  return `<div class="agent ${h.compromised?'compromised':''}" data-id="${esc(h.id)}">
+    <div class="head">
+      <div><div class="host">${esc(h.hostname||h.id)}</div><div class="id">${esc(h.id)}</div></div>
+      <span class="status ${h.online?'on':'off'}"><i></i>${h.online?"在线":"离线"}</span>
+    </div>
+    <div class="score-row">
+      <div class="score" style="color:${scoreColor}">${h.score}</div>
+      <div>
+        <div class="grade">${esc(h.grade||"")}</div>
+        <div class="mini-sev" style="margin-top:4px">
+          ${(h.summary?.critical||0)?`<span class="s-critical">严重 ${h.summary.critical}</span>`:""}
+          ${(h.summary?.high||0)?`<span class="s-high">高危 ${h.summary.high}</span>`:""}
+          ${h.active_anomalies?`<span class="s-critical">活动异常 ${h.active_anomalies}</span>`:`<span>无活动异常</span>`}
+        </div>
+      </div>
+    </div>
+    ${reasons}
+    <div class="badges">
+      ${h.compromised?`<span class="badge danger">疑似被控制</span>`:""}
+      ${h.active_anomalies?`<span class="badge warnb">活动异常 ${h.active_anomalies}</span>`:""}
+      <span class="badge rt-${esc(rt)}">${RT_LABEL[rt]||esc(rt)}${h.runtime?.virt?" · "+esc(h.runtime.virt):""}</span>
+      ${roles}${tags}
+    </div>
+    <div class="meta-line">
+      <span>${esc(h.system?.os||"未知系统")}</span>
+      <span>心跳 ${h.last_seen?ago(h.last_seen):"从未"}</span>
+    </div>
+  </div>`;
+}
+
+function renderHosts(){
+  const ov = state.overview; if(!ov) return;
+  const all = (ov.hosts || []).filter(hostMatches);
+  const risky = all.filter(h=>h.compromised || (h.active_anomalies||0) > 0);
+  const normal = all.filter(h=>!(h.compromised || (h.active_anomalies||0) > 0));
+  $("hostHint").textContent = `共 ${(ov.hosts||[]).length} 台 · 有问题 ${risky.length} 台 · 正常 ${normal.length} 台`;
+  $("hosts").innerHTML = risky.map(hostCard).join("") || `<div class="empty" style="grid-column:1/-1">当前没有发现有问题的主机</div>`;
+  $("normalFold").style.display = normal.length ? "" : "none";
+  $("normalSummary").textContent = `正常主机（${normal.length} 台，点击展开）`;
+  $("normalHosts").innerHTML = normal.map(hostCard).join("");
+  document.querySelectorAll(".agent").forEach(el=>el.addEventListener("click",()=>openHost(el.dataset.id)));
+}
+
+async function openHost(id){
+  state.currentId = id;
+  $("drawer").classList.add("open"); $("mask").classList.add("open");
+  await loadDetail(id, false);
+}
+
+async function loadDetail(id, silent){
+  try{
+    const d = await api("/api/v1/agents/"+encodeURIComponent(id));
+    state.detail = d;
+    renderDetail();
+  }catch(e){ if(!silent) toast("加载主机详情失败: "+e.message); }
+}
+
+function closeDrawer(){ state.currentId=null; $("drawer").classList.remove("open"); $("mask").classList.remove("open"); }
+
+function renderDetail(){
+  const d = state.detail; if(!d) return;
+  const h = d.host || {};
+  const sys = h.system || {};
+  $("dHost").textContent = h.hostname || h.id || "-";
+  $("dSub").textContent = `${h.id||""} · ${h.online?"在线":"离线"} · 最后心跳 ${fmtTime(h.last_seen)} · 评分 ${h.score||0} ${h.grade||""}`;
+  const roles = (sys.roles||[]).map(r=>`<span class="badge ${r.startsWith('database:')?'role-db':''}">${esc(roleText(r))}</span>`).join(" ") || "-";
+  const profile = `<div class="panel">
+    <h3>主机画像 ${h.compromised?`<span class="badge danger">疑似被控制</span>`:""}</h3>
+    <div class="info-grid">
+      <div><div class="k">主机名</div><div class="v">${esc(h.hostname||"-")}</div></div>
+      <div><div class="k">Agent ID</div><div class="v">${esc(h.id||"-")}</div></div>
+      <div><div class="k">状态</div><div class="v">${h.online?"在线":"离线"} · ${ago(h.last_seen)}</div></div>
+      <div><div class="k">操作系统</div><div class="v">${esc(sys.os||"-")}</div></div>
+      <div><div class="k">内核 / 架构</div><div class="v">${esc(sys.kernel||"-")} / ${esc(sys.arch||"-")}</div></div>
+      <div><div class="k">运行环境</div><div class="v">${RT_LABEL[h.runtime?.type||"unknown"]||esc(h.runtime?.type||"")}${h.runtime?.virt?" · "+esc(h.runtime.virt):""}</div></div>
+      <div><div class="k">CPU / 内存</div><div class="v">${sys.cpu_count||"-"} 核 / ${sys.mem_used_mb||0}MB / ${sys.mem_total_mb||0}MB</div></div>
+      <div><div class="k">IP</div><div class="v">${esc((sys.ips||[]).join(", ")||"-")}</div></div>
+      <div><div class="k">服务角色</div><div class="v">${roles}</div></div>
+    </div>
+    ${(h.compromise_reasons||[]).length?`<div class="reasons" style="margin-top:10px">被控制信号：${h.compromise_reasons.map(esc).join("；")}</div>`:""}
+  </div>`;
+  const recs = d.anomalies || [];
+  const active = recs.filter(r=>r.status==="active");
+  const resolved = recs.filter(r=>r.status!=="active");
+  const activeHtml = active.map(r=>anomalyCard(r, false)).join("") || `<div class="empty">该主机当前没有活动异常</div>`;
+  const resolvedHtml = resolved.length ? `<details class="fold" ${active.length?"":"open"}><summary>已恢复异常（${resolved.length} 条）</summary><div style="margin-top:8px">${resolved.map(r=>anomalyCard(r, false)).join("")}</div></details>` : "";
+  $("dBody").innerHTML = profile + `<div class="panel"><h3>活动异常 <span class="hint">${active.length} 条</span></h3>${activeHtml}${resolvedHtml}</div>`;
+}
+
+$("refreshBtn").addEventListener("click", refresh);
+$("autoBtn").addEventListener("click", ()=>{
+  state.auto = !state.auto;
+  $("autoBtn").textContent = "自动刷新: "+(state.auto?"开":"关");
+  schedule();
+});
+$("anomalyQ").addEventListener("input", e=>{state.q=e.target.value;renderAnomalies();});
+$("hostQ").addEventListener("input", e=>{state.hostQ=e.target.value;renderHosts();});
+$("dClose").addEventListener("click", closeDrawer);
+$("mask").addEventListener("click", closeDrawer);
+
+function schedule(){ clearInterval(state.timer); if(state.auto) state.timer = setInterval(refresh, 15000); }
+refresh();
+schedule();
+</script>
+</body>
+</html>
