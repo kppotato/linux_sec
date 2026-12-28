@@ -136,6 +136,46 @@ func TestProcStateFDUsesBoundedWork(t *testing.T) {
 	}
 }
 
+func TestProcStateSchedulingPriorityAndNoStarvation(t *testing.T) {
+	dir := t.TempDir()
+	// 前 16 个普通 nginx，后 2 个高风险 mysqld，末位高 PID 服务进程。
+	for i := 100; i < 116; i++ {
+		makeServiceProc(t, dir, i, "nginx", "")
+	}
+	makeServiceProc(t, dir, 900, "mysqld", "")
+	makeServiceProc(t, dir, 9999, "redis-server", "")
+	root := fsutil.NewRoot(dir)
+	w := NewProcStateWatcherWithOptions(ProcStateOptions{MaxProcs: 4})
+	now := time.Now()
+	// 首轮：新进程优先 + 高危插队，高危 mysqld/redis 应进入首批 4 个名额。
+	_ = w.ObserveWithBudget(root, "h", now, nil, true)
+	res := w.ScanResult()
+	if res.Scanned != 4 || !res.Truncated || res.ServiceTotal != 18 {
+		t.Fatalf("首轮应覆盖 4 个且标记截断: %+v", res)
+	}
+	scanned := map[int]bool{}
+	for _, st := range res.States {
+		scanned[st.Proc.PID] = true
+	}
+	if !scanned[900] || !scanned[9999] {
+		t.Fatalf("高危服务进程应优先插队进入首批深检: scanned=%v", scanned)
+	}
+	// 后续多轮持续轮转，所有服务进程最终都应被覆盖，不发生饥饿。
+	covered := map[int]bool{}
+	for _, st := range res.States {
+		covered[st.Proc.PID] = true
+	}
+	for round := 1; round < 12; round++ {
+		_ = w.ObserveWithBudget(root, "h", now.Add(time.Duration(round)*time.Second), nil, true)
+		for _, st := range w.ScanResult().States {
+			covered[st.Proc.PID] = true
+		}
+	}
+	if len(covered) != res.ServiceTotal {
+		t.Fatalf("轮转应最终覆盖全部服务进程，实际覆盖 %d/%d", len(covered), res.ServiceTotal)
+	}
+}
+
 func TestProcStateBudgetExhaustedKeepsBaselineAndReportsCoverage(t *testing.T) {
 	dir := t.TempDir()
 	for i := 100; i < 110; i++ {

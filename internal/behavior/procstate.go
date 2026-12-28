@@ -514,14 +514,25 @@ func collectProcStates(root *fsutil.Root, now time.Time, budget *ScanBudget, cur
 }
 
 type procCandidate struct {
-	pid   int
-	comm  string
-	start uint64
-	key   string
+	pid       int
+	comm      string
+	start     uint64
+	key       string
+	checkedAt time.Time
+	highRisk  bool
 }
 
-// scheduleCandidates 在轮转顺序基础上，把新启动/长期未深检的服务进程提到前置名额，
-// 同时保留轮转公平性，避免新进程永久排队或老进程长期饿死。
+// isHighRiskService 判断是否为优先插队的高风险业务服务（数据库/缓存）。
+// Web 服务（nginx/java 等）数量通常较多，不纳入插队名额，避免稀释数据库/缓存等高价值目标的优先级。
+func isHighRiskService(comm string) bool {
+	return isDBServer(comm)
+}
+
+// scheduleCandidates 在轮转顺序基础上实施分层调度：
+//  1. 新启动/从未深检的服务进程优先（受名额上限约束）；
+//  2. 高风险业务服务（数据库/缓存/Web）可插队（受名额与总预算约束）；
+//  3. 其余已检查进程按最近深检时间升序，长期未扫描者优先；
+//  4. 轮转起点持续推进，保证高 PID 与历史进程最终都会覆盖，不被新进程永久挤掉。
 func scheduleCandidates(services []procCandidate, cursor, maxProcs int, lastChecked map[string]time.Time) []procCandidate {
 	start := cursor % len(services)
 	if start < 0 {
@@ -530,25 +541,67 @@ func scheduleCandidates(services []procCandidate, cursor, maxProcs int, lastChec
 	rotated := make([]procCandidate, 0, len(services))
 	rotated = append(rotated, services[start:]...)
 	rotated = append(rotated, services[:start]...)
-	var fresh, known []procCandidate
+	for i := range rotated {
+		rotated[i].checkedAt = lastChecked[rotated[i].key]
+		rotated[i].highRisk = isHighRiskService(rotated[i].comm)
+	}
+
+	var freshHigh, freshNormal, highKnown, normalKnown []procCandidate
 	for _, c := range rotated {
-		if _, ok := lastChecked[c.key]; ok {
-			known = append(known, c)
-		} else {
-			fresh = append(fresh, c)
+		switch {
+		case c.checkedAt.IsZero() && c.highRisk:
+			freshHigh = append(freshHigh, c)
+		case c.checkedAt.IsZero():
+			freshNormal = append(freshNormal, c)
+		case c.highRisk:
+			highKnown = append(highKnown, c)
+		default:
+			normalKnown = append(normalKnown, c)
 		}
 	}
-	limit := maxProcs / procStateFreshPriorityDiv
-	if limit < 1 {
-		limit = 1
+	// 按最近检查时间升序（最久未检查优先），相同时间按 PID 升序保证确定性覆盖，
+	// 避免轮转起点与排序耦合造成周期性跳过某些进程。
+	byOldest := func(list []procCandidate) {
+		sort.Slice(list, func(i, j int) bool {
+			if !list[i].checkedAt.Equal(list[j].checkedAt) {
+				return list[i].checkedAt.Before(list[j].checkedAt)
+			}
+			return list[i].pid < list[j].pid
+		})
 	}
-	if len(fresh) <= limit {
-		return append(fresh, known...)
+	byOldest(freshHigh)
+	byOldest(freshNormal)
+	byOldest(highKnown)
+	byOldest(normalKnown)
+
+	highQuota := maxProcs / procStateFreshPriorityDiv
+	if highQuota < 1 {
+		highQuota = 1
+	}
+	freshQuota := maxProcs - highQuota - 1 // 至少留 1 个名额给长期未检查的历史进程
+	if freshQuota < 1 {
+		freshQuota = 1
 	}
 	out := make([]procCandidate, 0, len(rotated))
-	out = append(out, fresh[:limit]...)
-	out = append(out, known...)
-	out = append(out, fresh[limit:]...)
+	used := map[string]bool{}
+	take := func(list []procCandidate, limit int) {
+		for i, c := range list {
+			if limit > 0 && i >= limit {
+				break
+			}
+			if !used[c.key] {
+				out = append(out, c)
+				used[c.key] = true
+			}
+		}
+	}
+	take(freshHigh, highQuota)    // 新启动的高危服务优先
+	take(highKnown, highQuota)    // 历史高危服务插队，受名额与总预算约束
+	take(freshNormal, freshQuota) // 新启动的普通服务优先，受名额限制
+	take(normalKnown, 0)          // 长期未检查的普通服务优先
+	take(freshHigh, 0)
+	take(freshNormal, 0)
+	take(highKnown, 0)
 	return out
 }
 
