@@ -60,6 +60,10 @@ type Options struct {
 	AuditEnabled bool
 	// ProcState 是否启用服务进程自身状态监测（maps/fd/status）。
 	ProcState bool
+	// Performance 是否启用资源预算与三态自适应降级。
+	Performance bool
+	// ProcStateInterval 深度状态检查独立间隔（<=0 表示跟随主循环 opt.Interval）。
+	ProcStateInterval time.Duration
 }
 
 // Execute 解析参数并运行 Agent。
@@ -89,6 +93,8 @@ func Execute(args []string) int {
 	fs.StringVar(&opt.AuditLog, "audit-log", envOr("SENTINEL_AUDIT_LOG", ""), "auditd 日志路径（默认取 config.yaml 的 behavior.audit_log，缺省 /var/log/audit/audit.log）")
 	fs.BoolVar(&opt.AuditEnabled, "audit", true, "启用 auditd 事件采集（execve/文件/connect；日志不可用时自动降级）")
 	fs.BoolVar(&opt.ProcState, "proc-state", true, "启用服务进程自身状态监测（maps/fd/status：异常模块、内存马、身份变化）")
+	fs.BoolVar(&opt.Performance, "perf", true, "启用资源预算与三态自适应降级（normal/pressure/critical，压力下暂停非关键深检）")
+	fs.DurationVar(&opt.ProcStateInterval, "proc-state-interval", 0, "服务进程深度状态检查间隔（默认跟随 -interval；可独立降频）")
 	fs.Usage = func() {
 		fmt.Fprintf(os.Stderr, "sentinel agent —— Linux 主机安全巡检采集 Agent（支持虚机 / 容器 / 数据库服务器）\n\n用法:\n  sentinel agent [参数]\n\n参数:\n")
 		fs.PrintDefaults()
@@ -148,16 +154,34 @@ func Execute(args []string) int {
 	if !scanCfg.Behavior.ProcStateEnabled {
 		opt.ProcState = false
 	}
+	if !scanCfg.Performance.Enabled {
+		opt.Performance = false
+	}
 	dedupWindow := time.Duration(scanCfg.Behavior.DedupWindowMin) * time.Minute
 	quietAfter := time.Duration(scanCfg.Behavior.QuietAfterMin) * time.Minute
 	incWindow := time.Duration(scanCfg.Behavior.IncidentWindowSec) * time.Second
+
+	// 统一资源预算管理器：所有采集模块共享 CPU/RSS/队列/扫描耗时预算与三态降级。
+	limits := DefaultResourceLimits()
+	limits.NormalScanBudget = time.Duration(scanCfg.Performance.MaxProcScanMS) * time.Millisecond
+	limits.PressureScanBudget = limits.NormalScanBudget / 3
+	if limits.PressureScanBudget < 10*time.Millisecond {
+		limits.PressureScanBudget = 10 * time.Millisecond
+	}
+	limits.PressureRSSBytes = int64(scanCfg.Performance.PressureRSSMB) << 20
+	limits.CriticalRSSBytes = int64(scanCfg.Performance.CriticalRSSMB) << 20
+	rm := NewResourceManager(root, limits, opt.Performance)
+	if opt.Performance {
+		fmt.Printf("[agent] 性能保护: 开启（扫描预算 %s，RSS 压力 %dMB / 严重 %dMB）\n",
+			limits.NormalScanBudget, scanCfg.Performance.PressureRSSMB, scanCfg.Performance.CriticalRSSMB)
+	}
 
 	// 进程树实时监控：周期快照 + 差分 + 父子链规则，事件仅在命中异常时随下次上报发送。
 	var eng *behavior.Engine
 	if opt.ProcWatch && !opt.Once && root.IsLive() {
 		eng = behavior.NewEngineWithHost(agentID)
-		fmt.Printf("[agent] 进程树监控: 开启 interval=%s（单轮耗时超阈值自动退避）\n", opt.ProcWatchInterval)
-		go watchProcs(ctx, root, eng, opt.ProcWatchInterval, opt.Verbose)
+		fmt.Printf("[agent] 进程树监控: 开启 interval=%s（单轮耗时/资源预算超阈值自动退避）\n", opt.ProcWatchInterval)
+		go watchProcs(ctx, root, eng, opt.ProcWatchInterval, opt.Verbose, rm)
 	}
 
 	// auditd 事件源（可选）：execve / 文件操作 / connect；持久化游标 + 轮转处理 + 后台 1s 增量消费。
@@ -167,6 +191,7 @@ func Execute(args []string) int {
 		tailer = behavior.NewPersistentAuditTailer(opt.AuditLog, filepath.Join(opt.StateDir, "audit-cursor.json"))
 		if tailer.Available() {
 			pump = newAuditPump(root, agentID, tailer)
+			pump.rm = rm
 			if !opt.Once {
 				go pump.run(ctx)
 			}
@@ -175,8 +200,13 @@ func Execute(args []string) int {
 			fmt.Printf("[agent] auditd 事件采集: 日志不可用(%s)，降级为 /proc 快照\n", opt.AuditLog)
 		}
 	}
-	// 服务进程自身状态监测（maps/fd/status）。
+	// 服务进程自身状态监测（maps/fd/status，按需/预算触发）。
 	procWatcher := behavior.NewProcStateWatcher()
+	lastProcStateAt := time.Time{}
+	procStateInterval := opt.ProcStateInterval
+	if procStateInterval <= 0 {
+		procStateInterval = opt.Interval
+	}
 	// 入侵节点聚合与状态机。
 	hostname, _ := os.Hostname()
 	incTracker := behavior.NewIncidentTracker(filepath.Join(opt.StateDir, "incidents.json"), agentID, hostname, behavior.IncidentOptions{
@@ -191,8 +221,8 @@ func Execute(args []string) int {
 
 	trigger := "startup"
 	for {
-		// 先尝试补发历史失败上报（异常事件/全量报告/入侵节点）。
-		if n := drainSpool(ctx, opt); n > 0 {
+		// 先尝试补发历史失败上报（异常事件/全量报告/入侵节点），单轮限量避免积压恢复冲击。
+		if n := drainSpool(ctx, opt, scanCfg.Performance.MaxSpoolPerRound); n > 0 {
 			fmt.Printf("[agent] 已补发历史暂存上报 %d 份\n", n)
 		}
 		rep := collectOnce(root, scanCfg, agentID, trigger, tags, opt.NoDockerAPI, opt.NoContainerScan, eng)
@@ -223,8 +253,20 @@ func Execute(args []string) int {
 			}
 			status.LostEvents += pump.LostBytes()
 		}
-		if opt.ProcState && root.IsLive() {
-			rep.Events = append(rep.Events, procWatcher.Observe(root, agentID, now)...)
+		if opt.ProcState && root.IsLive() && now.Sub(lastProcStateAt) >= procStateInterval {
+			lastProcStateAt = now
+			rep.Events = append(rep.Events, procWatcher.ObserveWithBudget(
+				root, agentID, now, rm.ScanBudget(), rm.AllowDeepScan())...)
+		}
+		// 采集自身性能指标并更新三态模式（带滞回）。
+		scanDur, scanCount, _ := eng.ScanStats()
+		queueLen, queueCap, queueDropped, _ := pump.QueueStats()
+		auditLost := status.LostEvents
+		perf := rm.Sample(now, queueLen, queueCap, queueDropped, 0, auditLost,
+			scanDur, scanCount, procWatcher.Skipped())
+		status.Perf = perf
+		if perf != nil && perf.Mode == string(ModeCritical) {
+			status.Degraded = true
 		}
 		rep.CollectStatus = &status
 		complete := !status.DegradedNow()
@@ -357,9 +399,9 @@ func collectOnce(root *fsutil.Root, scanCfg *config.Config, agentID, trigger str
 }
 
 // watchProcs 周期执行进程树快照差分并应用行为规则。
-// 自适应退避：单轮耗时 > 200ms 时把间隔翻倍（上限 60s），连续 3 轮 < 50ms 后逐步恢复，
-// 保证安全监控自身不会在宿主机繁忙/进程数暴涨时成为负担。
-func watchProcs(ctx context.Context, root *fsutil.Root, eng *behavior.Engine, base time.Duration, verbose bool) {
+// 双重自适应：① 单轮耗时 > 200ms 时把间隔翻倍（上限 60s），连续 3 轮 < 50ms 后逐步恢复；
+// ② 遵循 ResourceManager 的模式与扫描预算，PRESSURE/CRITICAL 下自动降频并缩短单轮预算。
+func watchProcs(ctx context.Context, root *fsutil.Root, eng *behavior.Engine, base time.Duration, verbose bool, rm *ResourceManager) {
 	if base < 2*time.Second {
 		base = 2 * time.Second
 	}
@@ -367,7 +409,7 @@ func watchProcs(ctx context.Context, root *fsutil.Root, eng *behavior.Engine, ba
 	fastRounds := 0
 	for {
 		t0 := time.Now()
-		events := eng.Observe(root, t0)
+		events := eng.ObserveWithBudget(root, t0, rm.ScanBudget())
 		elapsed := time.Since(t0)
 		if verbose {
 			for _, ev := range events {
@@ -393,10 +435,22 @@ func watchProcs(ctx context.Context, root *fsutil.Root, eng *behavior.Engine, ba
 		default:
 			fastRounds = 0
 		}
+		effective := interval
+		if rm != nil {
+			switch rm.Mode() {
+			case ModePressure:
+				effective *= 2
+			case ModeCritical:
+				effective *= 4
+			}
+			if effective > 60*time.Second {
+				effective = 60 * time.Second
+			}
+		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(interval):
+		case <-time.After(effective):
 		}
 	}
 }
@@ -423,14 +477,17 @@ func spoolReport(dir string, rep *model.AgentReport) (string, error) {
 	return path, os.Rename(tmp, path)
 }
 
-// drainSpool 尝试补发暂存队列，返回成功条数。
-func drainSpool(ctx context.Context, opt Options) int {
+// drainSpool 尝试补发暂存队列，返回成功条数；maxFiles<=0 时不限制（兼容旧调用）。
+func drainSpool(ctx context.Context, opt Options, maxFiles int) int {
 	entries, err := os.ReadDir(opt.SpoolDir)
 	if err != nil {
 		return 0
 	}
 	sent := 0
 	for _, e := range entries {
+		if maxFiles > 0 && sent >= maxFiles {
+			break
+		}
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
 			continue
 		}

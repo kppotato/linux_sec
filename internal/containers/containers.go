@@ -92,6 +92,16 @@ func ResolveContainer(root *fsutil.Root, pid int) *model.ContainerRef {
 	if err != nil || cg == "" {
 		return nil
 	}
+	return ResolveContainerFromCgroup(root, pid, cg)
+}
+
+// ResolveContainerFromCgroup 复用已读取的 cgroup 内容解析容器归属，
+// 避免同一容器的每个进程重复读取 cgroup 与 root/etc/hostname。
+func ResolveContainerFromCgroup(root *fsutil.Root, pid int, cg string) *model.ContainerRef {
+	if root == nil || pid <= 0 || cg == "" {
+		return nil
+	}
+	base := "/proc/" + strconv.Itoa(pid)
 	id, runtime, _, pod := classifyCgroup(cg)
 	if id == "" {
 		return nil

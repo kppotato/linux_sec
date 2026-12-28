@@ -56,6 +56,12 @@ type Snapshot struct {
 
 // Collect 读取 /proc 构建进程快照。maxProcs<=0 时使用 DefaultMaxProcs。
 func Collect(root *fsutil.Root, maxProcs int) *Snapshot {
+	return CollectWithBudget(root, maxProcs, nil)
+}
+
+// CollectWithBudget 在时间与条目预算内读取 /proc 构建进程快照。
+// 达到预算时立即停止，避免进程数暴涨拖慢宿主机；扫描结果按 StartTime 保留最新进程。
+func CollectWithBudget(root *fsutil.Root, maxProcs int, budget *ScanBudget) *Snapshot {
 	snap := &Snapshot{At: time.Now(), Procs: map[int]Proc{}}
 	if root == nil {
 		return snap
@@ -74,6 +80,9 @@ func Collect(root *fsutil.Root, maxProcs int) *Snapshot {
 		pid, err := strconv.Atoi(e.Name())
 		if err != nil || pid <= 0 {
 			continue
+		}
+		if !budget.Allow() {
+			break
 		}
 		if p, ok := collectProc(root, pid); ok {
 			snap.Procs[pid] = p
@@ -467,11 +476,11 @@ func buildChainWithGrave(snap *Snapshot, p Proc, grave map[int]graveEntry) []mod
 // SnapshotEvents 对当前进程树执行一次静态父子链检查，并返回进程数（用于 --once 单次采集）。
 // 会为宿主机上的容器进程补充容器归属。
 func SnapshotEvents(root *fsutil.Root) (events []model.BehaviorEvent, procCount int) {
-	snap := Collect(root, 0)
+	snap := CollectWithBudget(root, 0, NewScanBudget(DefaultScanBudget, DefaultMaxProcs))
 	if snap == nil || len(snap.Procs) == 0 {
 		return nil, 0
 	}
-	enrichContainer(root, snap)
+	enrichContainerWithBudget(root, snap, nil, NewScanBudget(DefaultScanBudget, len(snap.Procs)))
 	evs := Evaluate(snap)
 	for i := range evs {
 		attachContext(&evs[i], "", nil)
@@ -481,18 +490,32 @@ func SnapshotEvents(root *fsutil.Root) (events []model.BehaviorEvent, procCount 
 
 // enrichContainer 为快照中的容器进程补充容器归属（读 /proc/<pid>/cgroup）。
 func enrichContainer(root *fsutil.Root, snap *Snapshot) {
+	enrichContainerWithBudget(root, snap, nil, nil)
+}
+
+// enrichContainerWithBudget 在预算内补充容器归属。
+// 以 cgroup 内容为键缓存 ContainerRef，避免同一容器的每个进程重复读取
+// /proc/<pid>/root/etc/hostname（宿主机上最昂贵的 readlink 之一）。
+func enrichContainerWithBudget(root *fsutil.Root, snap *Snapshot, cache map[string]*model.ContainerRef, budget *ScanBudget) {
 	if root == nil || snap == nil {
 		return
 	}
-	cache := map[int]*model.ContainerRef{}
+	if cache == nil {
+		cache = map[string]*model.ContainerRef{}
+	}
 	for pid, p := range snap.Procs {
-		if ref, ok := cache[pid]; ok {
-			p.Container = ref
-			snap.Procs[pid] = p
+		if !budget.Allow() {
+			break
+		}
+		cg, err := root.ReadString("/proc/" + strconv.Itoa(pid) + "/cgroup")
+		if err != nil || cg == "" {
 			continue
 		}
-		ref := containers.ResolveContainer(root, pid)
-		cache[pid] = ref
+		ref, ok := cache[cg]
+		if !ok {
+			ref = containers.ResolveContainerFromCgroup(root, pid, cg)
+			cache[cg] = ref
+		}
 		if ref != nil {
 			p.Container = ref
 			snap.Procs[pid] = p
@@ -516,13 +539,15 @@ type graveEntry struct {
 // Engine 维护上一轮进程快照，差分出新进程并应用规则；事件在内存中缓存，
 // 由 Agent 在下次上报时 Drain 取走（仅异常事件，正常进程不上报）。
 type Engine struct {
-	mu        sync.Mutex
-	hostID    string
-	prev      map[procKey]Proc
-	grave     map[int]graveEntry
-	events    []model.BehaviorEvent
-	procCount int
-	maxProcs  int
+	mu          sync.Mutex
+	hostID      string
+	prev        map[procKey]Proc
+	grave       map[int]graveEntry
+	events      []model.BehaviorEvent
+	procCount   int
+	maxProcs    int
+	lastScanDur time.Duration
+	lastTrunc   bool
 }
 
 // NewEngine 创建增量引擎；首轮 Observe 仅建立基线，不产生事件。
@@ -535,16 +560,25 @@ func NewEngineWithHost(hostID string) *Engine {
 
 // Observe 采集一轮快照并与上一轮差分，返回本轮新产生的事件。
 func (e *Engine) Observe(root *fsutil.Root, now time.Time) []model.BehaviorEvent {
-	snap := Collect(root, e.maxProcs)
+	return e.ObserveWithBudget(root, now, nil)
+}
+
+// ObserveWithBudget 在扫描预算内采集一轮快照并差分。
+// 预算触顶时只基于已采集的进程子集做判断，避免采集器拖慢宿主机。
+func (e *Engine) ObserveWithBudget(root *fsutil.Root, now time.Time, budget *ScanBudget) []model.BehaviorEvent {
+	t0 := time.Now()
+	snap := CollectWithBudget(root, e.maxProcs, budget)
 	if now.IsZero() {
 		now = time.Now()
 	}
 	snap.At = now
-	enrichContainer(root, snap)
+	enrichContainerWithBudget(root, snap, nil, NewScanBudgetWithDeadline(t0.Add(DefaultScanBudget), len(snap.Procs)))
 
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.procCount = len(snap.Procs)
+	e.lastScanDur = time.Since(t0)
+	e.lastTrunc = budget.Truncated()
 	if e.grave == nil {
 		e.grave = map[int]graveEntry{}
 	}
@@ -653,6 +687,16 @@ func (e *Engine) ProcCount() int {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.procCount
+}
+
+// ScanStats 返回最近一轮快照扫描耗时与是否因预算提前结束。
+func (e *Engine) ScanStats() (duration time.Duration, count int, truncated bool) {
+	if e == nil {
+		return 0, 0, false
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.lastScanDur, e.procCount, e.lastTrunc
 }
 
 // ---------------- 辅助 ----------------

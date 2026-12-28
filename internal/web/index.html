@@ -336,6 +336,9 @@ function hostCard(h){
       ${h.collect_degraded?`<span class="badge danger">监测降级</span>`:""}
       ${h.active_incidents?`<span class="badge warnb">入侵节点 ${h.active_incidents}</span>`:""}
       ${h.active_anomalies?`<span class="badge warnb">活动异常 ${h.active_anomalies}</span>`:""}
+      ${(()=>{const p=h.collect_status?.perf; if(!p) return ""; const mode=p.mode==="normal"?"正常":p.mode==="pressure"?"资源压力":"严重压力";
+        const mb=p.agent_memory_rss_bytes?Math.round(p.agent_memory_rss_bytes/1048576):0;
+        return `<span class="badge ${p.mode==="normal"?"":"warnb"}" title="${esc(p.degrade_reason||"Agent 资源预算状态")}">Agent ${mode}${mb?` · ${mb}MB`:""}${p.agent_cpu_percent?` · ${Number(p.agent_cpu_percent).toFixed(1)}%`:""}</span>`;})()}
       <span class="badge rt-${esc(rt)}">${RT_LABEL[rt]||esc(rt)}${h.runtime?.virt?" · "+esc(h.runtime.virt):""}</span>
       ${roles}${tags}
     </div>

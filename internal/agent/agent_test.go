@@ -103,7 +103,7 @@ func TestPushAndSpool(t *testing.T) {
 	}
 	// 正确 token 后补发成功。
 	goodOpt := Options{Server: srv.URL, Token: "tok", Timeout: 5 * time.Second, SpoolDir: spool}
-	if n := drainSpool(context.Background(), goodOpt); n != 1 {
+	if n := drainSpool(context.Background(), goodOpt, 0); n != 1 {
 		t.Fatalf("补发数量应为 1，实际 %d", n)
 	}
 	if entries, _ := os.ReadDir(spool); len(entries) != 0 {

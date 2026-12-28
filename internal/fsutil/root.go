@@ -182,10 +182,14 @@ func (r *Root) Glob(pattern string) []string {
 // WalkOptions 目录遍历选项。
 type WalkOptions struct {
 	MaxDepth   int      // 最大深度，0 表示不限
+	MaxEntries int      // 单次遍历最多访问条目数，<=0 时使用 DefaultWalkMaxEntries
 	SkipDirs   []string // 逻辑路径前缀，命中则跳过
 	SkipHidden bool
 	FollowLink bool
 }
+
+// DefaultWalkMaxEntries 单次目录遍历的默认条目上限，防止巡检在超大目录上无界展开。
+const DefaultWalkMaxEntries = 20000
 
 // Walk 遍历逻辑目录，回调参数为逻辑路径与 DirEntry。
 func (r *Root) Walk(dir string, opt WalkOptions, fn func(logical string, entry os.DirEntry) error) error {
@@ -193,6 +197,11 @@ func (r *Root) Walk(dir string, opt WalkOptions, fn func(logical string, entry o
 	if base == "" {
 		base = "/"
 	}
+	maxEntries := opt.MaxEntries
+	if maxEntries <= 0 {
+		maxEntries = DefaultWalkMaxEntries
+	}
+	entriesSeen := 0
 	var walk func(logical string, depth int) error
 	walk = func(logical string, depth int) error {
 		entries, err := os.ReadDir(r.Path(logical))
@@ -203,6 +212,10 @@ func (r *Root) Walk(dir string, opt WalkOptions, fn func(logical string, entry o
 			return nil
 		}
 		for _, e := range entries {
+			if entriesSeen >= maxEntries {
+				return nil
+			}
+			entriesSeen++
 			child := strings.TrimRight(logical, "/") + "/" + e.Name()
 			if e.IsDir() {
 				skip := false

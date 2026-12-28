@@ -171,6 +171,26 @@ type SourceStatus struct {
 	LastEvent time.Time `json:"last_event,omitempty"`
 }
 
+// PerfStatus Agent 自身性能与资源预算状态（随心跳上报）。
+// 区分 Agent 自身队列丢弃（QueueDropped）与 Linux audit 内核事件丢失（AuditLost）。
+type PerfStatus struct {
+	Mode                string  `json:"mode"` // normal / pressure / critical
+	AgentCPUPercent     float64 `json:"agent_cpu_percent"`
+	AgentMemoryRSSBytes int64   `json:"agent_memory_rss_bytes"`
+	AgentGoroutines     int     `json:"agent_goroutines"`
+	MaxWorkers          int     `json:"max_workers"`
+	QueueLength         int     `json:"event_queue_length"`
+	QueueCapacity       int     `json:"event_queue_capacity"`
+	QueueDropped        int64   `json:"event_queue_dropped_total"`
+	AuditBacklog        int64   `json:"audit_backlog,omitempty"`
+	AuditBacklogLimit   int64   `json:"audit_backlog_limit,omitempty"`
+	AuditLost           int64   `json:"audit_lost_total,omitempty"`
+	ProcScanDurationMS  int64   `json:"proc_scan_duration_ms,omitempty"`
+	ProcScanCount       int     `json:"proc_scan_count,omitempty"`
+	DeepScanSkipped     int64   `json:"deep_scan_skipped_total,omitempty"`
+	DegradeReason       string  `json:"degrade_reason,omitempty"`
+}
+
 // CollectStatus 统一采集健康状态（随心跳上报）。
 type CollectStatus struct {
 	ProcessSource    SourceStatus `json:"process_source"`
@@ -181,6 +201,7 @@ type CollectStatus struct {
 	Degraded         bool         `json:"collect_degraded"`
 	LostEvents       int64        `json:"lost_events"`
 	IncidentOverflow int          `json:"incident_overflow,omitempty"` // 超过本地节点上限的未关闭入侵节点数（不静默删除）
+	Perf             *PerfStatus  `json:"perf,omitempty"`              // Agent 自身性能与资源预算状态
 	LastSuccess      time.Time    `json:"last_success_time"`
 }
 

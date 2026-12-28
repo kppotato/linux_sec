@@ -87,6 +87,26 @@ Linux 主机安全巡检平台：**Agent（虚机 / 容器 / 数据库服务器�
 - 最坏情况：容器内进程/fd 极多时由 2048 fd/容器 + 200 连接/容器 + 200 容器封顶，单轮采集上限约 40 万个 readlink，约 1–2 秒；Docker API 最坏 5 秒后自动放弃。
 - 对容器的影响：全程只读 procfs/cgroup，不 ptrace、不 exec、不发信号、不写容器文件系统，仅短暂共享宿主机 CPU 与页缓存；建议避开业务高峰，或把周期调到 10m。
 
+### 性能优先 P0 保护（资源预算与自适应降级）
+
+- **统一 ResourceManager**（`internal/agent/resource.go`）：周期性采集 Agent 自身 CPU（`/proc/self/stat`）、RSS（`/proc/self/status`）、Goroutine 数、队列长度/丢弃数、扫描耗时、内核 `audit_backlog` / `audit_lost`，按 `normal / pressure / critical` 三态管理；进入降级需连续 3 次超限、恢复需连续 6 次正常（滞回，且 `critical → pressure → normal` 逐级恢复）。
+- **按需深检**：`maps/fd/fdinfo` 只在 `NORMAL/PRESSURE` 下按预算执行，`CRITICAL` 暂停并保留已有基线（恢复后不会误报为新增映射）；`--proc-state-interval` 可独立降低深检频率。
+- **有界扫描预算**（`internal/behavior/budget.go`）：`/proc` 快照与容器归属解析受时间 + 条目双上限约束；同 cgroup 进程的 `ContainerRef` 按 cgroup 内容缓存，避免逐进程重复读 `root/etc/hostname`；巡检目录遍历 `WalkOptions.MaxEntries` 默认 20000。
+- **优先级有界队列**（`internal/agent/auditpump.go`）：Critical/High 队列 4096、普通队列 2048；队列接近 90% 时暂停消费且不提交 audit 游标；溢出优先淘汰普通事件，记录 `event_queue_dropped_total`，与内核 `audit_lost_total` 严格区分。
+- **可观察性**：心跳 `collect_status.perf` 上报全部指标与降级原因，Web 主机卡片显示 `Agent 正常/资源压力/严重压力 · RSS · CPU`；`--perf=false` 或 `performance_enabled: false` 可关闭自适应降级（仅保留静态上限）。
+- **新增参数/配置**：`--perf`、`--proc-state-interval`；`config.yaml` 的 `performance_enabled`、`max_proc_scan_ms`、`max_proc_scan`、`pressure_rss_mb`、`critical_rss_mb`、`max_spool_per_round`。
+
+**合成负载基准对比**（`go test -run=^$ -bench=. ./internal/behavior`，Windows / i5-6300U / 合成 `/proc` 目录，仅用于验证相对开销，**不代表真实 Linux 生产环境的 CPU/RSS/QPS 数据，生产压测尚未验证**）：
+
+| 场景 | 耗时/op | 内存分配/op | 说明 |
+|---|---:|---:|---|
+| 500 进程快照，无预算 | 1011.7 ms | 35.2 MB | 旧行为，进程数与文件数无前置上限 |
+| 500 进程快照，250 条目预算 | 41.3 ms | 1.96 MB | 约 24× 更快、18× 更少分配（压力下） |
+| 200 进程容器归属，逐进程解析 | 182.6 ms | 542 KB | 旧行为，每进程重复读 `cgroup` + `hostname` |
+| 200 进程容器归属，按 cgroup 缓存 | 75.9 ms | 238 KB | 约 2.4× 更快、56% 更少分配 |
+| 20 个服务进程 maps/fd 深检 | 73.6 ms | 1.49 MB | NORMAL 模式 |
+| 暂停深检（CRITICAL） | 78 ns | 0 B | 保留基线，几乎零开销 |
+
 ## 快速开始
 
 ### 1. 构建

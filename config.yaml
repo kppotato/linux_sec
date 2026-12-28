@@ -45,3 +45,17 @@ audit_enabled: true
 proc_state_enabled: true
 # 单容器每分钟普通事件展示上限（Critical/High 证据不丢弃）
 max_events_per_container_per_min: 20
+
+# ---------------- 性能保护与自适应降级（P0） ----------------
+# 是否启用资源预算与三态降级（normal / pressure / critical）
+performance_enabled: true
+# 单轮 /proc 扫描时间预算（毫秒；触顶即停止本轮，保证不拖慢业务）
+max_proc_scan_ms: 150
+# 单轮 /proc 最多采集进程数
+max_proc_scan: 2000
+# Agent 自身 RSS 压力阈值（MB；超过后暂停 maps/fd 深检并降频，保留核心事件采集）
+pressure_rss_mb: 120
+# Agent 自身 RSS 严重压力阈值（MB）
+critical_rss_mb: 200
+# 单轮最多补发的暂存上报文件数（避免积压恢复瞬间冲击服务端）
+max_spool_per_round: 64

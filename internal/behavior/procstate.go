@@ -21,12 +21,14 @@ import (
 const (
 	procStateMaxFDs      = 512
 	procStateMaxMapsSize = 1 << 20
+	procStateMaxProcs    = 64 // 单轮最多深检的服务进程数，避免多 worker 场景采集失控
 )
 
 // ProcStateWatcher 维护服务进程自身状态快照，diff 产生行为事件。
 type ProcStateWatcher struct {
-	mu   sync.Mutex
-	prev map[string]*model.ProcState // ProcessKey.Key() -> 上次快照
+	mu      sync.Mutex
+	prev    map[string]*model.ProcState // ProcessKey.Key() -> 上次快照
+	skipped int64                       // 因资源压力/预算跳过或未深检的进程次数
 }
 
 // NewProcStateWatcher 创建服务进程自身状态监测器。
@@ -36,18 +38,29 @@ func NewProcStateWatcher() *ProcStateWatcher {
 
 // Observe 采集一轮服务进程状态并 diff，返回产生的事件。
 func (w *ProcStateWatcher) Observe(root *fsutil.Root, hostID string, now time.Time) []model.BehaviorEvent {
+	return w.ObserveWithBudget(root, hostID, now, nil, true)
+}
+
+// ObserveWithBudget 在预算内执行服务进程自身状态深检。
+// deep=false 表示资源压力/严重压力下暂停 maps/fd/fdinfo 检查：保留原有基线不清空，
+// 避免恢复深检时把已有映射误判为新增，同时明确累计跳过次数供监控降级展示。
+func (w *ProcStateWatcher) ObserveWithBudget(root *fsutil.Root, hostID string, now time.Time, budget *ScanBudget, deep bool) []model.BehaviorEvent {
 	if w == nil || root == nil {
 		return nil
 	}
 	if now.IsZero() {
 		now = time.Now()
 	}
-	states := collectProcStates(root, now)
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.prev == nil {
 		w.prev = map[string]*model.ProcState{}
 	}
+	if !deep {
+		w.skipped += int64(len(w.prev))
+		return nil
+	}
+	states := collectProcStates(root, now, budget)
 
 	var out []model.BehaviorEvent
 	seen := map[string]bool{}
@@ -68,6 +81,16 @@ func (w *ProcStateWatcher) Observe(root *fsutil.Root, hostID string, now time.Ti
 		}
 	}
 	return out
+}
+
+// Skipped 返回累计因压力/预算未执行的深度检查次数。
+func (w *ProcStateWatcher) Skipped() int64 {
+	if w == nil {
+		return 0
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.skipped
 }
 
 // evaluateProcState 对比服务进程状态并产出事件。
@@ -198,8 +221,8 @@ func severityForRule(rule string) model.Severity {
 	}
 }
 
-// collectProcStates 扫描 /proc，只对服务角色进程构建状态快照。
-func collectProcStates(root *fsutil.Root, now time.Time) map[string]*model.ProcState {
+// collectProcStates 在预算内扫描 /proc，只对服务角色进程构建状态快照。
+func collectProcStates(root *fsutil.Root, now time.Time, budget *ScanBudget) map[string]*model.ProcState {
 	out := map[string]*model.ProcState{}
 	entries, err := root.ReadDir("/proc")
 	if err != nil {
@@ -212,6 +235,9 @@ func collectProcStates(root *fsutil.Root, now time.Time) map[string]*model.ProcS
 		pid, err := strconv.Atoi(e.Name())
 		if err != nil || pid <= 0 {
 			continue
+		}
+		if !budget.Allow() || len(out) >= procStateMaxProcs {
+			break
 		}
 		st, ok := collectProcState(root, pid, now)
 		if !ok {

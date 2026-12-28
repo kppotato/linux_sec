@@ -158,7 +158,7 @@ func TestDrainSpoolIncidents(t *testing.T) {
 		t.Fatal(err)
 	}
 	opt := Options{Server: srv.URL, Token: "t", Timeout: 5 * time.Second, SpoolDir: spoolDir}
-	if n := drainSpool(context.Background(), opt); n != 1 {
+	if n := drainSpool(context.Background(), opt, 0); n != 1 {
 		t.Fatalf("应补发 1 份入侵节点上报，实际 %d", n)
 	}
 	if len(paths) != 1 || paths[0] != "/api/v1/agent/incident" {

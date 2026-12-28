@@ -41,6 +41,24 @@ type Config struct {
 	SuspiciousPorts []int `yaml:"suspicious_ports"`
 	// Behavior 行为监测与入侵节点聚合参数（v1.1）。
 	Behavior BehaviorConfig `yaml:"behavior"`
+	// Performance 性能保护与自适应降级参数（P0）。
+	Performance PerformanceConfig `yaml:"performance"`
+}
+
+// PerformanceConfig 性能保护参数。
+type PerformanceConfig struct {
+	// Enabled 是否启用资源预算与自适应降级（默认 true）。
+	Enabled bool `yaml:"enabled"`
+	// MaxProcScanMS 单轮 /proc 扫描时间预算（毫秒，默认 150）。
+	MaxProcScanMS int `yaml:"max_proc_scan_ms"`
+	// MaxProcScan 单轮 /proc 最多采集进程数（默认 2000）。
+	MaxProcScan int `yaml:"max_proc_scan"`
+	// PressureRSSMB / CriticalRSSMB Agent RSS 压力与严重压力阈值（MB）。
+	PressureRSSMB int `yaml:"pressure_rss_mb"`
+	// CriticalRSSMB Agent RSS 严重压力阈值（MB）。
+	CriticalRSSMB int `yaml:"critical_rss_mb"`
+	// MaxSpoolPerRound 单轮最多补发的暂存上报文件数（默认 64）。
+	MaxSpoolPerRound int `yaml:"max_spool_per_round"`
 }
 
 // BehaviorConfig 行为监测配置。
@@ -81,6 +99,14 @@ func Default() *Config {
 			AuditEnabled:                true,
 			ProcStateEnabled:            true,
 			MaxEventsPerContainerPerMin: 20,
+		},
+		Performance: PerformanceConfig{
+			Enabled:          true,
+			MaxProcScanMS:    150,
+			MaxProcScan:      2000,
+			PressureRSSMB:    120,
+			CriticalRSSMB:    200,
+			MaxSpoolPerRound: 64,
 		},
 	}
 }
@@ -218,6 +244,28 @@ func Load(path string) (*Config, error) {
 		case "max_events_per_container_per_min":
 			if n, err := strconv.Atoi(v); err == nil && n > 0 {
 				cfg.Behavior.MaxEventsPerContainerPerMin = n
+			}
+		case "performance_enabled":
+			cfg.Performance.Enabled = parseBool(v, cfg.Performance.Enabled)
+		case "max_proc_scan_ms":
+			if n, err := strconv.Atoi(v); err == nil && n > 0 {
+				cfg.Performance.MaxProcScanMS = n
+			}
+		case "max_proc_scan":
+			if n, err := strconv.Atoi(v); err == nil && n > 0 {
+				cfg.Performance.MaxProcScan = n
+			}
+		case "pressure_rss_mb":
+			if n, err := strconv.Atoi(v); err == nil && n > 0 {
+				cfg.Performance.PressureRSSMB = n
+			}
+		case "critical_rss_mb":
+			if n, err := strconv.Atoi(v); err == nil && n > 0 {
+				cfg.Performance.CriticalRSSMB = n
+			}
+		case "max_spool_per_round":
+			if n, err := strconv.Atoi(v); err == nil && n > 0 {
+				cfg.Performance.MaxSpoolPerRound = n
 			}
 		}
 	}
