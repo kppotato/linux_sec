@@ -40,6 +40,25 @@ Linux 主机安全巡检平台：**Agent（虚机 / 容器 / 数据库服务器�
 - **服务端存储**：每台主机一个 `hosts/<agent>.json`（最新画像与统计）+ 一个 `anomalies/<agent>.json`（异常记录），每台最多保留 200 条（优先淘汰已恢复、超过 30 天 TTL 的记录），每台记录最近 300 个已处理 `event_id` 做幂等。500 台规模下稳态约 5~30 MB、日写入 <10 MB。
 - **疑似被控制判定**：存在活动异常且命中失陷信号（行为规则，或标题含后门 / 反弹 Shell / 挖矿 / 特权模式 / docker.sock / 内存马 / 无文件 / 已删除 / LD_PRELOAD / Rootkit / 内核模块 / 隐藏 / UID 0 / 非法 / 未授权）时，主机标记 `compromised` 并列出原因；页面优先展示。旧全量报告接口 `/api/v1/agent/report` 仍保留（`--full-report` 开启时上报），用于排查。
 
+### 入侵行为检测与入侵节点（v1.1）
+
+在"异常优先上报"之上，补齐了**行为监测 → 入侵节点定位**链路：
+
+- **统一事件模型**（`internal/model/behavior.go`）：`ExecEvent`（进程执行）、`FileEvent`（文件操作）、`NetEvent`（网络连接）、`ProcState`（服务进程自身状态）；进程身份统一为 `ProcessKey = HostID + PID + StartTime`，避免 PID 复用误合并。
+- **采集源**（纯 Go 标准库，无第三方依赖）：
+  - `/proc` 快照（宿主机 10s、容器进程按 cgroup 归属）；
+  - **auditd 日志解析**（`internal/behavior/audit.go`，可选增强）：`execve`、`openat/unlink/rename/chmod`（仅写/改操作，区分成功与失败）、`connect`；无 auditd 时自动降级为 `/proc` 快照，并在心跳 `collect_status` 中显式标注 `audit/file/network` 源 `unavailable`；
+  - **服务进程自身状态**（`procstate.go`）：只对 Web/DB/缓存/中间件进程采集 `/proc/<pid>/{maps,fd,fdinfo,status}`，diff 发现新增异常 `.so`/模块（BEH-023/026）、可执行匿名映射/memfd（BEH-024）、运行期 UID/EUID/CapEff 变化（BEH-025）、写模式打开敏感文件（BEH-021）。
+- **行为上下文**：容器归属（`/proc/<pid>/cgroup`，事件带 `ContainerRef` 与逻辑身份 `ContainerKey`）、父链墓碑（父进程先退出仍可还原 `nginx → sh → curl`）、服务角色识别、命令行/证据统一脱敏（`Redact`，口令/Token/Authorization/长 Base64 等）。
+- **规则体系**（固定规则 ID，`internal/behavior/rules.go`）：BEH-001~031，区分入口信号/行为信号/文件/网络/服务自身/采集健康；新增容器内异常派生（BEH-012）、容器逃逸（BEH-018）、隧道代理（BEH-019）、服务进程敏感文件写入（BEH-021）、服务进程异常外联（BEH-022）、Web 目录脚本落地（BEH-027）、持久化文件异常修改（BEH-028）、敏感路径异常写入（BEH-030）等。
+- **入侵节点聚合与状态机**（`incident.go`）：`EventID`（一次具体行为）/ `CorrelationKey`（主机+容器逻辑身份+服务）/ `IncidentID`（一次具体入侵）三层分离——同一容器不同时间的两次攻击是**两个独立 Incident**，通过 CorrelationKey 关联历史；容器重建（实例 ID 变、逻辑身份不变）仍可关联。状态 `open → ongoing → quiet（暂未发现后续行为，未确认解决）→ closed（人工/明确处置）`；进程退出、容器消失、采集不完整、Agent 离线只能转 `unknown`，**不得自动 closed**；高危事件不因限流丢弃，重复发生保留每次 EventID/时间/证据。
+- **采集健康**：心跳携带 `collect_status`（进程/文件/网络/audit/ebpf 源状态、`collect_degraded`、`lost_events`、`last_success_time`），服务端在主机卡片与详情展示"监测降级"。
+- **Agent 参数**：`--audit-log`（auditd 日志路径，默认取 `config.yaml` 的 `behavior.audit_log`）、`--audit`（默认开启，日志不可用自动降级）、`--proc-state`（默认开启服务进程自身状态监测）。
+- **auditd 规则模板**：`deploy/sentinel-audit.rules`（`install -m 640 ... /etc/audit/rules.d/sentinel.rules && augenrules --load`）。
+- **新增接口**：`POST /api/v1/agent/incident`（入侵节点增量上报，按 `incident_id` 幂等、按 `event_id` 去重信号）、`GET /api/v1/incidents?agent=&state=&severity=&q=`、`GET /api/v1/incidents/{id}?agent=`、`POST /api/v1/incidents/{id}/close?agent=`；Web 页面新增"入侵节点"面板（入口服务、进程链、文件/网络/证据、状态与人工关闭）。
+- **配置**（`config.yaml`）：`dedup_window_min`、`quiet_after_min`、`incident_window_sec`、`audit_log`、`audit_enabled`、`proc_state_enabled`、`max_events_per_container_per_min`。
+- **说明**：容器重启/重建/消失等生命周期事件、镜像/资产台账不在本链路范围内；本链路只关注"运行中环境出现异常行为并定位入侵节点"。
+
 ### 非侵入与性能保证
 
 - **不进入容器**：Agent 只装在物理机 / 虚拟机上，容器内无需安装任何进程、无需改镜像、无需重启容器。
@@ -193,6 +212,10 @@ go build -o bin/linux_Sentinel_Sec .
 |---|---|---|
 | POST | `/api/v1/agent/heartbeat` | Agent 心跳（需 `Authorization: Bearer <token>`），更新主机在线状态、评分、活动异常数 |
 | POST | `/api/v1/agent/anomaly` | Agent 上报异常事件（`open` / `resolve`），按 `event_id` 幂等去重 |
+| POST | `/api/v1/agent/incident` | Agent 上报入侵节点增量（新建/追加信号/状态变化），按 `incident_id` 幂等、按 `event_id` 去重信号 |
+| GET | `/api/v1/incidents?agent=&state=&severity=&q=` | 跨主机检索入侵节点（open/ongoing/quiet/unknown/closed） |
+| GET | `/api/v1/incidents/{id}?agent=` | 单个入侵节点完整时间线（信号、进程链、文件/网络、证据、状态历史） |
+| POST | `/api/v1/incidents/{id}/close?agent=` | 人工关闭入侵节点（记录操作人/原因/时间，不删除证据；新行为出现时可重新打开） |
 | POST | `/api/v1/agent/report` | 旧接口：完整报告上报（`--full-report` 调试用，仍保留兼容） |
 | GET | `/api/v1/overview` | 异常总览：主机数、在线/离线、疑似被控制、活动/已恢复异常、严重度分布、主机列表、活动异常 Top（≤300） |
 | GET | `/api/v1/anomalies?status=&severity=&agent=&q=&limit=` | 跨主机检索异常记录（status=active/resolved，q 匹配标题/主机/目标/详情） |

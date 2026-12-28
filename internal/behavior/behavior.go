@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"mtime.com/linux_Sentinel_Sec/internal/containers"
 	"mtime.com/linux_Sentinel_Sec/internal/fsutil"
 	"mtime.com/linux_Sentinel_Sec/internal/model"
 )
@@ -24,18 +25,27 @@ const (
 	maxChainDepth     = 8
 	maxEventsBuffer   = 512
 	maxEventsPerRound = 50
+	// graveyardTTL 已退出进程的父链信息保留时长（用于父进程先退出时还原调用链）。
+	graveyardTTL = 5 * time.Minute
+	// graveyardMax 墓碑表上限。
+	graveyardMax = 5000
 )
 
 // Proc 一个进程的快照信息（仅采集规则所需字段，避免读取 fd/mountinfo 等重字段）。
 type Proc struct {
 	PID       int
 	PPID      int
+	PGID      int
+	SessionID int
 	Comm      string
 	Cmdline   string
 	Exe       string
 	Cwd       string
 	UID       int
+	EUID      int
 	StartTime uint64 // /proc/<pid>/stat 第 22 字段，用于区分 PID 复用
+	// Container 所属容器（宿主机上的容器进程才有值，由 Engine/快照补充解析）。
+	Container *model.ContainerRef
 }
 
 // Snapshot 某一时刻的进程快照。
@@ -96,8 +106,8 @@ func collectProc(root *fsutil.Root, pid int) (Proc, bool) {
 	got := false
 
 	if st, err := root.ReadString(base + "/stat"); err == nil {
-		if comm, ppid, start, ok := parseStat(st); ok {
-			p.Comm, p.PPID, p.StartTime = comm, ppid, start
+		if comm, ppid, pgid, sid, start, ok := parseStatFields(st); ok {
+			p.Comm, p.PPID, p.PGID, p.SessionID, p.StartTime = comm, ppid, pgid, sid, start
 			got = true
 		}
 	}
@@ -120,6 +130,9 @@ func collectProc(root *fsutil.Root, pid int) (Proc, bool) {
 				fs := strings.Fields(strings.TrimPrefix(l, "Uid:"))
 				if len(fs) > 0 {
 					p.UID, _ = strconv.Atoi(fs[0])
+				}
+				if len(fs) > 1 {
+					p.EUID, _ = strconv.Atoi(fs[1])
 				}
 			}
 		}
@@ -147,19 +160,27 @@ func collectProc(root *fsutil.Root, pid int) (Proc, bool) {
 // parseStat 解析 /proc/<pid>/stat：comm 可能包含空格与括号，以最后一个 ')' 切分。
 // 返回 comm、ppid（第 4 字段）与 starttime（第 22 字段）。
 func parseStat(s string) (comm string, ppid int, start uint64, ok bool) {
+	comm, ppid, _, _, start, ok = parseStatFields(s)
+	return
+}
+
+// parseStatFields 解析 comm、ppid、pgid（第 5 字段）、session（第 6 字段）与 starttime（第 22 字段）。
+func parseStatFields(s string) (comm string, ppid, pgid, session int, start uint64, ok bool) {
 	lpar := strings.Index(s, "(")
 	rpar := strings.LastIndex(s, ")")
 	if lpar < 0 || rpar <= lpar {
-		return "", 0, 0, false
+		return "", 0, 0, 0, 0, false
 	}
 	comm = s[lpar+1 : rpar]
 	rest := strings.Fields(s[rpar+1:])
 	if len(rest) < 20 {
-		return "", 0, 0, false
+		return "", 0, 0, 0, 0, false
 	}
 	ppid, _ = strconv.Atoi(rest[1])
+	pgid, _ = strconv.Atoi(rest[2])
+	session, _ = strconv.Atoi(rest[3])
 	start, _ = strconv.ParseUint(rest[19], 10, 64)
-	return comm, ppid, start, true
+	return comm, ppid, pgid, session, start, true
 }
 
 // ---------------- 规则 ----------------
@@ -186,10 +207,36 @@ func Evaluate(snap *Snapshot) []model.BehaviorEvent {
 
 // evalChain 检查父子链规则：Web/数据库服务进程派生 Shell、下载/网络工具、解释器内联代码。
 func evalChain(snap *Snapshot, p Proc, now time.Time) *model.BehaviorEvent {
+	return evalChainWithGrave(snap, p, now, nil)
+}
+
+// evalChainWithGrave 同 evalChain，父进程已退出时可从墓碑表还原父链与入口判定。
+func evalChainWithGrave(snap *Snapshot, p Proc, now time.Time, grave map[int]graveEntry) *model.BehaviorEvent {
+	ev := evalChainCore(snap, p, now, grave)
+	if ev != nil {
+		containerize(ev, p)
+	}
+	return ev
+}
+
+func containerize(ev *model.BehaviorEvent, p Proc) {
+	if ev == nil || p.Container == nil {
+		return
+	}
+	switch ev.Rule {
+	case "BEH-001", "BEH-002", "BEH-003":
+		ev.Pattern = ev.Rule
+		ev.Rule = "BEH-012"
+		ev.Title = "容器内" + ev.Title
+		ev.Container = p.Container
+	}
+}
+
+func evalChainCore(snap *Snapshot, p Proc, now time.Time, grave map[int]graveEntry) *model.BehaviorEvent {
 	if snap == nil || p.Comm == "" || p.PPID <= 0 || p.PPID == p.PID {
 		return nil
 	}
-	parent, ok := snap.Procs[p.PPID]
+	parent, ok := lookupParent(snap, p.PPID, grave)
 	if !ok {
 		return nil
 	}
@@ -206,10 +253,11 @@ func evalChain(snap *Snapshot, p Proc, now time.Time) *model.BehaviorEvent {
 		svc = "数据库服务"
 	}
 
-	chain := buildChain(snap, p)
+	chain := buildChainWithGrave(snap, p, grave)
 	base := model.BehaviorEvent{
-		Time:  now,
-		Chain: chain,
+		Time:      now,
+		Chain:     chain,
+		Container: p.Container,
 	}
 
 	switch {
@@ -252,9 +300,27 @@ func evalChain(snap *Snapshot, p Proc, now time.Time) *model.BehaviorEvent {
 	return nil
 }
 
+func lookupParent(snap *Snapshot, ppid int, grave map[int]graveEntry) (Proc, bool) {
+	if snap != nil {
+		if p, ok := snap.Procs[ppid]; ok {
+			return p, true
+		}
+	}
+	if grave != nil {
+		if g, ok := grave[ppid]; ok {
+			return g.proc, true
+		}
+	}
+	return Proc{}, false
+}
+
 // evalNewProc 检查新出现进程的规则：可疑命令行、可写/临时目录执行、可执行文件已删除。
 func evalNewProc(snap *Snapshot, p Proc, now time.Time) *model.BehaviorEvent {
-	base := model.BehaviorEvent{Time: now, Chain: buildChain(snap, p)}
+	return evalNewProcWithGrave(snap, p, now, nil)
+}
+
+func evalNewProcWithGrave(snap *Snapshot, p Proc, now time.Time, grave map[int]graveEntry) *model.BehaviorEvent {
+	base := model.BehaviorEvent{Time: now, Chain: buildChainWithGrave(snap, p, grave)}
 	target := fmt.Sprintf("pid=%d %s", p.PID, p.Comm)
 
 	// 1) 命令行命中可疑特征（反弹 Shell、下载执行、清历史等）。
@@ -271,6 +337,32 @@ func evalNewProc(snap *Snapshot, p Proc, now time.Time) *model.BehaviorEvent {
 		ev.Target = target
 		ev.Detail = procDetail(p)
 		ev.Advice = "确认该命令来源；非预期时立即终止进程、隔离主机，并排查父进程（Web/API 服务）访问日志"
+		return &ev
+	}
+
+	// 1.5) 容器逃逸特征（nsenter/unshare/mount/sysrq-trigger/docker.sock 等）。
+	if hit, ok := MatchEscape(p.Cmdline); ok {
+		ev := base
+		ev.Rule = "BEH-018"
+		ev.Title = "容器逃逸行为（" + hit + "）"
+		ev.Severity = model.Critical
+		ev.MITRE = "T1611"
+		ev.Target = target
+		ev.Detail = procDetail(p) + "；命中逃逸特征: " + hit
+		ev.Advice = "立即隔离容器并抓取进程现场；核查容器特权/挂载配置与宿主机日志，轮换宿主机凭据"
+		return &ev
+	}
+
+	// 1.6) 隧道/代理工具特征（chisel/frp/ngrok/ssh -D/-R/-L 等）。
+	if hit, ok := MatchTunnel(p.Cmdline); ok {
+		ev := base
+		ev.Rule = "BEH-019"
+		ev.Title = "隧道/代理工具（" + hit + "）"
+		ev.Severity = model.High
+		ev.MITRE = "T1572"
+		ev.Target = target
+		ev.Detail = procDetail(p) + "；命中隧道特征: " + hit
+		ev.Advice = "确认是否为运维隧道；非预期时立即阻断出站连接并排查来源进程与登录记录"
 		return &ev
 	}
 
@@ -344,6 +436,10 @@ func procDetail(p Proc) string {
 }
 
 func buildChain(snap *Snapshot, p Proc) []model.ProcNode {
+	return buildChainWithGrave(snap, p, nil)
+}
+
+func buildChainWithGrave(snap *Snapshot, p Proc, grave map[int]graveEntry) []model.ProcNode {
 	var chain []model.ProcNode
 	seen := map[int]bool{}
 	cur := p
@@ -356,7 +452,7 @@ func buildChain(snap *Snapshot, p Proc) []model.ProcNode {
 			break
 		}
 		seen[cur.PID] = true
-		parent, ok := snap.Procs[cur.PPID]
+		parent, ok := lookupParent(snap, cur.PPID, grave)
 		if !ok {
 			break
 		}
@@ -369,12 +465,39 @@ func buildChain(snap *Snapshot, p Proc) []model.ProcNode {
 }
 
 // SnapshotEvents 对当前进程树执行一次静态父子链检查，并返回进程数（用于 --once 单次采集）。
+// 会为宿主机上的容器进程补充容器归属。
 func SnapshotEvents(root *fsutil.Root) (events []model.BehaviorEvent, procCount int) {
 	snap := Collect(root, 0)
 	if snap == nil || len(snap.Procs) == 0 {
 		return nil, 0
 	}
-	return Evaluate(snap), len(snap.Procs)
+	enrichContainer(root, snap)
+	evs := Evaluate(snap)
+	for i := range evs {
+		attachContext(&evs[i], "", nil)
+	}
+	return evs, len(snap.Procs)
+}
+
+// enrichContainer 为快照中的容器进程补充容器归属（读 /proc/<pid>/cgroup）。
+func enrichContainer(root *fsutil.Root, snap *Snapshot) {
+	if root == nil || snap == nil {
+		return
+	}
+	cache := map[int]*model.ContainerRef{}
+	for pid, p := range snap.Procs {
+		if ref, ok := cache[pid]; ok {
+			p.Container = ref
+			snap.Procs[pid] = p
+			continue
+		}
+		ref := containers.ResolveContainer(root, pid)
+		cache[pid] = ref
+		if ref != nil {
+			p.Container = ref
+			snap.Procs[pid] = p
+		}
+	}
 }
 
 // ---------------- 增量引擎 ----------------
@@ -384,19 +507,30 @@ type procKey struct {
 	start uint64
 }
 
+// graveEntry 已退出进程的墓碑记录（父链还原用）。
+type graveEntry struct {
+	proc Proc
+	at   time.Time
+}
+
 // Engine 维护上一轮进程快照，差分出新进程并应用规则；事件在内存中缓存，
 // 由 Agent 在下次上报时 Drain 取走（仅异常事件，正常进程不上报）。
 type Engine struct {
 	mu        sync.Mutex
-	prev      map[procKey]struct{}
+	hostID    string
+	prev      map[procKey]Proc
+	grave     map[int]graveEntry
 	events    []model.BehaviorEvent
 	procCount int
 	maxProcs  int
 }
 
 // NewEngine 创建增量引擎；首轮 Observe 仅建立基线，不产生事件。
-func NewEngine() *Engine {
-	return &Engine{maxProcs: DefaultMaxProcs}
+func NewEngine() *Engine { return NewEngineWithHost("") }
+
+// NewEngineWithHost 创建带主机身份的增量引擎（事件 ProcessKey 会带 HostID）。
+func NewEngineWithHost(hostID string) *Engine {
+	return &Engine{hostID: hostID, maxProcs: DefaultMaxProcs, grave: map[int]graveEntry{}}
 }
 
 // Observe 采集一轮快照并与上一轮差分，返回本轮新产生的事件。
@@ -406,18 +540,49 @@ func (e *Engine) Observe(root *fsutil.Root, now time.Time) []model.BehaviorEvent
 		now = time.Now()
 	}
 	snap.At = now
+	enrichContainer(root, snap)
 
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.procCount = len(snap.Procs)
+	if e.grave == nil {
+		e.grave = map[int]graveEntry{}
+	}
 
-	cur := make(map[procKey]struct{}, len(snap.Procs))
-	for _, p := range snap.Procs {
-		cur[procKey{p.PID, p.StartTime}] = struct{}{}
+	cur := make(map[procKey]Proc, len(snap.Procs))
+	for pid, p := range snap.Procs {
+		cur[procKey{pid, p.StartTime}] = p
 	}
 	if e.prev == nil { // 首轮：只建基线，避免 Agent 启动时告警风暴
 		e.prev = cur
 		return nil
+	}
+
+	// 墓碑：上一轮存在、本轮消失的进程保留一段时间，用于父进程先退出时还原调用链。
+	for k, p := range e.prev {
+		if _, ok := cur[k]; !ok {
+			e.grave[p.PID] = graveEntry{proc: p, at: now}
+		}
+	}
+	for pid, g := range e.grave {
+		if now.Sub(g.at) > graveyardTTL {
+			delete(e.grave, pid)
+		}
+	}
+	if len(e.grave) > graveyardMax {
+		// 超限：按时间淘汰最旧的一半。
+		type pair struct {
+			pid int
+			at  time.Time
+		}
+		list := make([]pair, 0, len(e.grave))
+		for pid, g := range e.grave {
+			list = append(list, pair{pid, g.at})
+		}
+		sort.Slice(list, func(i, j int) bool { return list[i].at.Before(list[j].at) })
+		for _, x := range list[:len(list)-graveyardMax/2] {
+			delete(e.grave, x.pid)
+		}
 	}
 
 	var fresh []Proc
@@ -440,14 +605,15 @@ func (e *Engine) Observe(root *fsutil.Root, now time.Time) []model.BehaviorEvent
 	var out []model.BehaviorEvent
 	for _, p := range fresh {
 		var ev *model.BehaviorEvent
-		if ce := evalChain(snap, p, now); ce != nil {
+		if ce := evalChainWithGrave(snap, p, now, e.grave); ce != nil {
 			ev = ce
-		} else if ne := evalNewProc(snap, p, now); ne != nil {
+		} else if ne := evalNewProcWithGrave(snap, p, now, e.grave); ne != nil {
 			ev = ne
 		}
 		if ev == nil {
 			continue
 		}
+		attachContext(ev, e.hostID, &p)
 		out = append(out, *ev)
 		if len(out) >= maxEventsPerRound {
 			break

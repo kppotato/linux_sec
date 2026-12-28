@@ -116,6 +116,9 @@ func NewHandler(store *Store, astore *AnomalyStore, token string) http.Handler {
 	mux.HandleFunc("POST /api/v1/agent/anomaly", auth(func(w http.ResponseWriter, r *http.Request) {
 		handleAnomaly(astore, w, r)
 	}))
+	mux.HandleFunc("POST /api/v1/agent/incident", auth(func(w http.ResponseWriter, r *http.Request) {
+		handleIncident(astore, w, r)
+	}))
 	// 旧版全量报告上报（Agent --full-report 调试模式保留）
 	mux.HandleFunc("POST /api/v1/agent/report", auth(func(w http.ResponseWriter, r *http.Request) {
 		handleReport(store, w, r)
@@ -145,6 +148,41 @@ func NewHandler(store *Store, astore *AnomalyStore, token string) http.Handler {
 		}
 		list := astore.ListAnomalies(q.Get("status"), q.Get("severity"), q.Get("agent"), q.Get("q"), limit)
 		writeJSON(w, http.StatusOK, map[string]any{"anomalies": list, "total": len(list)})
+	})
+	mux.HandleFunc("GET /api/v1/incidents", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		limit := 200
+		if v := q.Get("limit"); v != "" {
+			fmt.Sscanf(v, "%d", &limit)
+		}
+		list := astore.ListIncidents(q.Get("agent"), q.Get("state"), q.Get("severity"), q.Get("q"), limit)
+		writeJSON(w, http.StatusOK, map[string]any{"incidents": list, "total": len(list)})
+	})
+	mux.HandleFunc("GET /api/v1/incidents/{id}", func(w http.ResponseWriter, r *http.Request) {
+		n, ok := astore.GetIncident(r.URL.Query().Get("agent"), r.PathValue("id"))
+		if !ok {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "incident not found"})
+			return
+		}
+		writeJSON(w, http.StatusOK, n)
+	})
+	mux.HandleFunc("POST /api/v1/incidents/{id}/close", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Agent  string `json:"agent"`
+			By     string `json:"by"`
+			Reason string `json:"reason"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		agentID := r.URL.Query().Get("agent")
+		if agentID == "" {
+			agentID = body.Agent
+		}
+		n, ok := astore.CloseIncident(agentID, r.PathValue("id"), body.By, body.Reason)
+		if !ok {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "incident not found"})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "incident": n})
 	})
 
 	// ---- 旧版全量报告查询（调试/兼容保留） ----
@@ -219,8 +257,25 @@ func handleAnomaly(astore *AnomalyStore, w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "agent_id": rep.AgentID, "accepted": accepted})
 }
 
-func handleReport(store *Store, w http.ResponseWriter, r *http.Request) {
-	var rep model.AgentReport
+func handleIncident(astore *AnomalyStore, w http.ResponseWriter, r *http.Request) {
+	var rep model.IncidentReport
+	if err := decodeBody(w, r, 8<<20, &rep); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json: " + err.Error()})
+		return
+	}
+	if rep.AgentID == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "缺少 agent_id"})
+		return
+	}
+	accepted, err := astore.ApplyIncidents(&rep)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "agent_id": rep.AgentID, "accepted": accepted})
+}
+
+func handleReport(store *Store, w http.ResponseWriter, r *http.Request) {	var rep model.AgentReport
 	if err := decodeBody(w, r, 32<<20, &rep); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json: " + err.Error()})
 		return

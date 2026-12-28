@@ -39,6 +39,26 @@ type Config struct {
 	AuthLogFiles []string `yaml:"auth_log_files"`
 	// SuspiciousPorts 需要关注的监听端口。
 	SuspiciousPorts []int `yaml:"suspicious_ports"`
+	// Behavior 行为监测与入侵节点聚合参数（v1.1）。
+	Behavior BehaviorConfig `yaml:"behavior"`
+}
+
+// BehaviorConfig 行为监测配置。
+type BehaviorConfig struct {
+	// DedupWindowMin 同一行为事件指纹去重窗口（分钟，默认 5）。
+	DedupWindowMin int `yaml:"dedup_window_min"`
+	// QuietAfterMin 入侵节点无后续行为多久转 quiet（分钟，默认 15）。
+	QuietAfterMin int `yaml:"quiet_after_min"`
+	// IncidentWindowSec 同一入侵事件聚合窗口（秒，默认 60）。
+	IncidentWindowSec int `yaml:"incident_window_sec"`
+	// AuditLog auditd 日志路径（默认 /var/log/audit/audit.log）。
+	AuditLog string `yaml:"audit_log"`
+	// AuditEnabled 是否启用 auditd 采集（默认 true；无日志时自动降级）。
+	AuditEnabled bool `yaml:"audit_enabled"`
+	// ProcStateEnabled 是否开启服务进程自身状态监测（默认 true）。
+	ProcStateEnabled bool `yaml:"proc_state_enabled"`
+	// MaxEventsPerContainerPerMin 单容器每分钟普通事件展示上限（高危不丢弃）。
+	MaxEventsPerContainerPerMin int `yaml:"max_events_per_container_per_min"`
 }
 
 // Default 返回默认配置。
@@ -53,6 +73,15 @@ func Default() *Config {
 		AuthLogFiles: []string{"/var/log/secure", "/var/log/auth.log", "/var/log/auth.log.1", "/var/log/secure-2*"},
 		SuspiciousPorts: []int{4444, 4445, 1337, 31337, 6667, 6666, 5555, 8888, 9001, 1080, 3389, 5900, 6379, 11211, 27017},
 		WhitelistUsers: []string{"root"},
+		Behavior: BehaviorConfig{
+			DedupWindowMin:              5,
+			QuietAfterMin:               15,
+			IncidentWindowSec:           60,
+			AuditLog:                    "/var/log/audit/audit.log",
+			AuditEnabled:                true,
+			ProcStateEnabled:            true,
+			MaxEventsPerContainerPerMin: 20,
+		},
 	}
 }
 
@@ -166,9 +195,43 @@ func Load(path string) (*Config, error) {
 			if len(ports) > 0 {
 				cfg.SuspiciousPorts = ports
 			}
+		case "dedup_window_min":
+			if n, err := strconv.Atoi(v); err == nil && n > 0 {
+				cfg.Behavior.DedupWindowMin = n
+			}
+		case "quiet_after_min":
+			if n, err := strconv.Atoi(v); err == nil && n > 0 {
+				cfg.Behavior.QuietAfterMin = n
+			}
+		case "incident_window_sec":
+			if n, err := strconv.Atoi(v); err == nil && n > 0 {
+				cfg.Behavior.IncidentWindowSec = n
+			}
+		case "audit_log":
+			if v != "" {
+				cfg.Behavior.AuditLog = v
+			}
+		case "audit_enabled":
+			cfg.Behavior.AuditEnabled = parseBool(v, cfg.Behavior.AuditEnabled)
+		case "proc_state_enabled":
+			cfg.Behavior.ProcStateEnabled = parseBool(v, cfg.Behavior.ProcStateEnabled)
+		case "max_events_per_container_per_min":
+			if n, err := strconv.Atoi(v); err == nil && n > 0 {
+				cfg.Behavior.MaxEventsPerContainerPerMin = n
+			}
 		}
 	}
 	return cfg, nil
+}
+
+func parseBool(v string, def bool) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "true", "yes", "on", "1":
+		return true
+	case "false", "no", "off", "0":
+		return false
+	}
+	return def
 }
 
 func stripComment(line string) string {

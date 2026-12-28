@@ -28,6 +28,9 @@ func writeFile(t *testing.T, dir, logical, content string) {
 func addProc(t *testing.T, dir string, pid, ppid, uid int, comm, cmdline string, start uint64) {
 	t.Helper()
 	fields := make([]string, 20)
+	for i := range fields {
+		fields[i] = "0"
+	}
 	fields[0] = "S"
 	fields[1] = strconv.Itoa(ppid)
 	fields[19] = strconv.FormatUint(start, 10)

@@ -17,43 +17,55 @@ import (
 	"strings"
 	"time"
 
+	"mtime.com/linux_Sentinel_Sec/internal/behavior"
 	"mtime.com/linux_Sentinel_Sec/internal/model"
 	"mtime.com/linux_Sentinel_Sec/internal/scan"
 )
 
 const (
-	// anomalyResolveMisses 连续多少轮未再检出同一异常，视为已恢复。
+	// anomalyResolveMisses 连续多少轮未再检出同一异常（发现项），视为已恢复。
 	anomalyResolveMisses = 3
 	// anomalyStateTTL 本地已恢复状态保留时长（超过后从本地状态表清理）。
 	anomalyStateTTL = 30 * 24 * time.Hour
+	// behaviorActiveTTL 行为事件在活动计数中的保留时长（事件是一次性的，不发送 resolve）。
+	behaviorActiveTTL = 30 * time.Minute
+	// behaviorDedupWindow 同一行为事件指纹的默认去重窗口（可在配置中覆盖）。
+	behaviorDedupWindow = 5 * time.Minute
 )
 
 // anomalyState Agent 本地维护的异常状态（按指纹去重）。
+// Kind: finding（静态发现项，走持续/恢复状态机） / behavior（一次性行为事件，不自动恢复）。
 type anomalyState struct {
-	Fingerprint  string           `json:"fingerprint"`
-	Status       string           `json:"status"` // active / resolved
-	Rule         string           `json:"rule"`
-	Check        string           `json:"check,omitempty"`
-	Severity     model.Severity   `json:"severity"`
-	Title        string           `json:"title"`
-	Target       string           `json:"target,omitempty"`
-	Detail       string           `json:"detail,omitempty"`
-	Advice       string           `json:"advice,omitempty"`
-	MITRE        string           `json:"mitre,omitempty"`
-	Chain        []model.ProcNode `json:"chain,omitempty"`
-	FirstSeen    time.Time        `json:"first_seen"`
-	LastSeen     time.Time        `json:"last_seen"`
-	LastReported time.Time        `json:"last_reported,omitempty"`
-	ResolvedAt   time.Time        `json:"resolved_at,omitempty"`
-	Count        int              `json:"count"`
-	Misses       int              `json:"misses,omitempty"`
+	Fingerprint  string             `json:"fingerprint"`
+	Kind         string             `json:"kind,omitempty"`
+	Status       string             `json:"status"` // active / resolved
+	Rule         string             `json:"rule"`
+	Check        string             `json:"check,omitempty"`
+	Severity     model.Severity     `json:"severity"`
+	Score        int                `json:"score,omitempty"`
+	Title        string             `json:"title"`
+	Target       string             `json:"target,omitempty"`
+	Detail       string             `json:"detail,omitempty"`
+	Advice       string             `json:"advice,omitempty"`
+	MITRE        string             `json:"mitre,omitempty"`
+	Chain        []model.ProcNode   `json:"chain,omitempty"`
+	Container    *model.ContainerRef `json:"container,omitempty"`
+	FirstSeen    time.Time          `json:"first_seen"`
+	LastSeen     time.Time          `json:"last_seen"`
+	LastReported time.Time          `json:"last_reported,omitempty"`
+	ResolvedAt   time.Time          `json:"resolved_at,omitempty"`
+	Count        int                `json:"count"`
+	Misses       int                `json:"misses,omitempty"`
 }
 
-// Tracker 本地异常状态机：相同指纹的异常只上报一次，连续 3 轮消失后上报恢复，
-// 恢复后再次出现视为再次发生重新上报。状态保存在 <state-dir>/anomalies.json。
+// Tracker 本地异常状态机：发现项按指纹去重、连续 3 轮消失上报恢复；
+// 行为事件为一次性事件：每次发生（去重窗口外）重新上报，不因进程退出自动恢复。
+// 状态保存在 <state-dir>/anomalies.json。
 type Tracker struct {
 	path   string
 	states map[string]*anomalyState
+	// DedupWindow 行为事件去重窗口；<=0 时使用默认 5 分钟。
+	DedupWindow time.Duration
 }
 
 // NewTracker 创建/加载本地异常状态。
@@ -76,10 +88,25 @@ func NewTracker(stateDir string) *Tracker {
 }
 
 // Observe 将本轮巡检结果与本地异常状态对比，返回需要上报的事件（open/resolve）与当前活动异常数。
+// 规则：
+//   - 发现项（finding）：新指纹 open 一次；仅在本轮采集完整（CollectStatus 未降级）时累计缺失，
+//     连续 3 轮未再检出才 resolve；采集不完整时保持 active，不误恢复。
+//   - 行为事件（behavior）：一次性事件，每次发生（超过去重窗口）都上报，不因进程退出自动 resolve；
+//     同一指纹在去重窗口内重复只累计 Count 与证据。
 func (t *Tracker) Observe(rep *model.AgentReport, now time.Time) (events []model.AnomalyEvent, activeCount int) {
 	if now.IsZero() {
 		now = time.Now()
 	}
+	complete := true
+	if rep != nil && rep.CollectStatus != nil {
+		complete = !rep.CollectStatus.DegradedNow()
+	}
+	dedupWindow := t.DedupWindow
+	if dedupWindow <= 0 {
+		dedupWindow = behaviorDedupWindow
+	}
+
+	// ---------- 1) 发现项（finding）状态机 ----------
 	candidates := collectCandidates(rep)
 	fps := make([]string, 0, len(candidates))
 	for fp := range candidates {
@@ -89,6 +116,7 @@ func (t *Tracker) Observe(rep *model.AgentReport, now time.Time) (events []model
 
 	for _, fp := range fps {
 		c := candidates[fp]
+		c.Kind = "finding"
 		st, ok := t.states[fp]
 		switch {
 		case !ok:
@@ -111,11 +139,13 @@ func (t *Tracker) Observe(rep *model.AgentReport, now time.Time) (events []model
 			st.LastReported = now
 			st.Count = 1
 			st.Misses = 0
+			st.Kind = "finding"
 			st.Rule, st.Check, st.Severity, st.Title = c.Rule, c.Check, c.Severity, c.Title
 			st.Target, st.Detail, st.Advice, st.MITRE, st.Chain = c.Target, c.Detail, c.Advice, c.MITRE, c.Chain
 			events = append(events, stateToEvent(st, "open", now))
 		default:
 			// 活动异常仍存在：只更新本地状态，不重复上报。
+			st.Kind = "finding"
 			st.LastSeen = now
 			st.Count++
 			st.Misses = 0
@@ -131,10 +161,11 @@ func (t *Tracker) Observe(rep *model.AgentReport, now time.Time) (events []model
 		}
 	}
 
-	// 本轮未再出现的活动异常：累计缺失轮次，连续 3 轮后标记恢复并上报 resolve。
+	// 本轮未再出现的活动发现项：仅采集完整时累计缺失，连续 3 轮后标记恢复并上报 resolve。
+	// 行为事件不参与自动恢复（见下方逻辑）。
 	var missing []string
 	for fp, st := range t.states {
-		if st.Status != "active" {
+		if st.Status != "active" || st.Kind == "behavior" {
 			continue
 		}
 		if _, ok := candidates[fp]; ok {
@@ -145,6 +176,9 @@ func (t *Tracker) Observe(rep *model.AgentReport, now time.Time) (events []model
 	sort.Strings(missing)
 	for _, fp := range missing {
 		st := t.states[fp]
+		if !complete {
+			continue // 采集不完整：保持原状态，不累计缺失、不误报恢复
+		}
 		st.Misses++
 		if st.Misses >= anomalyResolveMisses {
 			st.Status = "resolved"
@@ -153,16 +187,72 @@ func (t *Tracker) Observe(rep *model.AgentReport, now time.Time) (events []model
 		}
 	}
 
-	// 清理过期的已恢复状态。
+	// ---------- 2) 行为事件（behavior）：一次性语义 ----------
+	if rep != nil {
+		for _, ev := range rep.Events {
+			if ev.Severity != model.Critical && ev.Severity != model.High {
+				continue
+			}
+			fp := fingerprintBehavior(ev)
+			st, ok := t.states[fp]
+			if !ok {
+				st = &anomalyState{
+					Fingerprint: fp, Kind: "behavior", Status: "active",
+					Rule: ev.Rule, Check: "behavior", Severity: ev.Severity, Score: ev.Score,
+					Title: ev.Title, Target: ev.Target, Detail: ev.Detail, Advice: ev.Advice,
+					MITRE: ev.MITRE, Chain: ev.Chain, Container: ev.Container,
+					FirstSeen: now, LastSeen: now, LastReported: now, Count: 1,
+				}
+				t.states[fp] = st
+				events = append(events, stateToEvent(st, "open", now))
+				continue
+			}
+			// 已存在（含历史已恢复的旧状态）：更新证据并判断是否超过去重窗口。
+			st.Kind = "behavior"
+			st.Status = "active"
+			st.ResolvedAt = time.Time{}
+			st.Rule, st.Check, st.Severity = ev.Rule, "behavior", ev.Severity
+			st.Title, st.Target, st.Detail, st.Advice, st.MITRE = ev.Title, ev.Target, ev.Detail, ev.Advice, ev.MITRE
+			if len(ev.Chain) > 0 {
+				st.Chain = ev.Chain
+			}
+			if ev.Container != nil {
+				st.Container = ev.Container
+			}
+			if ev.Score > 0 {
+				st.Score = ev.Score
+			}
+			st.LastSeen = now
+			st.Count++
+			st.Misses = 0
+			if st.LastReported.IsZero() || now.Sub(st.LastReported) >= dedupWindow {
+				// 超过去重窗口再次发生：作为新的行为事件重新上报（EventID 不同）。
+				st.LastReported = now
+				events = append(events, stateToEvent(st, "open", now))
+			}
+		}
+	}
+
+	// 清理过期的已恢复状态（仅发现项）；行为事件状态保留用于重开判断，但不无限占内存。
 	for fp, st := range t.states {
+		if st.Kind == "behavior" {
+			if now.Sub(st.LastSeen) > anomalyStateTTL {
+				delete(t.states, fp)
+			}
+			continue
+		}
 		if st.Status == "resolved" && !st.ResolvedAt.IsZero() && now.Sub(st.ResolvedAt) > anomalyStateTTL {
 			delete(t.states, fp)
 		}
 	}
 	for _, st := range t.states {
-		if st.Status == "active" {
-			activeCount++
+		if st.Status != "active" {
+			continue
 		}
+		if st.Kind == "behavior" && now.Sub(st.LastSeen) > behaviorActiveTTL {
+			continue
+		}
+		activeCount++
 	}
 	_ = t.save()
 	return events, activeCount
@@ -195,51 +285,40 @@ func stateToEvent(st *anomalyState, action string, now time.Time) model.AnomalyE
 		Action:      action,
 		Rule:        st.Rule,
 		Check:       st.Check,
+		Kind:        st.Kind,
 		Severity:    st.Severity,
+		Score:       st.Score,
 		Title:       st.Title,
 		Target:      st.Target,
 		Detail:      st.Detail,
 		Advice:      st.Advice,
 		MITRE:       st.MITRE,
 		Chain:       st.Chain,
+		Container:   st.Container,
 		FirstSeen:   st.FirstSeen,
 		LastSeen:    st.LastSeen,
 		Count:       st.Count,
 	}
 }
 
-// collectCandidates 从本轮报告中提取异常候选（仅 critical/high 发现 + 行为事件），按指纹去重。
+// collectCandidates 从本轮报告中提取发现项候选（仅 critical/high 发现），按指纹去重。
+// 行为事件由 Observe 单独按一次性事件语义处理，不走此状态机。
 func collectCandidates(rep *model.AgentReport) map[string]*anomalyState {
 	out := map[string]*anomalyState{}
-	if rep == nil {
+	if rep == nil || rep.Report == nil {
 		return out
 	}
-	if rep.Report != nil {
-		for _, f := range rep.Report.Findings {
-			if f.Severity != model.Critical && f.Severity != model.High {
-				continue
-			}
-			fp := fingerprintFinding(f)
-			if _, ok := out[fp]; ok {
-				continue
-			}
-			out[fp] = &anomalyState{
-				Fingerprint: fp, Rule: f.ID, Check: f.Check, Severity: f.Severity,
-				Title: f.Title, Target: f.Target, Detail: f.Evidence, Advice: f.Advice, MITRE: f.MITRE,
-			}
-		}
-	}
-	for _, ev := range rep.Events {
-		if ev.Severity != model.Critical && ev.Severity != model.High {
+	for _, f := range rep.Report.Findings {
+		if f.Severity != model.Critical && f.Severity != model.High {
 			continue
 		}
-		fp := fingerprintBehavior(ev)
+		fp := fingerprintFinding(f)
 		if _, ok := out[fp]; ok {
 			continue
 		}
 		out[fp] = &anomalyState{
-			Fingerprint: fp, Rule: ev.Rule, Check: "behavior", Severity: ev.Severity,
-			Title: ev.Title, Target: ev.Target, Detail: ev.Detail, Advice: ev.Advice, MITRE: ev.MITRE, Chain: ev.Chain,
+			Fingerprint: fp, Kind: "finding", Rule: f.ID, Check: f.Check, Severity: f.Severity,
+			Title: f.Title, Target: f.Target, Detail: f.Evidence, Advice: f.Advice, MITRE: f.MITRE,
 		}
 	}
 	return out
@@ -277,7 +356,11 @@ func fingerprintBehavior(ev model.BehaviorEvent) string {
 			parent = strings.ToLower(ev.Chain[n-2].Comm)
 		}
 	}
-	return "b-" + shortHash("behavior|"+ev.Rule+"|"+parent+"|"+comm+"|"+exe+"|"+cmdline)
+	if comm == "" {
+		comm = strings.ToLower(ev.Comm)
+	}
+	ck := behavior.ContainerKey(ev.Container)
+	return "b-" + shortHash("behavior|"+ev.Rule+"|"+ev.Pattern+"|"+ck+"|"+parent+"|"+comm+"|"+exe+"|"+cmdline)
 }
 
 // ---------------- 本地每日备份 ----------------
@@ -330,15 +413,18 @@ func writeBaseline(stateDir string, now time.Time, rep *model.AgentReport, keepD
 
 func buildHeartbeat(rep *model.AgentReport, activeAnomalies int) *model.Heartbeat {
 	hb := &model.Heartbeat{
-		AgentID:         rep.AgentID,
-		SentAt:          rep.SentAt,
-		Hostname:        rep.System.Hostname,
-		AgentVersion:    scan.Version,
-		Tags:            rep.Tags,
-		Runtime:         rep.Runtime,
-		System:          rep.System,
-		ActiveAnomalies: activeAnomalies,
-		Trigger:         rep.Trigger,
+		AgentID:          rep.AgentID,
+		SentAt:           rep.SentAt,
+		Hostname:         rep.System.Hostname,
+		AgentVersion:     scan.Version,
+		Tags:             rep.Tags,
+		Runtime:          rep.Runtime,
+		System:           rep.System,
+		ActiveAnomalies:  activeAnomalies,
+		ActiveIncidents:  rep.ActiveIncidents,
+		UnknownIncidents: rep.UnknownIncidents,
+		CollectStatus:    rep.CollectStatus,
+		Trigger:          rep.Trigger,
 	}
 	if rep.Report != nil {
 		hb.Score = rep.Report.Score
@@ -397,6 +483,27 @@ func pushHeartbeat(ctx context.Context, opt Options, hb *model.Heartbeat) error 
 
 func pushAnomalies(ctx context.Context, opt Options, rep *model.AnomalyReport) error {
 	return postJSON(ctx, opt, "/api/v1/agent/anomaly", rep)
+}
+
+func pushIncidents(ctx context.Context, opt Options, rep *model.IncidentReport) error {
+	return postJSON(ctx, opt, "/api/v1/agent/incident", rep)
+}
+
+// spoolIncidents 入侵节点上报失败时暂存本地，下周期补发。
+func spoolIncidents(dir string, rep *model.IncidentReport) (string, error) {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", err
+	}
+	data, err := json.Marshal(rep)
+	if err != nil {
+		return "", err
+	}
+	path := filepath.Join(dir, fmt.Sprintf("incident-%d.json", time.Now().UnixNano()))
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return "", err
+	}
+	return path, os.Rename(tmp, path)
 }
 
 // spoolAnomalies 异常上报失败时暂存本地，下周期补发。

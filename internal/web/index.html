@@ -120,6 +120,11 @@
   <section class="kpis" id="kpis"></section>
 
   <div class="panel">
+    <h3>入侵节点 <span class="hint" id="incidentHint"></span></h3>
+    <div id="incidents"></div>
+  </div>
+
+  <div class="panel">
     <h3>活动异常 <span class="hint" id="anomalyHint"></span></h3>
     <div class="toolbar">
       <div class="chips" id="sevChips"></div>
@@ -159,7 +164,7 @@ const $ = id => document.getElementById(id);
 const SEV_LABEL = {critical:"严重", high:"高危", medium:"中危", low:"低危", info:"提示"};
 const RT_LABEL = {container:"容器", vm:"虚拟机", physical:"物理机", unknown:"未知"};
 const ROLE_MAP = {mysql:"MySQL",mariadb:"MariaDB",tidb:"TiDB",tikv:"TiKV",pd:"PD",tiflash:"TiFlash","tidb-binlog":"TiDB Binlog","tidb-cdc":"TiCDC",postgresql:"PostgreSQL",mongodb:"MongoDB",redis:"Redis",memcached:"Memcached",clickhouse:"ClickHouse",elasticsearch:"Elasticsearch",nginx:"Nginx",apache:"Apache",tomcat:"Tomcat",node:"Node.js","php-fpm":"PHP-FPM",kafka:"Kafka",rabbitmq:"RabbitMQ",docker:"Docker",containerd:"containerd",kubelet:"Kubelet"};
-const state = {overview:null, detail:null, sev:"", q:"", hostQ:"", auto:true, timer:null, currentId:null};
+const state = {overview:null, detail:null, incidents:[], sev:"", q:"", hostQ:"", auto:true, timer:null, currentId:null};
 
 function esc(s){return String(s==null?"":s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
 function toast(msg){const t=$("toast");t.textContent=msg;t.classList.add("show");setTimeout(()=>t.classList.remove("show"),1800);}
@@ -176,6 +181,10 @@ async function api(path){
 async function refresh(){
   try{
     state.overview = await api("/api/v1/overview");
+    try{
+      const inc = await api("/api/v1/incidents?limit=50");
+      state.incidents = (inc && inc.incidents) || [];
+    }catch(e){ state.incidents = []; }
     $("updatedAt").textContent = "更新于 "+fmtTime(state.overview.generated_at);
     renderAll();
     if(state.currentId){ await loadDetail(state.currentId, true); }
@@ -184,8 +193,52 @@ async function refresh(){
 
 function renderAll(){
   renderKpis();
+  renderIncidents();
   renderAnomalies();
   renderHosts();
+}
+
+const STATE_LABEL = {open:"新发现", ongoing:"持续中", quiet:"暂未发现后续行为", unknown:"采集中断", closed:"已关闭"};
+
+function incidentCard(n){
+  const sigs = n.signals || [];
+  const chain = n.chain || [];
+  const chainText = chain.map(c=>`<span class="target">${esc(c.comm)}(${c.pid})</span>`).join(`<span class="arrow">→</span>`);
+  const svc = n.service_proc ? `${esc(n.service_proc.comm)}(${n.service_proc.pid})` : "-";
+  const cont = n.container ? `容器 ${esc(n.container.name||n.container.short_id||n.container.key)}` : "宿主机";
+  const files = (n.files||[]).slice(-3).map(f=>`<div class="frow"><b>文件</b> <span class="target">${esc(f.operation)} ${esc(f.path)}</span> · ${esc(f.comm||"")}</div>`).join("");
+  const nets = (n.network||[]).slice(-3).map(x=>`<div class="frow"><b>连接</b> <span class="target">${esc(x.comm||"")} → ${esc(x.remote_ip)}:${x.remote_port}</span></div>`).join("");
+  const evs = (n.evidence||[]).slice(-5).map(e=>`<span class="target">${esc(e.kind)}: ${esc(e.value)}</span>`).join(" ");
+  const closedBtn = n.state!=="closed" ? `<button class="btn small inc-close" data-id="${esc(n.incident_id)}" data-agent="${esc(n.agent_id)}" style="margin-left:auto">关闭</button>` : `<span class="fid" style="margin-left:auto">${esc(n.closed_by||"")} ${fmtTime(n.closed_at)}</span>`;
+  return `<div class="finding">
+    <div class="fhead">
+      <span class="sev-tag ${esc(n.severity)}">${SEV_LABEL[n.severity]||esc(n.severity)}</span>
+      <span class="fid">${esc(n.entry_rule)}</span>
+      <span class="ftitle">${esc(n.entry_title)}</span>
+      <span class="badge ${n.state==="closed"?"":"warnb"}">${STATE_LABEL[n.state]||esc(n.state)}</span>
+      ${closedBtn}
+    </div>
+    <div class="frow"><b>主机</b> ${esc(n.hostname||n.agent_id)} · <b>环境</b> ${cont} · <b>入口服务</b> ${svc} · <b>评分</b> ${n.score||0} · <b>累计</b> ${n.count||1} 次</div>
+    <div class="frow"><b>时间</b> 首次 ${fmtTime(n.first_seen)} · 最近 ${fmtTime(n.last_seen)}${n.state_reason?` · ${esc(n.state_reason)}`:""}</div>
+    ${chainText?`<div class="frow"><b>进程链</b> <span class="chain">${chainText}</span></div>`:""}
+    ${files}${nets}
+    ${evs?`<div class="frow"><b>证据</b> ${evs}</div>`:""}
+  </div>`;
+}
+
+function renderIncidents(){
+  const list = state.incidents || [];
+  const active = list.filter(n=>n.state!=="closed");
+  $("incidentHint").textContent = `共 ${list.length} 个 · 未关闭 ${active.length} 个`;
+  $("incidents").innerHTML = list.slice(0,20).map(incidentCard).join("") || `<div class="empty">当前没有入侵节点</div>`;
+  document.querySelectorAll(".inc-close").forEach(el=>el.addEventListener("click", async ()=>{
+    const reason = prompt("关闭原因（将记录操作与时间，不会删除证据）", "已处置");
+    if(reason===null) return;
+    try{
+      await fetch(`/api/v1/incidents/${encodeURIComponent(el.dataset.id)}/close?agent=${encodeURIComponent(el.dataset.agent)}`, {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({by:"web", reason})});
+      toast("已关闭"); refresh();
+    }catch(e){ toast("关闭失败: "+e.message); }
+  }));
 }
 
 function renderKpis(){
@@ -280,6 +333,8 @@ function hostCard(h){
     ${reasons}
     <div class="badges">
       ${h.compromised?`<span class="badge danger">疑似被控制</span>`:""}
+      ${h.collect_degraded?`<span class="badge danger">监测降级</span>`:""}
+      ${h.active_incidents?`<span class="badge warnb">入侵节点 ${h.active_incidents}</span>`:""}
       ${h.active_anomalies?`<span class="badge warnb">活动异常 ${h.active_anomalies}</span>`:""}
       <span class="badge rt-${esc(rt)}">${RT_LABEL[rt]||esc(rt)}${h.runtime?.virt?" · "+esc(h.runtime.virt):""}</span>
       ${roles}${tags}

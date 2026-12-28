@@ -1,0 +1,44 @@
+# linux_Sentinel_Sec auditd 规则模板（v1.1）
+# 安装：
+#   install -m 640 deploy/sentinel-audit.rules /etc/audit/rules.d/sentinel.rules
+#   augenrules --load   （或 systemctl restart auditd）
+# 说明：auditd 事件源为可选增强；未安装/未加载规则时 Agent 自动降级为 /proc 快照，
+#       并在心跳 collect_status 中显式标注 audit/file/network 源 unavailable。
+
+# ---------- 进程执行事件（execve） ----------
+-a always,exit -F arch=b64 -S execve -F key=sentinel_exec
+-a always,exit -F arch=b32 -S execve -F key=sentinel_exec
+-a always,exit -F arch=b64 -S execveat -F key=sentinel_exec
+
+# ---------- 文件操作事件（高价值路径，写入/属性修改） ----------
+-w /etc/passwd -p wa -k sentinel_file
+-w /etc/shadow -p wa -k sentinel_file
+-w /etc/group -p wa -k sentinel_file
+-w /etc/gshadow -p wa -k sentinel_file
+-w /etc/sudoers -p wa -k sentinel_file
+-w /etc/sudoers.d/ -p wa -k sentinel_file
+-w /etc/ssh/sshd_config -p wa -k sentinel_file
+-w /etc/ssh/authorized_keys -p wa -k sentinel_file
+-w /root/.ssh/ -p wa -k sentinel_file
+-w /etc/cron.d/ -p wa -k sentinel_file
+-w /etc/crontab -p wa -k sentinel_file
+-w /var/spool/cron/ -p wa -k sentinel_file
+-w /etc/systemd/system/ -p wa -k sentinel_file
+-w /etc/rc.local -p wa -k sentinel_file
+-w /etc/ld.so.preload -p wa -k sentinel_file
+-w /etc/ld.so.conf.d/ -p wa -k sentinel_file
+
+# Web 目录（按实际站点路径增删）
+-w /var/www/ -p wa -k sentinel_file
+-w /usr/share/nginx/html/ -p wa -k sentinel_file
+
+# 数据库数据/插件目录（按实际路径增删）
+-w /var/lib/mysql/ -p wa -k sentinel_file
+-w /usr/lib/mysql/plugin/ -p wa -k sentinel_file
+-w /var/lib/redis/ -p wa -k sentinel_file
+
+# ---------- 网络连接事件（connect / accept） ----------
+-a always,exit -F arch=b64 -S connect -F key=sentinel_net
+-a always,exit -F arch=b32 -S connect -F key=sentinel_net
+-a always,exit -F arch=b64 -S accept -F key=sentinel_net
+-a always,exit -F arch=b64 -S accept4 -F key=sentinel_net

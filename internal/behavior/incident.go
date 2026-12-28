@@ -1,0 +1,603 @@
+package behavior
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"mtime.com/linux_Sentinel_Sec/internal/model"
+)
+
+// 入侵节点聚合与状态机（v1.1）：
+//   - EventID 标识一次具体行为事件；CorrelationKey 关联同一主机/容器/服务；
+//   - IncidentID 标识一次具体入侵事件：同一容器不同时间的两次攻击 = 两个 Incident；
+//   - 状态：Open → Ongoing → Quiet（暂未发现后续行为，未确认解决）→ Closed（人工/明确处置）；
+//     采集不完整/容器消失/Agent 离线 → Unknown，禁止自动 Closed。
+
+// IncidentOptions 聚合与状态参数。
+type IncidentOptions struct {
+	Window      time.Duration // 同一入侵的事件聚合窗口（默认 60s）
+	QuietAfter  time.Duration // 无后续行为多久后转 Quiet（默认 15m）
+	DedupWindow time.Duration // 同一事件指纹去重窗口（默认 5m）
+	MaxNodes    int           // 本地保留的入侵节点上限（默认 200）
+}
+
+// DefaultIncidentOptions 默认参数。
+func DefaultIncidentOptions() IncidentOptions {
+	return IncidentOptions{
+		Window:      60 * time.Second,
+		QuietAfter:  15 * time.Minute,
+		DedupWindow: 5 * time.Minute,
+		MaxNodes:    200,
+	}
+}
+
+func (o IncidentOptions) withDefaults() IncidentOptions {
+	d := DefaultIncidentOptions()
+	if o.Window <= 0 {
+		o.Window = d.Window
+	}
+	if o.QuietAfter <= 0 {
+		o.QuietAfter = d.QuietAfter
+	}
+	if o.DedupWindow <= 0 {
+		o.DedupWindow = d.DedupWindow
+	}
+	if o.MaxNodes <= 0 {
+		o.MaxNodes = d.MaxNodes
+	}
+	return o
+}
+
+// IncidentTracker 入侵节点聚合器 + 本地持久化状态机。
+type IncidentTracker struct {
+	mu       sync.Mutex
+	path     string
+	hostID   string
+	hostname string
+	opts     IncidentOptions
+	nodes    map[string]*model.IntrusionNode
+	lastSeen map[string]time.Time // eventFP -> 上次发生时间（去重窗口）
+	dirty    map[string]bool
+	// closed 记录服务端已人工关闭的 Incident（同步后不再被自动状态覆盖）。
+	closed map[string]bool
+}
+
+// NewIncidentTracker 创建/加载入侵节点跟踪器；path 为空表示仅内存。
+func NewIncidentTracker(path, hostID, hostname string, opts IncidentOptions) *IncidentTracker {
+	t := &IncidentTracker{
+		path:     path,
+		hostID:   hostID,
+		hostname: hostname,
+		opts:     opts.withDefaults(),
+		nodes:    map[string]*model.IntrusionNode{},
+		lastSeen: map[string]time.Time{},
+		dirty:    map[string]bool{},
+		closed:   map[string]bool{},
+	}
+	t.load()
+	return t
+}
+
+// IncidentID 生成一次具体入侵的 ID（基于关联键 + 入口事件，一次攻击一个 ID）。
+func IncidentID(corrKey, entryEventID string) string {
+	return "inc-" + shortHash(corrKey+"|"+entryEventID)
+}
+
+// EventFingerprint 生成事件指纹（去重/聚合用，不含 PID、短 ID、临时端口等不稳定字段）。
+func EventFingerprint(ev model.BehaviorEvent) string {
+	target := rePIDs.ReplaceAllString(strings.ToLower(ev.Target), "")
+	target = strings.Join(strings.Fields(target), " ")
+	return shortHash(ev.Rule + "|" + ev.Pattern + "|" + ContainerKey(ev.Container) + "|" + target)
+}
+
+var rePIDs = regexp.MustCompile(`pid=\d+|ppid=\d+`)
+
+// Feed 输入本轮行为事件，返回需要上报/更新的入侵节点（含状态变化）。
+// complete=false 表示本轮采集不完整（采集源降级/容器不可见等），此时不判定 Quiet，相关节点转 Unknown。
+func (t *IncidentTracker) Feed(events []model.BehaviorEvent, now time.Time, complete bool) []model.IntrusionNode {
+	if t == nil {
+		return nil
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.nodes == nil {
+		t.nodes = map[string]*model.IntrusionNode{}
+	}
+	if t.lastSeen == nil {
+		t.lastSeen = map[string]time.Time{}
+	}
+	if t.dirty == nil {
+		t.dirty = map[string]bool{}
+	}
+
+	touched := map[string]bool{}
+	for i := range events {
+		ev := events[i]
+		if ev.Time.IsZero() {
+			ev.Time = now
+		}
+		if ev.EventID == "" {
+			ev.EventID = EventID(ev.Rule, ev.Pattern, derefProc(ev.Proc), ev.Time)
+		}
+		ev.Detail = Redact(ev.Detail)
+		ev.Target = Redact(ev.Target)
+		ev.Chain = RedactChain(ev.Chain)
+
+		fp := EventFingerprint(ev)
+		corr := correlationOf(t.hostID, ev)
+		node := t.findNode(corr, ev, now)
+		t.lastSeen[fp] = now
+
+		if node == nil {
+			node = t.newNode(corr, ev, now, complete)
+			t.nodes[node.IncidentID] = node
+		} else {
+			appendSignal(node, ev, now)
+			if node.State == model.StateClosed {
+				// 已关闭的入侵再次出现新行为：重新打开。
+				setState(node, model.StateOngoing, "关闭后再次出现关联行为", now)
+			} else {
+				setState(node, model.StateOngoing, "", now)
+			}
+			node.DataComplete = complete
+		}
+		// 每次发生都计数并保留 EventID/时间/证据，不做丢弃。
+		node.Count++
+		touched[node.IncidentID] = true
+		t.dirty[node.IncidentID] = true
+	}
+
+	// 本轮未出现新事件的活动节点：按采集完整性推进状态。
+	for id, node := range t.nodes {
+		if touched[id] {
+			continue
+		}
+		if node.State == model.StateClosed {
+			continue
+		}
+		if !complete {
+			if node.State != model.StateUnknown {
+				setState(node, model.StateUnknown, "采集不完整（采集源降级/容器或主机不可见），无法判断攻击是否结束", now)
+				node.DataComplete = false
+				t.dirty[id] = true
+			}
+			continue
+		}
+		if node.State == model.StateUnknown {
+			// 采集恢复：按最后活动时间回到 Ongoing/Quiet。
+			if now.Sub(node.LastSeen) <= t.opts.QuietAfter {
+				setState(node, model.StateOngoing, "采集恢复，观察中", now)
+			} else {
+				setState(node, model.StateQuiet, "采集恢复，暂未发现后续行为（尚未确认解决）", now)
+			}
+			node.DataComplete = true
+			t.dirty[id] = true
+			continue
+		}
+		if (node.State == model.StateOpen || node.State == model.StateOngoing) && now.Sub(node.LastSeen) > t.opts.QuietAfter {
+			setState(node, model.StateQuiet, "连续无后续行为，尚未确认解决", now)
+			node.DataComplete = true
+			t.dirty[id] = true
+		}
+	}
+
+	// 清理过期的去重记录。
+	for fp, at := range t.lastSeen {
+		if now.Sub(at) > 2*t.opts.DedupWindow {
+			delete(t.lastSeen, fp)
+		}
+	}
+
+	t.pruneLocked()
+	t.saveLocked()
+
+	out := make([]model.IntrusionNode, 0, len(t.dirty))
+	for id := range t.dirty {
+		if n := t.nodes[id]; n != nil {
+			out = append(out, cloneNode(n))
+		}
+	}
+	t.dirty = map[string]bool{}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].FirstSeen.Equal(out[j].FirstSeen) {
+			return out[i].FirstSeen.Before(out[j].FirstSeen)
+		}
+		return out[i].IncidentID < out[j].IncidentID
+	})
+	return out
+}
+
+func derefProc(k *model.ProcessKey) model.ProcessKey {
+	if k == nil {
+		return model.ProcessKey{}
+	}
+	return *k
+}
+
+// correlationOf 计算事件的关联键（主机 + 容器逻辑身份 + 服务）。
+func correlationOf(hostID string, ev model.BehaviorEvent) string {
+	service := ""
+	if idx := serviceFromChain(ev.Chain); idx >= 0 {
+		service = normalizeComm(ev.Chain[idx].Comm)
+	}
+	if service == "" && IsServiceProc(ev.Comm) {
+		service = normalizeComm(ev.Comm)
+	}
+	if service == "" {
+		service = normalizeComm(ev.Comm)
+	}
+	return CorrelationKey(hostID, ev.Container, service)
+}
+
+func (t *IncidentTracker) findNode(corr string, ev model.BehaviorEvent, now time.Time) *model.IntrusionNode {
+	var best *model.IntrusionNode
+	for _, n := range t.nodes {
+		if n.CorrelationKey != corr {
+			continue
+		}
+		if n.State == model.StateClosed {
+			// 已关闭节点只在聚合窗口内出现新行为时重新打开；更晚的攻击视为新的 Incident。
+			if now.Sub(n.LastSeen) <= t.opts.Window {
+				if best == nil {
+					best = n
+				}
+			}
+			continue
+		}
+		// 进程存在祖先/后代关系，或同服务在聚合窗口内。
+		if sharesProcess(n, ev) || now.Sub(n.LastSeen) <= t.opts.Window {
+			if best == nil || n.LastSeen.After(best.LastSeen) {
+				best = n
+			}
+		}
+	}
+	return best
+}
+
+func sharesProcess(n *model.IntrusionNode, ev model.BehaviorEvent) bool {
+	if ev.Proc != nil {
+		if n.EntryProc != nil && n.EntryProc.PID == ev.Proc.PID {
+			return true
+		}
+		if n.ServiceProc != nil && n.ServiceProc.PID == ev.Proc.PID {
+			return true
+		}
+	}
+	pids := map[int]bool{}
+	for _, s := range n.Signals {
+		if s.Proc != nil {
+			pids[s.Proc.PID] = true
+		}
+		for _, c := range s.Chain {
+			pids[c.PID] = true
+		}
+	}
+	for _, c := range ev.Chain {
+		if pids[c.PID] {
+			return true
+		}
+	}
+	if ev.Proc != nil && pids[ev.Proc.PID] {
+		return true
+	}
+	return false
+}
+
+func (t *IncidentTracker) newNode(corr string, ev model.BehaviorEvent, now time.Time, complete bool) *model.IntrusionNode {
+	id := IncidentID(corr, ev.EventID)
+	n := &model.IntrusionNode{
+		IncidentID:     id,
+		CorrelationKey: corr,
+		Fingerprint:    EventFingerprint(ev),
+		AgentID:        t.hostID,
+		Hostname:       t.hostname,
+		Container:      ev.Container,
+		State:          model.StateOpen,
+		Severity:       ev.Severity,
+		Score:          ev.Score,
+		EntryRule:      ev.Rule,
+		EntryTitle:     ev.Title,
+		FirstSeen:      now,
+		LastSeen:       now,
+		Chain:          ev.Chain,
+		Signals:        []model.BehaviorEvent{ev},
+		DataComplete:   complete,
+	}
+	if n.Score == 0 {
+		n.Score = ev.BaseScore
+	}
+	// 入口/服务进程定位。
+	idx := serviceFromChain(ev.Chain)
+	if idx >= 0 {
+		n.ServiceProc = ProcRefFromNode(ev.Chain[idx], t.hostID)
+	}
+	if IsServiceProc(ev.Comm) && n.ServiceProc == nil {
+		n.ServiceProc = &model.ProcRef{Comm: ev.Comm, Key: derefProc(ev.Proc)}
+	}
+	if len(ev.Chain) > 0 {
+		last := ev.Chain[len(ev.Chain)-1]
+		n.EntryProc = ProcRefFromNode(last, t.hostID)
+	} else if ev.Proc != nil {
+		n.EntryProc = &model.ProcRef{PID: ev.Proc.PID, Comm: ev.Comm, Key: *ev.Proc}
+	}
+	// 入口即服务进程自身（文件/网络/自身行为类）：ServiceProc = EntryProc。
+	if n.ServiceProc == nil && IsServiceProc(ev.Comm) {
+		n.ServiceProc = n.EntryProc
+	}
+	if ev.Container != nil {
+		n.Container = ev.Container
+	}
+	collectNodeArtifacts(n, ev)
+	addEvidence(n, ev.Evidence)
+	addState(n, model.StateOpen, "发现入侵行为", now)
+	return n
+}
+
+func appendSignal(n *model.IntrusionNode, ev model.BehaviorEvent, now time.Time) {
+	n.Signals = append(n.Signals, ev)
+	if len(n.Signals) > 200 {
+		n.Signals = n.Signals[len(n.Signals)-200:]
+	}
+	if ev.Time.After(n.LastSeen) {
+		n.LastSeen = ev.Time
+	} else if now.After(n.LastSeen) {
+		n.LastSeen = now
+	}
+	if ev.Severity.Order() < n.Severity.Order() {
+		n.Severity = ev.Severity
+	}
+	// 综合评分：新信号若更高则取更高，否则按关联加分（封顶 100）。
+	if ev.Score > n.Score {
+		n.Score = ev.Score
+	} else {
+		n.Score += 5
+	}
+	if n.Score > 100 {
+		n.Score = 100
+	}
+	if s := SeverityFromScore(n.Score); s.Order() < n.Severity.Order() {
+		n.Severity = s
+	}
+	if len(n.Chain) == 0 && len(ev.Chain) > 0 {
+		n.Chain = ev.Chain
+	}
+	// 更高分的入口信号可提升 EntryRule，但 IncidentID 不变。
+	if ev.Kind == "entry" && n.EntryRule != ev.Rule && n.EntryProc == nil {
+		n.EntryRule = ev.Rule
+		n.EntryTitle = ev.Title
+	}
+	collectNodeArtifacts(n, ev)
+	addEvidence(n, ev.Evidence)
+	if n.Container == nil && ev.Container != nil {
+		n.Container = ev.Container
+	}
+}
+
+func collectNodeArtifacts(n *model.IntrusionNode, ev model.BehaviorEvent) {
+	n.Network = append(n.Network, ev.Network...)
+	if len(n.Network) > 50 {
+		n.Network = n.Network[len(n.Network)-50:]
+	}
+	n.Files = append(n.Files, ev.Files...)
+	if len(n.Files) > 100 {
+		n.Files = n.Files[len(n.Files)-100:]
+	}
+}
+
+func addEvidence(n *model.IntrusionNode, ev []model.Evidence) {
+	for _, e := range ev {
+		e.Value = Redact(e.Value)
+		dup := false
+		for _, x := range n.Evidence {
+			if x.Kind == e.Kind && x.Value == e.Value {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			n.Evidence = append(n.Evidence, e)
+		}
+	}
+	if len(n.Evidence) > 100 {
+		n.Evidence = n.Evidence[len(n.Evidence)-100:]
+	}
+}
+
+func setState(n *model.IntrusionNode, state, reason string, now time.Time) {
+	if n.State == state && (reason == "" || n.StateReason == reason) {
+		return
+	}
+	n.State = state
+	n.StateReason = reason
+	addState(n, state, reason, now)
+}
+
+func addState(n *model.IntrusionNode, state, reason string, now time.Time) {
+	n.StateHistory = append(n.StateHistory, model.StateChange{State: state, Reason: reason, At: now})
+	if len(n.StateHistory) > 100 {
+		n.StateHistory = n.StateHistory[len(n.StateHistory)-100:]
+	}
+}
+
+// MarkClosed 人工/明确处置关闭（服务端同步或本地调用）。
+func (t *IncidentTracker) MarkClosed(incidentID, by, reason string, now time.Time) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	n := t.nodes[incidentID]
+	if n == nil {
+		return
+	}
+	n.State = model.StateClosed
+	n.ClosedBy = by
+	n.ClosedAt = now
+	n.StateReason = reason
+	addState(n, model.StateClosed, reason, now)
+	t.closed[incidentID] = true
+	t.dirty[incidentID] = true
+	t.saveLocked()
+}
+
+// Get 返回某个入侵节点副本。
+func (t *IncidentTracker) Get(incidentID string) (model.IntrusionNode, bool) {
+	if t == nil {
+		return model.IntrusionNode{}, false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	n := t.nodes[incidentID]
+	if n == nil {
+		return model.IntrusionNode{}, false
+	}
+	return cloneNode(n), true
+}
+
+// List 返回全部入侵节点（按首次发现时间倒序）。
+func (t *IncidentTracker) List() []model.IntrusionNode {
+	if t == nil {
+		return nil
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	out := make([]model.IntrusionNode, 0, len(t.nodes))
+	for _, n := range t.nodes {
+		out = append(out, cloneNode(n))
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].FirstSeen.After(out[j].FirstSeen) })
+	return out
+}
+
+// Stats 返回活动/未知节点数（心跳统计用）。
+func (t *IncidentTracker) Stats() (active, unknown int) {
+	if t == nil {
+		return 0, 0
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, n := range t.nodes {
+		switch n.State {
+		case model.StateClosed:
+		case model.StateUnknown:
+			unknown++
+			active++
+		default:
+			active++
+		}
+	}
+	return
+}
+
+// MarkDirty 标记需要重新上报（如人工关闭同步）。
+func (t *IncidentTracker) MarkDirty(incidentID string) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.dirty[incidentID] = true
+}
+
+func (t *IncidentTracker) pruneLocked() {
+	if len(t.nodes) <= t.opts.MaxNodes {
+		return
+	}
+	// 优先淘汰最旧的已关闭节点，其次最久未活动的节点。
+	list := make([]*model.IntrusionNode, 0, len(t.nodes))
+	for _, n := range t.nodes {
+		list = append(list, n)
+	}
+	sort.Slice(list, func(i, j int) bool {
+		ci := list[i].State == model.StateClosed
+		cj := list[j].State == model.StateClosed
+		if ci != cj {
+			return ci
+		}
+		return list[i].LastSeen.Before(list[j].LastSeen)
+	})
+	for i := 0; i < len(list)-t.opts.MaxNodes; i++ {
+		delete(t.nodes, list[i].IncidentID)
+	}
+}
+
+// ---------------- 持久化 ----------------
+
+type incidentFile struct {
+	Nodes    []*model.IntrusionNode `json:"nodes"`
+	LastSeen map[string]int64       `json:"last_seen,omitempty"` // eventFP -> unix
+}
+
+func (t *IncidentTracker) load() {
+	if t.path == "" {
+		return
+	}
+	data, err := os.ReadFile(t.path)
+	if err != nil {
+		return
+	}
+	var f incidentFile
+	if err := json.Unmarshal(data, &f); err != nil {
+		return
+	}
+	for _, n := range f.Nodes {
+		if n != nil && n.IncidentID != "" {
+			t.nodes[n.IncidentID] = n
+			if n.State == model.StateClosed {
+				t.closed[n.IncidentID] = true
+			}
+		}
+	}
+	for k, v := range f.LastSeen {
+		t.lastSeen[k] = time.Unix(0, v)
+	}
+}
+
+func (t *IncidentTracker) saveLocked() {
+	if t.path == "" {
+		return
+	}
+	f := incidentFile{Nodes: make([]*model.IntrusionNode, 0, len(t.nodes)), LastSeen: map[string]int64{}}
+	for _, n := range t.nodes {
+		f.Nodes = append(f.Nodes, n)
+	}
+	sort.Slice(f.Nodes, func(i, j int) bool { return f.Nodes[i].FirstSeen.Before(f.Nodes[j].FirstSeen) })
+	for k, v := range t.lastSeen {
+		f.LastSeen[k] = v.UnixNano()
+	}
+	data, err := json.MarshalIndent(f, "", "  ")
+	if err != nil {
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(t.path), 0o755); err != nil {
+		return
+	}
+	tmp := t.path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return
+	}
+	_ = os.Rename(tmp, t.path)
+}
+
+func cloneNode(n *model.IntrusionNode) model.IntrusionNode {
+	if n == nil {
+		return model.IntrusionNode{}
+	}
+	cp := *n
+	cp.Signals = append([]model.BehaviorEvent(nil), n.Signals...)
+	cp.Chain = append([]model.ProcNode(nil), n.Chain...)
+	cp.Network = append([]model.NetEvent(nil), n.Network...)
+	cp.Files = append([]model.FileEvent(nil), n.Files...)
+	cp.Evidence = append([]model.Evidence(nil), n.Evidence...)
+	cp.StateHistory = append([]model.StateChange(nil), n.StateHistory...)
+	return cp
+}

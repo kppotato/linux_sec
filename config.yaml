@@ -29,3 +29,19 @@ exclude_paths: []
 # 仅运行 / 跳过检查项（留空表示按命令行参数）
 enabled_checks: []
 disabled_checks: []
+
+# ---------------- 行为监测与入侵节点（v1.1） ----------------
+# 同一行为事件指纹去重窗口（分钟）：窗口内重复只累计次数，窗口外再次发生重新上报
+dedup_window_min: 5
+# 入侵节点无后续行为多久转 quiet（分钟；不会自动 closed）
+quiet_after_min: 15
+# 同一入侵事件聚合窗口（秒）
+incident_window_sec: 60
+# auditd 日志路径（execve / 文件操作 / connect 事件源；不存在时自动降级为 /proc 快照）
+audit_log: /var/log/audit/audit.log
+# 是否启用 auditd 事件采集
+audit_enabled: true
+# 是否启用服务进程自身状态监测（maps/fd/status）
+proc_state_enabled: true
+# 单容器每分钟普通事件展示上限（Critical/High 证据不丢弃）
+max_events_per_container_per_min: 20

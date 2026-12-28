@@ -44,6 +44,78 @@ type Options struct {
 	DisableDockerAPI bool
 }
 
+// ResolveCgroup 导出 cgroup 解析（供 behavior 等包做容器归属，避免重复实现）。
+func ResolveCgroup(cg string) (id, runtime string, k8s bool, pod string) {
+	return classifyCgroup(cg)
+}
+
+// MakeContainerKey 生成容器逻辑身份键（runtime|pod|name），不含实例 ID、IP、PID。
+// name 若看起来是 12 位十六进制短 ID（Docker 默认 hostname），不纳入 key，避免重建后变化。
+func MakeContainerKey(runtime, pod, name string) string {
+	parts := make([]string, 0, 3)
+	if runtime != "" {
+		parts = append(parts, runtime)
+	}
+	if pod != "" {
+		parts = append(parts, pod)
+	}
+	if name != "" && !looksLikeContainerID(name) {
+		parts = append(parts, name)
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return strings.Join(parts, "|")
+}
+
+func looksLikeContainerID(s string) bool {
+	s = strings.TrimSpace(strings.ToLower(s))
+	if len(s) == 12 || len(s) == 64 {
+		for _, r := range s {
+			if !(r >= '0' && r <= '9' || r >= 'a' && r <= 'f') {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// ResolveContainer 读取 /proc/<pid>/cgroup 解析进程所属容器；非容器进程返回 nil。
+// 不依赖 Docker API，容器名缺失时以短 ID 兜底（Key 仍按 runtime|pod 生成）。
+func ResolveContainer(root *fsutil.Root, pid int) *model.ContainerRef {
+	if root == nil || pid <= 0 {
+		return nil
+	}
+	base := "/proc/" + strconv.Itoa(pid)
+	cg, err := root.ReadString(base + "/cgroup")
+	if err != nil || cg == "" {
+		return nil
+	}
+	id, runtime, _, pod := classifyCgroup(cg)
+	if id == "" {
+		return nil
+	}
+	ref := &model.ContainerRef{
+		ID:      id,
+		Runtime: runtime,
+		Pod:     pod,
+	}
+	if len(id) >= 12 {
+		ref.ShortID = id[:12]
+	}
+	name := ""
+	if h, err := root.ReadString(base + "/root/etc/hostname"); err == nil {
+		name = strings.TrimSpace(h)
+	}
+	if name == "" {
+		name = ref.ShortID
+	}
+	ref.Name = name
+	ref.Key = MakeContainerKey(runtime, pod, name)
+	return ref
+}
+
 // Discover 发现宿主机上的容器（含连接、挂载、资源占用）。非容器宿主机返回空。
 func Discover(root *fsutil.Root, opt Options) []model.ContainerInfo {
 	list := discoverFromProc(root)

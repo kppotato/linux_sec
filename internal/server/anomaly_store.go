@@ -33,6 +33,7 @@ type AnomalyStore struct {
 	dir    string
 	hosts  map[string]*model.HostState
 	files  map[string]*anomalyFile
+	inc    *incidentStore
 	online time.Duration
 }
 
@@ -41,15 +42,20 @@ func NewAnomalyStore(dir string, onlineWindow time.Duration) (*AnomalyStore, err
 	if onlineWindow <= 0 {
 		onlineWindow = 15 * time.Minute
 	}
-	for _, sub := range []string{"hosts", "anomalies"} {
+	for _, sub := range []string{"hosts", "anomalies", "incidents"} {
 		if err := os.MkdirAll(filepath.Join(dir, sub), 0o755); err != nil {
 			return nil, err
 		}
+	}
+	inc, err := newIncidentStore(filepath.Join(dir, "incidents"))
+	if err != nil {
+		return nil, err
 	}
 	s := &AnomalyStore{
 		dir:    dir,
 		hosts:  map[string]*model.HostState{},
 		files:  map[string]*anomalyFile{},
+		inc:    inc,
 		online: onlineWindow,
 	}
 	if err := s.load(); err != nil {
@@ -188,8 +194,69 @@ func (s *AnomalyStore) ApplyHeartbeat(hb *model.Heartbeat) error {
 	h.Score = hb.Score
 	h.Grade = hb.Grade
 	h.Summary = hb.Summary
+	h.ActiveIncidents = hb.ActiveIncidents
+	h.UnknownIncidents = hb.UnknownIncidents
+	if hb.CollectStatus != nil {
+		cs := *hb.CollectStatus
+		h.CollectStatus = &cs
+		h.CollectDegraded = cs.DegradedNow() || cs.AuditSource.State == "unavailable" || cs.FileSource.State == "unavailable" || cs.NetworkSource.State == "unavailable"
+	}
 	h.LastSeen = now
 	return s.flushHostLocked(hb.AgentID)
+}
+
+// ApplyIncidents 应用入侵节点增量，并同步更新主机统计。
+func (s *AnomalyStore) ApplyIncidents(rep *model.IncidentReport) (accepted int, err error) {
+	if s.inc == nil {
+		return 0, fmt.Errorf("incident store not initialized")
+	}
+	accepted, err = s.inc.Apply(rep)
+	if err != nil {
+		return accepted, err
+	}
+	active, unknown := s.inc.Stats(rep.AgentID)
+	s.mu.Lock()
+	h := s.hostLocked(rep.AgentID, time.Now())
+	h.ActiveIncidents = active
+	h.UnknownIncidents = unknown
+	_ = s.flushHostLocked(rep.AgentID)
+	s.mu.Unlock()
+	return accepted, nil
+}
+
+// ListIncidents 跨主机查询入侵节点。
+func (s *AnomalyStore) ListIncidents(agentID, state, severity, query string, limit int) []model.IntrusionNode {
+	if s.inc == nil {
+		return nil
+	}
+	return s.inc.List(agentID, state, severity, query, limit)
+}
+
+// GetIncident 查询单个入侵节点。
+func (s *AnomalyStore) GetIncident(agentID, id string) (model.IntrusionNode, bool) {
+	if s.inc == nil {
+		return model.IntrusionNode{}, false
+	}
+	return s.inc.Get(agentID, id)
+}
+
+// CloseIncident 人工关闭入侵节点。
+func (s *AnomalyStore) CloseIncident(agentID, id, by, reason string) (model.IntrusionNode, bool) {
+	if s.inc == nil {
+		return model.IntrusionNode{}, false
+	}
+	n, ok := s.inc.Close(agentID, id, by, reason, time.Now())
+	if ok {
+		active, unknown := s.inc.Stats(n.AgentID)
+		s.mu.Lock()
+		if h, ok2 := s.hosts[n.AgentID]; ok2 {
+			h.ActiveIncidents = active
+			h.UnknownIncidents = unknown
+			_ = s.flushHostLocked(n.AgentID)
+		}
+		s.mu.Unlock()
+	}
+	return n, ok
 }
 
 // ApplyAnomalies 应用异常事件（open/resolve），按 event_id 幂等去重。
@@ -238,6 +305,7 @@ func (s *AnomalyStore) ApplyAnomalies(rep *model.AnomalyReport) (accepted int, e
 			for _, r := range f.Records {
 				if r.Fingerprint == ev.Fingerprint && r.Status == "active" {
 					r.Status = "resolved"
+					r.State = model.StateClosed
 					r.ResolvedAt = now
 					if last.After(r.LastSeen) {
 						r.LastSeen = last
@@ -290,24 +358,38 @@ func (s *AnomalyStore) ApplyAnomalies(rep *model.AnomalyReport) (accepted int, e
 }
 
 func recordFromEvent(agentID string, ev model.AnomalyEvent, status string, first, last time.Time, count int, resolvedAt time.Time) *model.AnomalyRecord {
+	kind := ev.Kind
+	if kind == "" {
+		kind = "finding"
+	}
+	state := model.StateOpen
+	if status == "resolved" {
+		state = model.StateClosed
+	}
 	rec := &model.AnomalyRecord{
-		EventID:     ev.EventID,
-		Fingerprint: ev.Fingerprint,
-		AgentID:     agentID,
-		Status:      status,
-		Rule:        ev.Rule,
-		Check:       ev.Check,
-		Severity:    ev.Severity,
-		Title:       ev.Title,
-		Target:      ev.Target,
-		Detail:      ev.Detail,
-		Advice:      ev.Advice,
-		MITRE:       ev.MITRE,
-		Chain:       ev.Chain,
-		FirstSeen:   first,
-		LastSeen:    last,
-		ResolvedAt:  resolvedAt,
-		Count:       count,
+		EventID:        ev.EventID,
+		Fingerprint:    ev.Fingerprint,
+		IncidentID:     ev.IncidentID,
+		CorrelationKey: ev.CorrelationKey,
+		AgentID:        agentID,
+		Status:         status,
+		State:          state,
+		Kind:           kind,
+		Rule:           ev.Rule,
+		Check:          ev.Check,
+		Severity:       ev.Severity,
+		Score:          ev.Score,
+		Title:          ev.Title,
+		Target:         ev.Target,
+		Detail:         ev.Detail,
+		Advice:         ev.Advice,
+		MITRE:          ev.MITRE,
+		Chain:          ev.Chain,
+		Container:      ev.Container,
+		FirstSeen:      first,
+		LastSeen:       last,
+		ResolvedAt:     resolvedAt,
+		Count:          count,
 	}
 	rec.Compromised = isCompromiseSignal(rec)
 	return rec

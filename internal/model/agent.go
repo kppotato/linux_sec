@@ -67,18 +67,30 @@ type ProcNode struct {
 	UID     int    `json:"uid"`
 }
 
-// BehaviorEvent 行为监控事件：由进程树父子链规则或新进程差分规则产生，
+// BehaviorEvent 行为监控事件：由进程树父子链规则、新进程差分规则、文件/网络/服务自身行为规则产生，
 // 只在命中异常规则时生成并随报告上报。
 type BehaviorEvent struct {
-	Time     time.Time        `json:"time"`
-	Rule     string           `json:"rule"` // BEH-001 ... BEH-006
-	Severity Severity         `json:"severity"`
-	Title    string           `json:"title"`
-	Target   string           `json:"target"`
-	Detail   string           `json:"detail,omitempty"`
-	Advice   string           `json:"advice,omitempty"`
-	MITRE    string           `json:"mitre,omitempty"`
-	Chain    []ProcNode       `json:"chain,omitempty"` // 从根进程到事件进程
+	EventID   string        `json:"event_id,omitempty"`
+	Time      time.Time     `json:"time"`
+	Rule      string        `json:"rule"` // BEH-001 ...
+	Pattern   string        `json:"pattern,omitempty"`
+	Kind      string        `json:"kind,omitempty"` // entry / behavior / self / file / net / health
+	Severity  Severity      `json:"severity"`
+	BaseScore int           `json:"base_score,omitempty"`
+	Score     int           `json:"score,omitempty"`
+	Title     string        `json:"title"`
+	Target    string        `json:"target"`
+	Detail    string        `json:"detail,omitempty"`
+	Advice    string        `json:"advice,omitempty"`
+	MITRE     string        `json:"mitre,omitempty"`
+	Chain     []ProcNode    `json:"chain,omitempty"` // 从根进程到事件进程
+	Container *ContainerRef `json:"container,omitempty"`
+	Proc      *ProcessKey   `json:"proc,omitempty"`
+	Comm      string        `json:"comm,omitempty"`
+	Network   []NetEvent    `json:"network,omitempty"`
+	Files     []FileEvent   `json:"files,omitempty"`
+	Evidence  []Evidence    `json:"evidence,omitempty"`
+	Source    string        `json:"source,omitempty"`
 }
 
 // MountInfo 容器挂载点信息（宿主机侧视角）。
@@ -145,8 +157,13 @@ type AgentReport struct {
 	// Events 自上次上报以来捕获的行为异常事件（仅异常事件，正常主机为空）。
 	Events []BehaviorEvent `json:"events,omitempty"`
 	// ProcCount 进程树监控最近一轮快照的进程数。
-	ProcCount int       `json:"proc_count,omitempty"`
-	Report    *Report   `json:"report"`
+	ProcCount int `json:"proc_count,omitempty"`
+	// CollectStatus 本轮采集健康状态（各采集源状态、降级、丢失事件数）。
+	CollectStatus *CollectStatus `json:"collect_status,omitempty"`
+	// ActiveIncidents / UnknownIncidents 本轮入侵节点统计。
+	ActiveIncidents  int `json:"active_incidents,omitempty"`
+	UnknownIncidents int `json:"unknown_incidents,omitempty"`
+	Report           *Report `json:"report"`
 }
 
 // ReportIndex 报告索引（列表页用，不加载完整发现项）。

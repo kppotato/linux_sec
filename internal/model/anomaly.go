@@ -5,89 +5,108 @@ import "time"
 // AnomalyEvent Agent 端本地判定产生的异常事件（幂等，随异常上报接口发送）。
 // Action: open（新异常或恢复后再次出现）/ resolve（连续多轮未再检出，标记恢复）。
 type AnomalyEvent struct {
-	EventID     string     `json:"event_id"`
-	Fingerprint string     `json:"fingerprint"`
-	Action      string     `json:"action"` // open / resolve
-	Rule        string     `json:"rule"`   // BEH-001 或检查项发现编号，如 ACC-001
-	Check       string     `json:"check,omitempty"`
-	Severity    Severity   `json:"severity"`
-	Title       string     `json:"title"`
-	Target      string     `json:"target,omitempty"`
-	Detail      string     `json:"detail,omitempty"`
-	Advice      string     `json:"advice,omitempty"`
-	MITRE       string     `json:"mitre,omitempty"`
-	Chain       []ProcNode `json:"chain,omitempty"`
-	FirstSeen   time.Time  `json:"first_seen"`
-	LastSeen    time.Time  `json:"last_seen"`
-	Count       int        `json:"count,omitempty"`
+	EventID        string        `json:"event_id"`
+	Fingerprint    string        `json:"fingerprint"`
+	Action         string        `json:"action"` // open / resolve
+	Rule           string        `json:"rule"`   // BEH-001 或检查项发现编号，如 ACC-001
+	Check          string        `json:"check,omitempty"`
+	Kind           string        `json:"kind,omitempty"` // finding / behavior
+	IncidentID     string        `json:"incident_id,omitempty"`
+	CorrelationKey string        `json:"correlation_key,omitempty"`
+	Severity       Severity      `json:"severity"`
+	Title          string        `json:"title"`
+	Target         string        `json:"target,omitempty"`
+	Detail         string        `json:"detail,omitempty"`
+	Advice         string        `json:"advice,omitempty"`
+	MITRE          string        `json:"mitre,omitempty"`
+	Chain          []ProcNode    `json:"chain,omitempty"`
+	Container      *ContainerRef `json:"container,omitempty"`
+	Score          int           `json:"score,omitempty"`
+	FirstSeen      time.Time     `json:"first_seen"`
+	LastSeen       time.Time     `json:"last_seen"`
+	Count          int           `json:"count,omitempty"`
 }
 
 // AnomalyReport 异常上报载荷（POST /api/v1/agent/anomaly）。
 type AnomalyReport struct {
-	AgentID string         `json:"agent_id"`
-	SentAt  time.Time      `json:"sent_at"`
-	Events  []AnomalyEvent `json:"events"`
+	AgentID   string          `json:"agent_id"`
+	SentAt    time.Time       `json:"sent_at"`
+	Events    []AnomalyEvent  `json:"events"`
+	Incidents []IntrusionNode `json:"incidents,omitempty"`
 }
 
 // Heartbeat 轻量心跳（POST /api/v1/agent/heartbeat）：只更新在线状态与主机摘要，
 // 不携带异常历史；正常主机每周期只发这一条。
 type Heartbeat struct {
-	AgentID         string      `json:"agent_id"`
-	SentAt          time.Time   `json:"sent_at"`
-	Hostname        string      `json:"hostname"`
-	AgentVersion    string      `json:"agent_version,omitempty"`
-	Tags            []string    `json:"tags,omitempty"`
-	Runtime         RuntimeInfo `json:"runtime"`
-	System          SystemInfo  `json:"system"`
-	Score           int         `json:"score"`
-	Grade           string      `json:"grade,omitempty"`
-	Summary         Summary     `json:"summary"`
-	ActiveAnomalies int         `json:"active_anomalies"`
-	Trigger         string      `json:"trigger,omitempty"`
+	AgentID          string         `json:"agent_id"`
+	SentAt           time.Time      `json:"sent_at"`
+	Hostname         string         `json:"hostname"`
+	AgentVersion     string         `json:"agent_version,omitempty"`
+	Tags             []string       `json:"tags,omitempty"`
+	Runtime          RuntimeInfo    `json:"runtime"`
+	System           SystemInfo     `json:"system"`
+	Score            int            `json:"score"`
+	Grade            string         `json:"grade,omitempty"`
+	Summary          Summary        `json:"summary"`
+	ActiveAnomalies  int            `json:"active_anomalies"`
+	ActiveIncidents  int            `json:"active_incidents,omitempty"`
+	UnknownIncidents int            `json:"unknown_incidents,omitempty"`
+	CollectStatus    *CollectStatus `json:"collect_status,omitempty"`
+	Trigger          string         `json:"trigger,omitempty"`
 }
 
 // AnomalyRecord 服务端保存的异常记录。
 type AnomalyRecord struct {
-	EventID     string     `json:"event_id"`
-	Fingerprint string     `json:"fingerprint"`
-	AgentID     string     `json:"agent_id"`
-	Hostname    string     `json:"hostname,omitempty"`
-	Status      string     `json:"status"` // active / resolved
-	Rule        string     `json:"rule"`
-	Check       string     `json:"check,omitempty"`
-	Severity    Severity   `json:"severity"`
-	Title       string     `json:"title"`
-	Target      string     `json:"target,omitempty"`
-	Detail      string     `json:"detail,omitempty"`
-	Advice      string     `json:"advice,omitempty"`
-	MITRE       string     `json:"mitre,omitempty"`
-	Chain       []ProcNode `json:"chain,omitempty"`
-	FirstSeen   time.Time  `json:"first_seen"`
-	LastSeen    time.Time  `json:"last_seen"`
-	ResolvedAt  time.Time  `json:"resolved_at,omitempty"`
-	Count       int        `json:"count,omitempty"`
-	Compromised bool       `json:"compromised,omitempty"` // 是否属于“疑似被控制”信号
+	EventID        string        `json:"event_id"`
+	Fingerprint    string        `json:"fingerprint"`
+	IncidentID     string        `json:"incident_id,omitempty"`
+	CorrelationKey string        `json:"correlation_key,omitempty"`
+	AgentID        string        `json:"agent_id"`
+	Hostname       string        `json:"hostname,omitempty"`
+	Status         string        `json:"status"`          // active / resolved
+	State          string        `json:"state,omitempty"` // open / ongoing / quiet / unknown / closed
+	Kind           string        `json:"kind,omitempty"`  // finding / behavior
+	Rule           string        `json:"rule"`
+	Check          string        `json:"check,omitempty"`
+	Severity       Severity      `json:"severity"`
+	Score          int           `json:"score,omitempty"`
+	Title          string        `json:"title"`
+	Target         string        `json:"target,omitempty"`
+	Detail         string        `json:"detail,omitempty"`
+	Advice         string        `json:"advice,omitempty"`
+	MITRE          string        `json:"mitre,omitempty"`
+	Chain          []ProcNode    `json:"chain,omitempty"`
+	Container      *ContainerRef `json:"container,omitempty"`
+	FirstSeen      time.Time     `json:"first_seen"`
+	LastSeen       time.Time     `json:"last_seen"`
+	ResolvedAt     time.Time     `json:"resolved_at,omitempty"`
+	Count          int           `json:"count,omitempty"`
+	Compromised    bool          `json:"compromised,omitempty"` // 是否属于“疑似被控制”信号
 }
 
 // HostState 服务端保存的主机状态（每台一个文件，心跳/异常上报时更新）。
 type HostState struct {
-	ID                string      `json:"id"`
-	Hostname          string      `json:"hostname"`
-	AgentVersion      string      `json:"agent_version,omitempty"`
-	Tags              []string    `json:"tags,omitempty"`
-	Runtime           RuntimeInfo `json:"runtime"`
-	System            SystemInfo  `json:"system"`
-	Score             int         `json:"score"`
-	Grade             string      `json:"grade,omitempty"`
-	Summary           Summary     `json:"summary"`
-	FirstSeen         time.Time   `json:"first_seen"`
-	LastSeen          time.Time   `json:"last_seen"`
-	Online            bool        `json:"online"`
-	ActiveAnomalies   int         `json:"active_anomalies"`
-	ResolvedAnomalies int         `json:"resolved_anomalies"`
-	CriticalAnomalies int         `json:"critical_anomalies,omitempty"`
-	Compromised       bool        `json:"compromised"`
-	CompromiseReasons []string    `json:"compromise_reasons,omitempty"`
+	ID                string         `json:"id"`
+	Hostname          string         `json:"hostname"`
+	AgentVersion      string         `json:"agent_version,omitempty"`
+	Tags              []string       `json:"tags,omitempty"`
+	Runtime           RuntimeInfo    `json:"runtime"`
+	System            SystemInfo     `json:"system"`
+	Score             int            `json:"score"`
+	Grade             string         `json:"grade,omitempty"`
+	Summary           Summary        `json:"summary"`
+	FirstSeen         time.Time      `json:"first_seen"`
+	LastSeen          time.Time      `json:"last_seen"`
+	Online            bool           `json:"online"`
+	ActiveAnomalies   int            `json:"active_anomalies"`
+	ResolvedAnomalies int            `json:"resolved_anomalies"`
+	CriticalAnomalies int            `json:"critical_anomalies,omitempty"`
+	ActiveIncidents   int            `json:"active_incidents,omitempty"`
+	UnknownIncidents  int            `json:"unknown_incidents,omitempty"`
+	CollectDegraded   bool           `json:"collect_degraded,omitempty"`
+	CollectStatus     *CollectStatus `json:"collect_status,omitempty"`
+	Compromised       bool           `json:"compromised"`
+	CompromiseReasons []string       `json:"compromise_reasons,omitempty"`
 }
 
 // AnomalyOverview 服务端总览（异常优先视图）。
@@ -97,8 +116,10 @@ type AnomalyOverview struct {
 	HostsOffline      int             `json:"hosts_offline"`
 	HostsCompromised  int             `json:"hosts_compromised"`
 	HostsAtRisk       int             `json:"hosts_at_risk"` // 存在活动异常的主机数
+	HostsDegraded     int             `json:"hosts_degraded,omitempty"`
 	ActiveAnomalies   int             `json:"active_anomalies"`
 	ResolvedAnomalies int             `json:"resolved_anomalies"`
+	ActiveIncidents   int             `json:"active_incidents,omitempty"`
 	SeverityCounts    map[string]int  `json:"severity_counts"`
 	Hosts             []HostState     `json:"hosts"`
 	Active            []AnomalyRecord `json:"active"`

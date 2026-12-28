@@ -54,6 +54,12 @@ type Options struct {
 	BaselineDays int
 	// FullReport 额外把完整巡检报告上报到旧接口（调试用）。
 	FullReport bool
+	// AuditLog auditd 日志路径（为空时使用 config.yaml 的 behavior.audit_log）。
+	AuditLog string
+	// AuditEnabled 是否启用 auditd 事件采集（无日志时自动降级）。
+	AuditEnabled bool
+	// ProcState 是否启用服务进程自身状态监测（maps/fd/status）。
+	ProcState bool
 }
 
 // Execute 解析参数并运行 Agent。
@@ -80,6 +86,9 @@ func Execute(args []string) int {
 	fs.DurationVar(&opt.ProcWatchInterval, "proc-watch-interval", 10*time.Second, "进程树快照间隔（负载高时自动退避，最大 60s）")
 	fs.IntVar(&opt.BaselineDays, "baseline-days", 7, "本地每日完整备份保留天数（state-dir/baseline，0 关闭）")
 	fs.BoolVar(&opt.FullReport, "full-report", false, "同时上报完整巡检报告到旧接口（调试用；默认只上报心跳与异常事件）")
+	fs.StringVar(&opt.AuditLog, "audit-log", envOr("SENTINEL_AUDIT_LOG", ""), "auditd 日志路径（默认取 config.yaml 的 behavior.audit_log，缺省 /var/log/audit/audit.log）")
+	fs.BoolVar(&opt.AuditEnabled, "audit", true, "启用 auditd 事件采集（execve/文件/connect；日志不可用时自动降级）")
+	fs.BoolVar(&opt.ProcState, "proc-state", true, "启用服务进程自身状态监测（maps/fd/status：异常模块、内存马、身份变化）")
 	fs.Usage = func() {
 		fmt.Fprintf(os.Stderr, "sentinel agent —— Linux 主机安全巡检采集 Agent（支持虚机 / 容器 / 数据库服务器）\n\n用法:\n  sentinel agent [参数]\n\n参数:\n")
 		fs.PrintDefaults()
@@ -129,20 +138,55 @@ func Execute(args []string) int {
 
 	fmt.Printf("[agent] id=%s server=%s root=%s interval=%s\n", agentID, opt.Server, displayRoot(root), opt.Interval)
 
+	// 行为监测配置（v1.1）。
+	if opt.AuditLog == "" {
+		opt.AuditLog = scanCfg.Behavior.AuditLog
+	}
+	if !scanCfg.Behavior.AuditEnabled {
+		opt.AuditEnabled = false
+	}
+	if !scanCfg.Behavior.ProcStateEnabled {
+		opt.ProcState = false
+	}
+	dedupWindow := time.Duration(scanCfg.Behavior.DedupWindowMin) * time.Minute
+	quietAfter := time.Duration(scanCfg.Behavior.QuietAfterMin) * time.Minute
+	incWindow := time.Duration(scanCfg.Behavior.IncidentWindowSec) * time.Second
+
 	// 进程树实时监控：周期快照 + 差分 + 父子链规则，事件仅在命中异常时随下次上报发送。
 	var eng *behavior.Engine
 	if opt.ProcWatch && !opt.Once && root.IsLive() {
-		eng = behavior.NewEngine()
+		eng = behavior.NewEngineWithHost(agentID)
 		fmt.Printf("[agent] 进程树监控: 开启 interval=%s（单轮耗时超阈值自动退避）\n", opt.ProcWatchInterval)
 		go watchProcs(ctx, root, eng, opt.ProcWatchInterval, opt.Verbose)
 	}
 
-	// 本地异常状态机：相同异常只上报一次；连续 3 轮消失后上报恢复；恢复后再现重新上报。
+	// auditd 事件源（可选）：execve / 文件操作 / connect；不可用时自动降级。
+	var tailer *behavior.AuditTailer
+	if opt.AuditEnabled && root.IsLive() {
+		tailer = behavior.NewAuditTailer(opt.AuditLog)
+		if tailer.Available() {
+			fmt.Printf("[agent] auditd 事件采集: 开启 log=%s\n", opt.AuditLog)
+		} else {
+			fmt.Printf("[agent] auditd 事件采集: 日志不可用(%s)，降级为 /proc 快照\n", opt.AuditLog)
+		}
+	}
+	// 服务进程自身状态监测（maps/fd/status）。
+	procWatcher := behavior.NewProcStateWatcher()
+	// 入侵节点聚合与状态机。
+	hostname, _ := os.Hostname()
+	incTracker := behavior.NewIncidentTracker(filepath.Join(opt.StateDir, "incidents.json"), agentID, hostname, behavior.IncidentOptions{
+		Window:      incWindow,
+		QuietAfter:  quietAfter,
+		DedupWindow: dedupWindow,
+	})
+
+	// 本地异常状态机：发现项按指纹去重/恢复；行为事件一次性上报。
 	tracker := NewTracker(opt.StateDir)
+	tracker.DedupWindow = dedupWindow
 
 	trigger := "startup"
 	for {
-		// 先尝试补发历史失败上报（异常事件/全量报告）。
+		// 先尝试补发历史失败上报（异常事件/全量报告/入侵节点）。
 		if n := drainSpool(ctx, opt); n > 0 {
 			fmt.Printf("[agent] 已补发历史暂存上报 %d 份\n", n)
 		}
@@ -153,23 +197,59 @@ func Execute(args []string) int {
 		}
 		now := time.Now()
 
-		// 1) 本地异常状态机：只产生新异常（open）与恢复（resolve）事件。
+		// 0) 采集健康状态 + auditd 事件 + 服务进程自身状态（统一并入本轮行为事件）。
+		status := buildCollectStatus(root, tailer, opt, now)
+		if tailer != nil {
+			execs, files, nets, aerr := tailer.Poll()
+			if aerr != nil {
+				status.AuditSource = model.SourceStatus{State: "unavailable", Reason: aerr.Error()}
+				status.FileSource = model.SourceStatus{State: "unavailable", Reason: "auditd 不可用"}
+				status.NetworkSource = model.SourceStatus{State: "unavailable", Reason: "auditd 不可用"}
+			} else {
+				status.AuditSource = model.SourceStatus{State: "ok", Events: int64(len(execs) + len(files) + len(nets)), LastEvent: now}
+				status.FileSource = model.SourceStatus{State: "ok", Events: int64(len(files)), LastEvent: now}
+				status.NetworkSource = model.SourceStatus{State: "ok", Events: int64(len(nets)), LastEvent: now}
+				for i := range execs {
+					execs[i].Container = containers.ResolveContainer(root, execs[i].Proc.PID)
+					rep.Events = append(rep.Events, behavior.EvaluateExecEvent(execs[i], root, agentID)...)
+				}
+				for i := range files {
+					files[i].Container = containers.ResolveContainer(root, files[i].Proc.PID)
+				}
+				rep.Events = append(rep.Events, behavior.EvaluateFileEvents(files, agentID)...)
+				for i := range nets {
+					nets[i].Container = containers.ResolveContainer(root, nets[i].Proc.PID)
+				}
+				rep.Events = append(rep.Events, behavior.EvaluateNetEvents(nets, agentID)...)
+			}
+		}
+		if opt.ProcState && root.IsLive() {
+			rep.Events = append(rep.Events, procWatcher.Observe(root, agentID, now)...)
+		}
+		rep.CollectStatus = &status
+		complete := !status.DegradedNow()
+
+		// 1) 入侵节点聚合与状态机（行为事件 → 入侵节点，含状态推进）。
+		incNodes := incTracker.Feed(rep.Events, now, complete)
+		rep.ActiveIncidents, rep.UnknownIncidents = incTracker.Stats()
+
+		// 2) 本地异常状态机：发现项 open/resolve；行为事件一次性上报。
 		events, activeCount := tracker.Observe(rep, now)
 
-		// 2) 本地每日完整备份（不上传）。
+		// 3) 本地每日完整备份（不上传）。
 		if opt.BaselineDays > 0 {
 			if _, err := writeBaseline(opt.StateDir, now, rep, opt.BaselineDays); err != nil {
 				fmt.Fprintf(os.Stderr, "[agent] 本地每日备份失败: %v\n", err)
 			}
 		}
 
-		// 3) 心跳：更新在线状态与主机摘要（正常主机每周期只发这一条）。
+		// 4) 心跳：更新在线状态与主机摘要（正常主机每周期只发这一条）。
 		hb := buildHeartbeat(rep, activeCount)
 		if err := pushHeartbeat(ctx, opt, hb); err != nil {
 			fmt.Fprintf(os.Stderr, "[agent] 心跳上报失败: %v\n", err)
 		}
 
-		// 4) 异常事件：有新增/恢复才上报，相同异常不重复报。
+		// 5) 异常事件：有新增/恢复才上报，相同异常不重复报。
 		if len(events) > 0 {
 			ar := &model.AnomalyReport{AgentID: agentID, SentAt: now, Events: events}
 			if err := pushAnomalies(ctx, opt, ar); err != nil {
@@ -192,7 +272,22 @@ func Execute(args []string) int {
 			}
 		}
 
-		// 5) 调试模式：额外上报完整巡检报告到旧接口。
+		// 6) 入侵节点：新建/追加信号/状态变化才上报。
+		if len(incNodes) > 0 {
+			ir := &model.IncidentReport{AgentID: agentID, SentAt: now, Nodes: incNodes}
+			if err := pushIncidents(ctx, opt, ir); err != nil {
+				path, serr := spoolIncidents(opt.SpoolDir, ir)
+				if serr != nil {
+					fmt.Fprintf(os.Stderr, "[agent] 入侵节点上报失败(%v)，暂存也失败: %v\n", err, serr)
+				} else {
+					fmt.Fprintf(os.Stderr, "[agent] 入侵节点上报失败(%v)，已暂存到 %s，下个周期重试\n", err, path)
+				}
+			} else {
+				fmt.Printf("[agent] 入侵节点上报成功 nodes=%d 活动入侵=%d 未知=%d\n", len(incNodes), rep.ActiveIncidents, rep.UnknownIncidents)
+			}
+		}
+
+		// 7) 调试模式：额外上报完整巡检报告到旧接口。
 		if opt.FullReport {
 			if err := pushReport(ctx, opt, rep); err != nil {
 				path, serr := spoolReport(opt.SpoolDir, rep)
@@ -352,6 +447,18 @@ func drainSpool(ctx context.Context, opt Options) int {
 			sent++
 			continue
 		}
+		if strings.HasPrefix(e.Name(), "incident-") {
+			var ir model.IncidentReport
+			if err := json.Unmarshal(data, &ir); err != nil {
+				continue
+			}
+			if err := pushIncidents(ctx, opt, &ir); err != nil {
+				break
+			}
+			_ = os.Remove(path)
+			sent++
+			continue
+		}
 		var rep model.AgentReport
 		if err := json.Unmarshal(data, &rep); err != nil {
 			continue
@@ -426,6 +533,43 @@ func displayRoot(root *fsutil.Root) string {
 		return "/"
 	}
 	return root.Dir()
+}
+
+// buildCollectStatus 生成本轮采集健康状态（各采集源状态/降级/丢失事件）。
+func buildCollectStatus(root *fsutil.Root, tailer *behavior.AuditTailer, opt Options, now time.Time) model.CollectStatus {
+	cs := model.CollectStatus{LastSuccess: now}
+	if root != nil && root.Exists("/proc") {
+		cs.ProcessSource = model.SourceStatus{State: "ok", LastEvent: now}
+	} else {
+		cs.ProcessSource = model.SourceStatus{State: "unavailable", Reason: "/proc 不可读或离线根目录缺少 /proc"}
+		cs.Degraded = true
+	}
+	if root == nil || !root.IsLive() {
+		// 离线根目录模式：文件/网络/audit 源不适用。
+		cs.FileSource = model.SourceStatus{State: "disabled", Reason: "离线根目录模式"}
+		cs.NetworkSource = model.SourceStatus{State: "disabled", Reason: "离线根目录模式"}
+		cs.AuditSource = model.SourceStatus{State: "disabled", Reason: "离线根目录模式"}
+		cs.EBPFSource = model.SourceStatus{State: "disabled", Reason: "离线根目录模式"}
+		return cs
+	}
+	cs.EBPFSource = model.SourceStatus{State: "disabled", Reason: "未启用 eBPF（可选增强）"}
+	if !opt.AuditEnabled || tailer == nil {
+		cs.AuditSource = model.SourceStatus{State: "disabled", Reason: "auditd 采集已关闭"}
+		cs.FileSource = model.SourceStatus{State: "disabled", Reason: "auditd 采集已关闭"}
+		cs.NetworkSource = model.SourceStatus{State: "disabled", Reason: "auditd 采集已关闭"}
+		return cs
+	}
+	if !tailer.Available() {
+		reason := "audit.log 不存在或不可读（未配置 auditd），文件/网络事件源不可用"
+		cs.AuditSource = model.SourceStatus{State: "unavailable", Reason: reason}
+		cs.FileSource = model.SourceStatus{State: "unavailable", Reason: "依赖 auditd"}
+		cs.NetworkSource = model.SourceStatus{State: "unavailable", Reason: "依赖 auditd"}
+		return cs
+	}
+	cs.AuditSource = model.SourceStatus{State: "ok", LastEvent: now}
+	cs.FileSource = model.SourceStatus{State: "ok", LastEvent: now}
+	cs.NetworkSource = model.SourceStatus{State: "ok", LastEvent: now}
+	return cs
 }
 
 var errNoServer = errors.New("未配置服务端地址")

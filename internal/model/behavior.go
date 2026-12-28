@@ -1,0 +1,245 @@
+package model
+
+import "time"
+
+// ---------------- 身份与统一事件模型（v1.1） ----------------
+
+// ProcessKey 进程唯一身份：HostID + PID + StartTime，避免 PID 复用导致错误合并。
+type ProcessKey struct {
+	HostID    string `json:"host_id,omitempty"`
+	PID       int    `json:"pid"`
+	StartTime uint64 `json:"start_time,omitempty"`
+}
+
+// Key 返回可比较的字符串形式。
+func (k ProcessKey) Key() string {
+	return k.HostID + "|" + itoa(k.PID) + "|" + utoa(k.StartTime)
+}
+
+func itoa(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	neg := n < 0
+	if neg {
+		n = -n
+	}
+	var b [24]byte
+	i := len(b)
+	for n > 0 {
+		i--
+		b[i] = byte('0' + n%10)
+		n /= 10
+	}
+	if neg {
+		i--
+		b[i] = '-'
+	}
+	return string(b[i:])
+}
+
+func utoa(n uint64) string {
+	if n == 0 {
+		return "0"
+	}
+	var b [24]byte
+	i := len(b)
+	for n > 0 {
+		i--
+		b[i] = byte('0' + n%10)
+		n /= 10
+	}
+	return string(b[i:])
+}
+
+// ContainerRef 容器引用：ID 为当前实例，Key 为逻辑身份（runtime|pod|name，不含实例 ID/IP/PID）。
+type ContainerRef struct {
+	ID      string `json:"id,omitempty"`
+	ShortID string `json:"short_id,omitempty"`
+	Name    string `json:"name,omitempty"`
+	Runtime string `json:"runtime,omitempty"`
+	Pod     string `json:"pod,omitempty"`
+	Image   string `json:"image,omitempty"`
+	Key     string `json:"key,omitempty"`
+}
+
+// ProcRef 进程引用（用于告警与入侵节点展示）。
+type ProcRef struct {
+	PID     int        `json:"pid"`
+	PPID    int        `json:"ppid,omitempty"`
+	Comm    string     `json:"comm"`
+	Exe     string     `json:"exe,omitempty"`
+	Cmdline string     `json:"cmdline,omitempty"` // 已脱敏
+	UID     int        `json:"uid"`
+	Cwd     string     `json:"cwd,omitempty"`
+	Key     ProcessKey `json:"key,omitempty"`
+}
+
+// ConnRef 连接引用（进程外联上下文）。
+type ConnRef struct {
+	Proto      string `json:"proto"`
+	RemoteIP   string `json:"remote_ip"`
+	RemotePort int    `json:"remote_port"`
+	State      string `json:"state"`
+	PID        int    `json:"pid,omitempty"`
+	Process    string `json:"process,omitempty"`
+}
+
+// Evidence 结构化证据（值已脱敏）。
+type Evidence struct {
+	Kind  string `json:"kind"` // cmdline / exe / cwd / file / socket / parent / identity
+	Value string `json:"value"`
+}
+
+// ExecEvent 进程执行事件（所有运行环境统一）。
+type ExecEvent struct {
+	EventID   string        `json:"event_id"`
+	Time      time.Time     `json:"time"`
+	Proc      ProcessKey    `json:"proc"`
+	PPID      int           `json:"ppid"`
+	PGID      int           `json:"pgid,omitempty"`
+	UID       int           `json:"uid"`
+	EUID      int           `json:"euid"`
+	Comm      string        `json:"comm"`
+	Exe       string        `json:"exe"`
+	Cmdline   string        `json:"cmdline"` // 上报前脱敏
+	Cwd       string        `json:"cwd,omitempty"`
+	Container *ContainerRef `json:"container,omitempty"`
+	Source    string        `json:"source"` // proc-host / proc-container / auditd / ebpf
+	ExitCode  int           `json:"exit_code,omitempty"`
+}
+
+// FileEvent 文件操作事件（独立采集，不依赖命令行与 /proc/fd 轮询）。
+type FileEvent struct {
+	EventID   string        `json:"event_id"`
+	Time      time.Time     `json:"time"`
+	Proc      ProcessKey    `json:"proc"`
+	PPID      int           `json:"ppid,omitempty"`
+	UID       int           `json:"uid"`
+	Exe       string        `json:"exe,omitempty"`
+	Comm      string        `json:"comm,omitempty"`
+	Path      string        `json:"path"`
+	Operation string        `json:"operation"` // create / write / open_write / unlink / rename / chmod / truncate
+	Success   bool          `json:"success"`
+	OldPath   string        `json:"old_path,omitempty"`
+	Container *ContainerRef `json:"container,omitempty"`
+	Source    string        `json:"source"` // auditd / ebpf
+}
+
+// NetEvent 网络连接事件。
+type NetEvent struct {
+	EventID    string        `json:"event_id"`
+	Time       time.Time     `json:"time"`
+	Proc       ProcessKey    `json:"proc"`
+	PPID       int           `json:"ppid,omitempty"`
+	Exe        string        `json:"exe,omitempty"`
+	Comm       string        `json:"comm,omitempty"`
+	Proto      string        `json:"proto"` // tcp / tcp6 / udp / udp6
+	LocalIP    string        `json:"local_ip"`
+	LocalPort  int           `json:"local_port"`
+	RemoteIP   string        `json:"remote_ip,omitempty"`
+	RemotePort int           `json:"remote_port,omitempty"`
+	Direction  string        `json:"direction"` // outbound / inbound / listen
+	State      string        `json:"state"`     // established / syn_sent / closed
+	Success    bool          `json:"success"`
+	Container  *ContainerRef `json:"container,omitempty"`
+	Source     string        `json:"source"` // auditd / ebpf / proc-snapshot
+}
+
+// ProcState 服务进程自身状态快照（仅服务角色进程采集）。
+type ProcState struct {
+	Proc        ProcessKey    `json:"proc"`
+	Comm        string        `json:"comm"`
+	Container   *ContainerRef `json:"container,omitempty"`
+	UID         int           `json:"uid"`
+	EUID        int           `json:"euid"`
+	CapEff      string        `json:"cap_eff,omitempty"`
+	Cwd         string        `json:"cwd,omitempty"`
+	Exe         string        `json:"exe,omitempty"`
+	MappedFiles []string      `json:"mapped_files,omitempty"`
+	AnonExec    []string      `json:"anon_exec,omitempty"`
+	OpenWrite   []string      `json:"open_write,omitempty"`
+	ObservedAt  time.Time     `json:"observed_at"`
+}
+
+// SourceStatus 单个采集源健康状态。
+type SourceStatus struct {
+	State     string    `json:"state"` // ok / degraded / unavailable / disabled
+	Reason    string    `json:"reason,omitempty"`
+	Events    int64     `json:"events,omitempty"`
+	LastEvent time.Time `json:"last_event,omitempty"`
+}
+
+// CollectStatus 统一采集健康状态（随心跳上报）。
+type CollectStatus struct {
+	ProcessSource SourceStatus `json:"process_source"`
+	FileSource    SourceStatus `json:"file_source"`
+	NetworkSource SourceStatus `json:"network_source"`
+	AuditSource   SourceStatus `json:"audit_source"`
+	EBPFSource    SourceStatus `json:"ebpf_source"`
+	Degraded      bool         `json:"collect_degraded"`
+	LostEvents    int64        `json:"lost_events"`
+	LastSuccess   time.Time    `json:"last_success_time"`
+}
+
+// DegradedNow 判断当前是否处于"采集不完整、无法判断"状态。
+// 进程采集不可用属于核心降级；文件/网络源（auditd）不可用是能力缺口，单独展示，不阻断事件级判断。
+func (c CollectStatus) DegradedNow() bool {
+	if c.Degraded {
+		return true
+	}
+	return c.ProcessSource.State == "unavailable" || c.ProcessSource.State == "degraded"
+}
+
+// StateChange 状态变化记录。
+type StateChange struct {
+	State  string    `json:"state"`
+	Reason string    `json:"reason,omitempty"`
+	At     time.Time `json:"at"`
+}
+
+// IntrusionNode 入侵节点：一次具体入侵事件（Incident）。
+type IntrusionNode struct {
+	IncidentID     string        `json:"incident_id"`
+	CorrelationKey string        `json:"correlation_key"`
+	Fingerprint    string        `json:"fingerprint,omitempty"`
+	AgentID        string        `json:"agent_id"`
+	Hostname       string        `json:"hostname,omitempty"`
+	Container      *ContainerRef `json:"container,omitempty"`
+	State          string        `json:"state"` // open / ongoing / quiet / unknown / closed
+	Severity       Severity      `json:"severity"`
+	Score          int           `json:"score"`
+	EntryRule      string        `json:"entry_rule"`
+	EntryTitle     string        `json:"entry_title"`
+	ServiceProc    *ProcRef      `json:"service_proc,omitempty"`
+	EntryProc      *ProcRef      `json:"entry_proc,omitempty"`
+	FirstSeen      time.Time     `json:"first_seen"`
+	LastSeen       time.Time     `json:"last_seen"`
+	Count          int           `json:"count"`
+	Chain          []ProcNode    `json:"chain,omitempty"`
+	Signals        []BehaviorEvent `json:"signals,omitempty"`
+	Network        []NetEvent    `json:"network,omitempty"`
+	Files          []FileEvent   `json:"files,omitempty"`
+	Evidence       []Evidence    `json:"evidence,omitempty"`
+	DataComplete   bool          `json:"data_complete"`
+	StateReason    string        `json:"state_reason,omitempty"`
+	ClosedBy       string        `json:"closed_by,omitempty"`
+	ClosedAt       time.Time     `json:"closed_at,omitempty"`
+	StateHistory   []StateChange `json:"state_history,omitempty"`
+}
+
+// IncidentReport Agent 上报的入侵节点增量（POST /api/v1/agent/incident）。
+type IncidentReport struct {
+	AgentID string          `json:"agent_id"`
+	SentAt  time.Time       `json:"sent_at"`
+	Nodes   []IntrusionNode `json:"nodes"`
+}
+
+// Incident 状态常量。
+const (
+	StateOpen    = "open"
+	StateOngoing = "ongoing"
+	StateQuiet   = "quiet"
+	StateUnknown = "unknown"
+	StateClosed  = "closed"
+)

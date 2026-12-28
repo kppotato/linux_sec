@@ -76,48 +76,99 @@ func TestTrackerDedupResolveAndReopen(t *testing.T) {
 		}
 	}
 
-	// 第二轮：同样的异常（行为事件 target 中 pid 变化）→ 不应重复上报。
-	rep2 := sampleFullReport(t0.Add(5 * time.Minute))
+	// 第二轮：去重窗口内（2 分钟）同样行为（target 中 pid 变化）→ 不重复上报。
+	rep2 := sampleFullReport(t0.Add(2 * time.Minute))
 	rep2.Events[0].Target = "pid=9999 bash（父进程 nginx pid=8888）"
-	events, active = tr.Observe(rep2, t0.Add(5*time.Minute))
+	events, active = tr.Observe(rep2, t0.Add(2*time.Minute))
 	if len(events) != 0 || active != 3 {
-		t.Fatalf("相同异常不应重复上报: events=%d active=%d", len(events), active)
+		t.Fatalf("去重窗口内相同行为不应重复上报: events=%d active=%d", len(events), active)
 	}
 
-	// 第三~五轮：只剩 ACC-001（SSH 与行为事件消失）→ 连续 3 轮后 2 条 resolve。
-	rep3 := sampleFullReport(t0.Add(10 * time.Minute))
-	rep3.Events = nil
-	rep3.Report.Findings = rep3.Report.Findings[:1]
-	for i := 1; i <= 2; i++ {
-		evs, _ := tr.Observe(rep3, t0.Add(time.Duration(5+5*i)*time.Minute))
-		if len(evs) != 0 {
-			t.Fatalf("第 %d 轮缺失不应立即 resolve: %+v", i, evs)
-		}
-	}
-	evs, active := tr.Observe(rep3, t0.Add(25*time.Minute))
-	resolves := 0
-	for _, ev := range evs {
-		if ev.Action == "resolve" {
-			resolves++
-		}
-	}
-	if resolves != 2 || active != 1 {
-		t.Fatalf("连续 3 轮缺失后应 resolve 2 条、活动异常 1，实际 resolves=%d active=%d", resolves, active)
+	// 第三轮：超过去重窗口（5 分钟）同一行为再次发生 → 作为新的一次行为事件重新上报。
+	rep3 := sampleFullReport(t0.Add(7 * time.Minute))
+	rep3.Events[0].Target = "pid=10001 bash（父进程 nginx pid=10000）"
+	events, _ = tr.Observe(rep3, t0.Add(7*time.Minute))
+	if len(events) != 1 || events[0].Action != "open" || events[0].Kind != "behavior" {
+		t.Fatalf("超过去重窗口再次发生应重新上报行为事件: %+v", events)
 	}
 
-	// 第六轮：行为事件再次出现（恢复后再现）→ 重新 open（SSH 保持缺失，不重复报）。
-	rep4 := sampleFullReport(t0.Add(30 * time.Minute))
-	rep4.Report.Findings = rep4.Report.Findings[:1]
-	evs, active = tr.Observe(rep4, t0.Add(30*time.Minute))
-	if len(evs) != 1 || evs[0].Action != "open" || evs[0].Check != "behavior" || active != 2 {
-		t.Fatalf("恢复后再现应重新 open: evs=%+v active=%d", evs, active)
+	// 第四轮起：行为事件消失、SSH 发现消失，只剩 ACC-001。
+	// 行为事件不自动 resolve；SSH 发现连续 3 轮缺失后 resolve。
+	repOnlyACC := sampleFullReport(t0.Add(10 * time.Minute))
+	repOnlyACC.Events = nil
+	repOnlyACC.Report.Findings = repOnlyACC.Report.Findings[:1]
+	var resolved []string
+	for i := 0; i < 3; i++ {
+		evs, _ := tr.Observe(repOnlyACC, t0.Add(time.Duration(10+i*5)*time.Minute))
+		for _, ev := range evs {
+			if ev.Action == "resolve" {
+				resolved = append(resolved, ev.Rule)
+			}
+			if ev.Kind == "behavior" {
+				t.Fatalf("行为事件不应自动 resolve: %+v", ev)
+			}
+		}
+	}
+	if len(resolved) != 1 || resolved[0] != "SSH-001" {
+		t.Fatalf("应仅 resolve SSH-001（行为事件不自动恢复），实际 %v", resolved)
 	}
 
 	// 状态持久化：重新加载后同样输入不应重复上报。
 	tr2 := NewTracker(dir)
-	evs, active = tr2.Observe(rep4, t0.Add(35*time.Minute))
-	if len(evs) != 0 || active != 2 {
-		t.Fatalf("重载状态后不应重复上报: events=%d active=%d", len(evs), active)
+	evs, active2 := tr2.Observe(repOnlyACC, t0.Add(30*time.Minute))
+	if len(evs) != 0 {
+		t.Fatalf("重载状态后不应重复上报: %+v", evs)
+	}
+	if active2 < 1 {
+		t.Fatalf("ACC-001 应仍为活动异常，active=%d", active2)
+	}
+}
+
+func TestTrackerDegradedNoFalseResolve(t *testing.T) {
+	dir := t.TempDir()
+	tr := NewTracker(dir)
+	t0 := time.Now().Truncate(time.Second)
+
+	rep := sampleFullReport(t0)
+	rep.Events = nil
+	rep.Report.Findings = rep.Report.Findings[:1] // 仅 ACC-001
+	if evs, _ := tr.Observe(rep, t0); len(evs) != 1 {
+		t.Fatalf("应产生 1 条 open，实际 %d", len(evs))
+	}
+
+	// 采集降级：/proc 不可读（发现项全部消失，但这是采集失败，不是问题修复）。
+	repDegraded := sampleFullReport(t0.Add(5 * time.Minute))
+	repDegraded.Events = nil
+	repDegraded.Report.Findings = nil
+	repDegraded.CollectStatus = &model.CollectStatus{
+		ProcessSource: model.SourceStatus{State: "unavailable", Reason: "/proc 不可读"},
+		Degraded:      true,
+	}
+	for i := 0; i < 5; i++ {
+		evs, active := tr.Observe(repDegraded, t0.Add(time.Duration(5+i*5)*time.Minute))
+		if len(evs) != 0 {
+			t.Fatalf("采集降级期间不应 resolve 任何异常: %+v", evs)
+		}
+		if active != 1 {
+			t.Fatalf("采集降级期间活动异常应保持 1，实际 %d", active)
+		}
+	}
+
+	// 采集恢复且问题确实消失：连续 3 轮后才 resolve。
+	repFixed := sampleFullReport(t0.Add(40 * time.Minute))
+	repFixed.Events = nil
+	repFixed.Report.Findings = nil
+	var resolved int
+	for i := 0; i < 3; i++ {
+		evs, _ := tr.Observe(repFixed, t0.Add(time.Duration(40+i*5)*time.Minute))
+		for _, ev := range evs {
+			if ev.Action == "resolve" {
+				resolved++
+			}
+		}
+	}
+	if resolved != 1 {
+		t.Fatalf("采集恢复并连续 3 轮缺失后应 resolve 1 条，实际 %d", resolved)
 	}
 }
 
