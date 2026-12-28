@@ -112,6 +112,20 @@ Linux 主机安全巡检平台：**Agent（虚机 / 容器 / 数据库服务器�
 | 20 个服务进程 maps/fd 深检 | 73.6 ms | 1.49 MB | NORMAL 模式 |
 | 暂停深检（CRITICAL） | 78 ns | 0 B | 保留基线，几乎零开销 |
 
+### 生产稳定性加固（P0/P1）
+
+以"长期稳定运行、性能与业务优先"为目标，补齐了扫描完整性、高危事件可靠性与可观测性：
+
+- **真正的限量读取与两阶段扫描**（`internal/behavior/procstate.go`、`internal/fsutil/root.go`）：阶段一只读 `comm/stat` 识别服务角色，普通进程不消耗深度预算；阶段二仅对服务角色按轮转起点 + 新进程优先顺序深检。`maps` 通过 `ReadBytesLimit(max+1)` 限量读取（默认 1MB），FD 目录通过 `ReadDirNamesLimit(max+1)` 限量遍历（默认 512），`fdinfo` 独立上限 8KB，各阶段与 `readlink`/容器归属解析前均检查截止时间与单进程预算。不完整快照标记 `MapsIncomplete` / `FDIncomplete` 并沿用旧基线，绝不据半份快照判定映射/FD 消失。
+- **扫描完整性与覆盖率**（`ProcScanResult` / `collect_status.perf.proc_scan`）：区分 `Complete` / `Truncated` / `Partial`，统计 `total_processes`、`service_processes`、`deep_scanned`、`skipped`、`failed`、`max_unchecked_sec`、`fail_reasons`。**只有 `Complete=true` 的完整扫描才清理未出现进程的历史基线**；预算耗尽或读取失败时保留未检查进程基线。覆盖率口径仅指服务进程 `maps/fd/fdinfo` 深度检查，不代表整体安全覆盖率。
+- **高危事件可靠落盘后再提交游标**（`internal/agent/auditpump.go`、`internal/agent/wal.go`）：高危队列溢出不再淘汰旧高危事件；每条高危事件先写入 `<state-dir>/wal/`（结构化元数据 + sha256 + fsync + 原子 rename），持久化成功后才按事件结束偏移提交 audit 游标；部分持久化失败只提交安全前缀，记录 `wal_persist_failed_total` / `high_event_lost_total`，重启时从 WAL 恢复未 ACK 事件并按 `event_id` 去重，服务端确认后清理。普通事件队列独立有界，拥堵只影响普通事件，不阻塞高危读取与持久化；心跳上报高危入队/持久化/上报/ACK/失败/丢失、普通丢失与当前积压共 8 项可靠性统计。
+- **audit 跨批组装可配置与统计**（`internal/behavior/audit.go`）：`pending ≤256`、`emitted ≤4096`、`TTL 30s`、单轮读取 1MB 均可通过 `config.yaml` 配置；启用 EOE 时等 EOE 到达才输出完整事件，轮转不清空 pending，超长行、缓存淘汰、超时不完整事件均计数并计入 `lost_events` / `health_reasons`，不静默丢弃。
+- **spool 可靠落盘与容量保护**（`internal/agent/spool.go`）：写入结构化元数据（`event_id`、`severity`、`event_type`、`created_at`、`payload_hash`、`delivery_status`），恢复时按真实等级而非文件名判断优先级；临时文件写入 → `fsync` → 原子 `rename` → 目录 `fsync`，启动清理遗留 `.tmp` 并校验 `payload_hash`。总容量 100MB、单文件 256KB、普通事件 7 天，高危优先保留；**磁盘耗尽时高危事件也可能无法保存，此时通过 `spool_dropped_total` 与 `health_reasons` 显式告警，不声称绝对不丢失**。
+- **业务影响监控与有效内存限制**（`internal/agent/resource.go`）：心跳新增用户态/系统态 CPU、procfs 读取字节/读取调用/readlink/maps/FD 遍历工作量、单轮最长耗时、扫描覆盖率与失败原因。`max_memory_mb` 与 `max_memory_percent` 同时配置时取更严格者，并考虑主机可用内存（不超过当前可用内存的 1/4）；`normal` 全量预算、`pressure` 缩小预算与深检进程数并优先检查新进程、`critical` 暂停非必要深检但保留轻量监控与高危事件采集/持久化，并明确上报 `overloaded`。
+- **新增配置**（`config.yaml`）：`max_memory_mb`、`max_memory_percent`、`max_proc_state_procs`、`max_proc_maps_bytes`、`max_proc_fds`、`audit_max_pending`、`audit_max_emitted`、`audit_pending_ttl_sec`、`audit_max_bytes_per_poll`、`spool_max_bytes`、`spool_max_file_bytes`、`spool_max_age_days`。
+
+> 尚未实现：Agent 原生 HTTPS / mTLS / Token 轮换（需前置 TLS 代理）、Incident 持久化批量化与高危独立可靠暂存、maps 与 fd 独立周期调度、真实 worker 池、eBPF 采集、真实 Linux 生产业务压测。
+
 ## 快速开始
 
 ### 1. 构建

@@ -59,6 +59,22 @@ type PerformanceConfig struct {
 	CriticalRSSMB int `yaml:"critical_rss_mb"`
 	// MaxSpoolPerRound 单轮最多补发的暂存上报文件数（默认 64）。
 	MaxSpoolPerRound int `yaml:"max_spool_per_round"`
+	// MaxMemoryMB / MaxMemoryPercent Agent 内存绝对上限与主机内存比例上限（取更严格者）。
+	MaxMemoryMB      int     `yaml:"max_memory_mb"`
+	MaxMemoryPercent float64 `yaml:"max_memory_percent"`
+	// MaxProcStateProcs / MaxProcMapsBytes / MaxProcFDs 服务进程深检上限。
+	MaxProcStateProcs int   `yaml:"max_proc_state_procs"`
+	MaxProcMapsBytes  int64 `yaml:"max_proc_maps_bytes"`
+	MaxProcFDs        int   `yaml:"max_proc_fds"`
+	// Audit 跨批组装与读取上限。
+	AuditMaxPending      int   `yaml:"audit_max_pending"`
+	AuditMaxEmitted      int   `yaml:"audit_max_emitted"`
+	AuditPendingTTL      int   `yaml:"audit_pending_ttl_sec"`
+	AuditMaxBytesPerPoll int64 `yaml:"audit_max_bytes_per_poll"`
+	// Spool 磁盘容量保护参数。
+	SpoolMaxBytes     int64 `yaml:"spool_max_bytes"`
+	SpoolMaxFileBytes int64 `yaml:"spool_max_file_bytes"`
+	SpoolMaxAgeDays   int   `yaml:"spool_max_age_days"`
 }
 
 // BehaviorConfig 行为监测配置。
@@ -101,12 +117,23 @@ func Default() *Config {
 			MaxEventsPerContainerPerMin: 20,
 		},
 		Performance: PerformanceConfig{
-			Enabled:          true,
-			MaxProcScanMS:    150,
-			MaxProcScan:      2000,
-			PressureRSSMB:    120,
-			CriticalRSSMB:    200,
-			MaxSpoolPerRound: 64,
+			Enabled:              true,
+			MaxProcScanMS:        150,
+			MaxProcScan:          2000,
+			PressureRSSMB:        120,
+			CriticalRSSMB:        200,
+			MaxSpoolPerRound:     64,
+			MaxMemoryPercent:     2,
+			MaxProcStateProcs:    64,
+			MaxProcMapsBytes:     1 << 20,
+			MaxProcFDs:           512,
+			AuditMaxPending:      256,
+			AuditMaxEmitted:      4096,
+			AuditPendingTTL:      30,
+			AuditMaxBytesPerPoll: 1 << 20,
+			SpoolMaxBytes:        100 << 20,
+			SpoolMaxFileBytes:    256 << 10,
+			SpoolMaxAgeDays:      7,
 		},
 	}
 }
@@ -266,6 +293,54 @@ func Load(path string) (*Config, error) {
 		case "max_spool_per_round":
 			if n, err := strconv.Atoi(v); err == nil && n > 0 {
 				cfg.Performance.MaxSpoolPerRound = n
+			}
+		case "max_memory_mb":
+			if n, err := strconv.Atoi(v); err == nil && n > 0 {
+				cfg.Performance.MaxMemoryMB = n
+			}
+		case "max_memory_percent":
+			if f, err := strconv.ParseFloat(v, 64); err == nil && f > 0 && f <= 100 {
+				cfg.Performance.MaxMemoryPercent = f
+			}
+		case "max_proc_state_procs":
+			if n, err := strconv.Atoi(v); err == nil && n > 0 {
+				cfg.Performance.MaxProcStateProcs = n
+			}
+		case "max_proc_maps_bytes":
+			if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
+				cfg.Performance.MaxProcMapsBytes = n
+			}
+		case "max_proc_fds":
+			if n, err := strconv.Atoi(v); err == nil && n > 0 {
+				cfg.Performance.MaxProcFDs = n
+			}
+		case "audit_max_pending":
+			if n, err := strconv.Atoi(v); err == nil && n > 0 {
+				cfg.Performance.AuditMaxPending = n
+			}
+		case "audit_max_emitted":
+			if n, err := strconv.Atoi(v); err == nil && n > 0 {
+				cfg.Performance.AuditMaxEmitted = n
+			}
+		case "audit_pending_ttl_sec":
+			if n, err := strconv.Atoi(v); err == nil && n > 0 {
+				cfg.Performance.AuditPendingTTL = n
+			}
+		case "audit_max_bytes_per_poll":
+			if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
+				cfg.Performance.AuditMaxBytesPerPoll = n
+			}
+		case "spool_max_bytes":
+			if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
+				cfg.Performance.SpoolMaxBytes = n
+			}
+		case "spool_max_file_bytes":
+			if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
+				cfg.Performance.SpoolMaxFileBytes = n
+			}
+		case "spool_max_age_days":
+			if n, err := strconv.Atoi(v); err == nil && n > 0 {
+				cfg.Performance.SpoolMaxAgeDays = n
 			}
 		}
 	}

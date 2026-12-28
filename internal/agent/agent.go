@@ -170,10 +170,46 @@ func Execute(args []string) int {
 	}
 	limits.PressureRSSBytes = int64(scanCfg.Performance.PressureRSSMB) << 20
 	limits.CriticalRSSBytes = int64(scanCfg.Performance.CriticalRSSMB) << 20
+	limits.MaxMemoryMB = scanCfg.Performance.MaxMemoryMB
+	limits.MaxMemoryPercent = scanCfg.Performance.MaxMemoryPercent
+	if scanCfg.Performance.MaxProcStateProcs > 0 {
+		limits.NormalDeepProcs = scanCfg.Performance.MaxProcStateProcs
+		limits.PressureDeepProcs = scanCfg.Performance.MaxProcStateProcs / 4
+		if limits.PressureDeepProcs < 1 {
+			limits.PressureDeepProcs = 1
+		}
+	}
 	rm := NewResourceManager(root, limits, opt.Performance)
 	if opt.Performance {
-		fmt.Printf("[agent] 性能保护: 开启（扫描预算 %s，RSS 压力 %dMB / 严重 %dMB）\n",
-			limits.NormalScanBudget, scanCfg.Performance.PressureRSSMB, scanCfg.Performance.CriticalRSSMB)
+		fmt.Printf("[agent] 性能保护: 开启（扫描预算 %s，RSS 压力 %dMB / 严重 %dMB，内存上限 %dMB / %.1f%%）\n",
+			limits.NormalScanBudget, scanCfg.Performance.PressureRSSMB, scanCfg.Performance.CriticalRSSMB,
+			limits.MaxMemoryMB, limits.MaxMemoryPercent)
+	}
+	// 本地 spool 参数可由配置覆盖。
+	if scanCfg.Performance.SpoolMaxBytes > 0 {
+		DefaultSpoolMaxBytes = scanCfg.Performance.SpoolMaxBytes
+	}
+	if scanCfg.Performance.SpoolMaxFileBytes > 0 {
+		DefaultSpoolMaxFileBytes = scanCfg.Performance.SpoolMaxFileBytes
+	}
+	if scanCfg.Performance.SpoolMaxAgeDays > 0 {
+		DefaultSpoolMaxAge = time.Duration(scanCfg.Performance.SpoolMaxAgeDays) * 24 * time.Hour
+	}
+	auditCfg := behavior.AuditAssemblyConfig{
+		MaxPending:      scanCfg.Performance.AuditMaxPending,
+		MaxEmitted:      scanCfg.Performance.AuditMaxEmitted,
+		PendingTTL:      time.Duration(scanCfg.Performance.AuditPendingTTL) * time.Second,
+		MaxBytesPerPoll: scanCfg.Performance.AuditMaxBytesPerPoll,
+	}.Normalized()
+	procOpt := behavior.DefaultProcStateOptions()
+	if scanCfg.Performance.MaxProcStateProcs > 0 {
+		procOpt.MaxProcs = scanCfg.Performance.MaxProcStateProcs
+	}
+	if scanCfg.Performance.MaxProcMapsBytes > 0 {
+		procOpt.MaxMapsBytes = scanCfg.Performance.MaxProcMapsBytes
+	}
+	if scanCfg.Performance.MaxProcFDs > 0 {
+		procOpt.MaxFDs = scanCfg.Performance.MaxProcFDs
 	}
 
 	// 进程树实时监控：周期快照 + 差分 + 父子链规则，事件仅在命中异常时随下次上报发送。
@@ -188,20 +224,24 @@ func Execute(args []string) int {
 	var tailer *behavior.AuditTailer
 	var pump *auditPump
 	if opt.AuditEnabled && root.IsLive() {
-		tailer = behavior.NewPersistentAuditTailer(opt.AuditLog, filepath.Join(opt.StateDir, "audit-cursor.json"))
+		tailer = behavior.NewPersistentAuditTailerWithConfig(opt.AuditLog, filepath.Join(opt.StateDir, "audit-cursor.json"), auditCfg)
 		if tailer.Available() {
 			pump = newAuditPump(root, agentID, tailer)
 			pump.rm = rm
+			pump.wal = newEventWAL(filepath.Join(opt.StateDir, "wal"))
+			if n := pump.Replay(); n > 0 {
+				fmt.Printf("[agent] 从 WAL 恢复未确认高危事件 %d 条\n", n)
+			}
 			if !opt.Once {
 				go pump.run(ctx)
 			}
-			fmt.Printf("[agent] auditd 事件采集: 开启 log=%s（后台增量消费，游标持久化）\n", opt.AuditLog)
+			fmt.Printf("[agent] auditd 事件采集: 开启 log=%s（高危事件 WAL 落盘后提交游标）\n", opt.AuditLog)
 		} else {
 			fmt.Printf("[agent] auditd 事件采集: 日志不可用(%s)，降级为 /proc 快照\n", opt.AuditLog)
 		}
 	}
 	// 服务进程自身状态监测（maps/fd/status，按需/预算触发）。
-	procWatcher := behavior.NewProcStateWatcher()
+	procWatcher := behavior.NewProcStateWatcherWithOptions(procOpt)
 	lastProcStateAt := time.Time{}
 	procStateInterval := opt.ProcStateInterval
 	if procStateInterval <= 0 {
@@ -260,6 +300,7 @@ func Execute(args []string) int {
 		}
 		if opt.ProcState && root.IsLive() && now.Sub(lastProcStateAt) >= procStateInterval {
 			lastProcStateAt = now
+			procWatcher.SetMaxProcs(rm.DeepMaxProcs())
 			rep.Events = append(rep.Events, procWatcher.ObserveWithBudget(
 				root, agentID, now, rm.ScanBudget(), rm.AllowDeepScan())...)
 		}
@@ -268,12 +309,41 @@ func Execute(args []string) int {
 		queueLen, queueCap, queueDropped, _ := pump.QueueStats()
 		auditLost := status.LostEvents
 		deepSkipped := procWatcher.Skipped()
-		perf := rm.Sample(now, queueLen, queueCap, queueDropped, 0, auditLost,
-			scanDur, scanCount, deepSkipped)
-		status.Perf = perf
 		procRes := procWatcher.ScanResult()
+		rel := pump.ReliabilityStats()
+		coverage := &model.ProcCoverage{
+			TotalProcesses:   procRes.Total,
+			ServiceProcesses: procRes.ServiceTotal,
+			DeepScanned:      procRes.Scanned,
+			Skipped:          procRes.Skipped,
+			Failed:           procRes.Failed,
+			Truncated:        procRes.Truncated,
+			Partial:          procRes.Partial,
+			Complete:         procRes.Complete,
+			MaxUncheckedSec:  int64(procRes.MaxUnchecked / time.Second),
+			Scope:            "服务进程 maps/fd/fdinfo 深度检查覆盖率（不代表整体安全覆盖率）",
+		}
+		for _, r := range procRes.FailReasons {
+			if len(coverage.FailReasons) < 10 {
+				coverage.FailReasons = append(coverage.FailReasons, r)
+			}
+		}
+		perf := rm.SampleWithProfile(now, queueLen, queueCap, queueDropped, 0, auditLost,
+			scanDur, scanCount, deepSkipped, SampleProfile{
+				Coverage:      coverage,
+				MaxScanMS:     scanDur.Milliseconds(),
+				WALPending:    rel.WALPending,
+				WALFailed:     rel.HighPersistFailed,
+				HighEnqueued:  rel.HighEnqueued,
+				HighPersisted: rel.HighPersisted,
+				HighReported:  rel.HighReported,
+				HighAcked:     rel.HighAcked,
+				HighLost:      rel.HighLost,
+				LowLost:       rel.LowLost,
+			})
+		status.Perf = perf
 		EvaluateCollectHealth(&status, perf, scanTruncated,
-			procRes.Truncated || deepSkipped > lastDeepSkipped)
+			procRes.Truncated || procRes.Partial || deepSkipped > lastDeepSkipped)
 		lastDeepSkipped = deepSkipped
 		rep.CollectStatus = &status
 		complete := !status.DegradedNow()
@@ -323,6 +393,7 @@ func Execute(args []string) int {
 				}
 				fmt.Printf("[agent] 异常上报成功 open=%d resolve=%d 活动异常=%d\n", opened, resolved, activeCount)
 			}
+			pump.AckReported(highEventIDs(rep.Events))
 		}
 
 		// 6) 入侵节点：新建/追加信号/状态变化才上报。
@@ -338,6 +409,7 @@ func Execute(args []string) int {
 			} else {
 				fmt.Printf("[agent] 入侵节点上报成功 nodes=%d 活动入侵=%d 未知=%d\n", len(incNodes), rep.ActiveIncidents, rep.UnknownIncidents)
 			}
+			pump.AckReported(highSignalIDs(incNodes))
 		}
 
 		// 7) 调试模式：额外上报完整巡检报告到旧接口。
@@ -492,8 +564,9 @@ func drainSpool(ctx context.Context, opt Options, maxFiles int) int {
 			continue
 		}
 		path := filepath.Join(opt.SpoolDir, e.Name())
-		data, err := os.ReadFile(path)
-		if err != nil {
+		_, data, ok := spoolRead(path)
+		if !ok {
+			_ = os.Remove(path)
 			continue
 		}
 		if strings.HasPrefix(e.Name(), "anomaly-") {
@@ -532,6 +605,28 @@ func drainSpool(ctx context.Context, opt Options, maxFiles int) int {
 		sent++
 	}
 	return sent
+}
+
+func highEventIDs(events []model.BehaviorEvent) []string {
+	var out []string
+	for _, ev := range events {
+		if isHighPriority(ev) && ev.EventID != "" {
+			out = append(out, ev.EventID)
+		}
+	}
+	return out
+}
+
+func highSignalIDs(nodes []model.IntrusionNode) []string {
+	var out []string
+	for _, n := range nodes {
+		for _, ev := range n.Signals {
+			if isHighPriority(ev) && ev.EventID != "" {
+				out = append(out, ev.EventID)
+			}
+		}
+	}
+	return out
 }
 
 func loadAgentID(stateDir string) string {

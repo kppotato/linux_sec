@@ -45,14 +45,61 @@ type auditEntry struct {
 	cwd       string
 	eoe       bool      // 已收到 EOE（end of event）结束标记
 	firstSeen time.Time // 首次进入组装缓存的时间（离线回放旧日志时避免按 ts 立即超时）
+	endOffset int64     // 该事件最后一条记录结束处的日志偏移量，用于按事件提交游标
 }
 
-// 跨读取批次的 audit 事件组装缓存上限与 TTL。
+// 跨读取批次的 audit 事件组装缓存上限与 TTL 默认值（可配置）。
 const (
 	auditAssemblyMaxPending = 256
 	auditAssemblyMaxEmitted = 4096
 	auditAssemblyTTL        = 30 * time.Second
 )
+
+// AuditAssemblyConfig 跨批次组装与增量读取参数。
+type AuditAssemblyConfig struct {
+	MaxPending      int
+	MaxEmitted      int
+	PendingTTL      time.Duration
+	MaxBytesPerPoll int64
+}
+
+// DefaultAuditAssemblyConfig 返回默认配置：单轮读取 1MB、pending 256、emitted 4096、TTL 30s。
+func DefaultAuditAssemblyConfig() AuditAssemblyConfig {
+	return AuditAssemblyConfig{
+		MaxPending:      auditAssemblyMaxPending,
+		MaxEmitted:      auditAssemblyMaxEmitted,
+		PendingTTL:      auditAssemblyTTL,
+		MaxBytesPerPoll: 1 << 20,
+	}
+}
+
+// Normalized 返回补齐默认值后的配置。
+func (c AuditAssemblyConfig) Normalized() AuditAssemblyConfig { return c.normalized() }
+
+func (c AuditAssemblyConfig) normalized() AuditAssemblyConfig {
+	d := DefaultAuditAssemblyConfig()
+	if c.MaxPending <= 0 {
+		c.MaxPending = d.MaxPending
+	}
+	if c.MaxEmitted <= 0 {
+		c.MaxEmitted = d.MaxEmitted
+	}
+	if c.PendingTTL <= 0 {
+		c.PendingTTL = d.PendingTTL
+	}
+	if c.MaxBytesPerPoll <= 0 {
+		c.MaxBytesPerPoll = d.MaxBytesPerPoll
+	}
+	return c
+}
+
+// AuditAssemblyStats 组装缓存的丢失/不完整统计（不静默丢弃）。
+type AuditAssemblyStats struct {
+	EvictedPending int64 // 达到上限被淘汰的未完成事件
+	ExpiredPending int64 // 超过 TTL 被判定为不完整的事件
+	SkippedLines   int64 // 超长行/无法解析行跳过的数量
+	SkippedBytes   int64 // 超长行跳过的字节数
+}
 
 // 常见 audit 架构标识（audit 记录中的 arch= 字段，十六进制小写）。
 const (
@@ -141,7 +188,19 @@ func ParseAuditLogWithStats(data []byte) (execs []model.ExecEvent, files []model
 }
 
 func convertAuditEntries(entries []*auditEntry) (execs []model.ExecEvent, files []model.FileEvent, nets []model.NetEvent, stats AuditStats) {
+	execs, files, nets, _, stats = convertAuditEntriesWithOffsets(entries, 0)
+	return
+}
+
+// convertAuditEntriesWithOffsets 转换事件并记录每个 EventID 在日志中的结束偏移。
+func convertAuditEntriesWithOffsets(entries []*auditEntry, baseOffset int64) (execs []model.ExecEvent, files []model.FileEvent, nets []model.NetEvent, offsets map[string]int64, stats AuditStats) {
+	offsets = map[string]int64{}
 	for _, e := range entries {
+		end := baseOffset + e.endOffset
+		if e.endOffset <= 0 || end < baseOffset {
+			end = baseOffset
+		}
+		record := func(id string) { offsets[id] = end }
 		sys, ok := resolveAuditSyscall(e)
 		if !ok {
 			if e.fields["syscall"] != "" {
@@ -157,26 +216,32 @@ func convertAuditEntries(entries []*auditEntry) (execs []model.ExecEvent, files 
 		case "execve", "execveat":
 			if ev, ok := e.toExecEvent(sys); ok {
 				execs = append(execs, ev)
+				record(ev.EventID)
 			}
 		case "open", "openat", "openat2":
 			if ev, ok := e.toOpenEvent(sys); ok {
 				files = append(files, ev)
+				record(ev.EventID)
 			}
 		case "unlink", "unlinkat":
 			if ev, ok := e.toFileEvent(sys, "unlink"); ok {
 				files = append(files, ev)
+				record(ev.EventID)
 			}
 		case "rename", "renameat", "renameat2":
 			if ev, ok := e.toRenameEvent(sys); ok {
 				files = append(files, ev)
+				record(ev.EventID)
 			}
 		case "chmod", "fchmod", "fchmodat":
 			if ev, ok := e.toFileEvent(sys, "chmod"); ok {
 				files = append(files, ev)
+				record(ev.EventID)
 			}
 		case "connect", "accept", "accept4", "bind":
 			if ev, ok := e.toNetEvent(sys); ok {
 				nets = append(nets, ev)
+				record(ev.EventID)
 			}
 		}
 	}
@@ -247,19 +312,31 @@ func parseAuditEntries(content string) []*auditEntry {
 // parseAuditEntriesIncremental 按 (ts, seq) 跨读取批次组装 audit 事件。
 // 一个 audit 事件由多条记录组成（SYSCALL/PATH/CWD/EXECVE/EOE），可能被 2MB 读取边界
 // 或日志轮转拆分为多次 Poll；pending 缓存跨批保留未完整事件，emitted 防止重复输出。
-func parseAuditEntriesIncremental(content string, pending map[string]*auditEntry, emitted map[string]time.Time, seenEOE *bool, now time.Time) []*auditEntry {
-	for _, line := range strings.Split(content, "\n") {
-		line = strings.TrimSpace(line)
+func parseAuditEntriesIncremental(content string, offsets []int64, pending map[string]*auditEntry, emitted map[string]time.Time, seenEOE *bool, cfg AuditAssemblyConfig, stats *AuditAssemblyStats, now time.Time) []*auditEntry {
+	cfg = cfg.normalized()
+	lines := strings.Split(content, "\n")
+	for i, raw := range lines {
+		line := strings.TrimSpace(raw)
 		if line == "" {
 			continue
 		}
 		typ := lineField(line, "type")
 		if typ == "" {
+			if stats != nil {
+				stats.SkippedLines++
+			}
 			continue
 		}
 		ts, seq, rest, ok := parseAuditMsg(line)
 		if !ok {
+			if stats != nil {
+				stats.SkippedLines++
+			}
 			continue
+		}
+		endOffset := int64(0)
+		if i < len(offsets) {
+			endOffset = offsets[i] + int64(len(raw)) + 1 // 含换行符
 		}
 		k := seq + ":" + ts.Format("2006-01-02T15:04:05")
 		if _, done := emitted[k]; done {
@@ -267,8 +344,26 @@ func parseAuditEntriesIncremental(content string, pending map[string]*auditEntry
 		}
 		e := pending[k]
 		if e == nil {
+			if len(pending) >= cfg.MaxPending {
+				if stats != nil {
+					stats.EvictedPending++
+				}
+				// 有界缓存已满：淘汰最旧未完成事件（计为不完整，不静默丢弃）。
+				oldestKey, oldestAt := "", time.Time{}
+				for pk, pe := range pending {
+					if oldestKey == "" || pe.firstSeen.Before(oldestAt) {
+						oldestKey, oldestAt = pk, pe.firstSeen
+					}
+				}
+				if oldestKey != "" {
+					delete(pending, oldestKey)
+				}
+			}
 			e = &auditEntry{ts: ts, seq: seq, fields: map[string]string{}, firstSeen: now}
 			pending[k] = e
+		}
+		if endOffset > e.endOffset {
+			e.endOffset = endOffset
 		}
 		switch typ {
 		case "EOE":
@@ -306,10 +401,15 @@ func parseAuditEntriesIncremental(content string, pending map[string]*auditEntry
 			e.saddr = fields["saddr"]
 		}
 	}
-	// 输出已完整（EOE 到达）、日志不含 EOE 或超 TTL 的组装事件。
+	// 输出已完整（EOE 到达）、日志不含 EOE 或超 TTL 的组装事件；
+	// 超 TTL 仍未收到 EOE 的事件按不完整输出，并计入统计（不静默丢弃）。
 	var out []*auditEntry
 	for k, e := range pending {
-		if !*seenEOE || e.eoe || now.Sub(e.firstSeen) > auditAssemblyTTL {
+		expired := *seenEOE && !e.eoe && now.Sub(e.firstSeen) > cfg.PendingTTL
+		if expired && stats != nil {
+			stats.ExpiredPending++
+		}
+		if !*seenEOE || e.eoe || expired {
 			out = append(out, e)
 			delete(pending, k)
 			emitted[k] = now
@@ -321,17 +421,14 @@ func parseAuditEntriesIncremental(content string, pending map[string]*auditEntry
 		}
 		return out[i].seq < out[j].seq
 	})
-	pruneAuditCache(pending, auditAssemblyMaxPending, now)
-	pruneAuditCacheTime(emitted, auditAssemblyMaxEmitted, now)
+	pruneAuditCache(pending, cfg.MaxPending, cfg.PendingTTL, now, stats)
+	pruneAuditCacheTime(emitted, cfg.MaxEmitted, cfg.PendingTTL, now)
 	return out
 }
 
-func pruneAuditCache(cache map[string]*auditEntry, max int, now time.Time) {
-	for k, e := range cache {
-		if now.Sub(e.firstSeen) > auditAssemblyTTL {
-			delete(cache, k)
-		}
-	}
+func pruneAuditCache(cache map[string]*auditEntry, max int, ttl time.Duration, now time.Time, stats *AuditAssemblyStats) {
+	_ = ttl
+	_ = now
 	for len(cache) > max {
 		var oldest string
 		var at time.Time
@@ -341,12 +438,15 @@ func pruneAuditCache(cache map[string]*auditEntry, max int, now time.Time) {
 			}
 		}
 		delete(cache, oldest)
+		if stats != nil {
+			stats.EvictedPending++
+		}
 	}
 }
 
-func pruneAuditCacheTime(cache map[string]time.Time, max int, now time.Time) {
+func pruneAuditCacheTime(cache map[string]time.Time, max int, ttl time.Duration, now time.Time) {
 	for k, at := range cache {
-		if now.Sub(at) > auditAssemblyTTL {
+		if now.Sub(at) > ttl {
 			delete(cache, k)
 		}
 	}
@@ -711,35 +811,110 @@ type auditCursor struct {
 	UpdatedAt int64  `json:"updated_at"`
 }
 
-const auditDefaultMaxBytesPerPoll = 2 << 20 // 单轮读取上限 2MB，避免日志积压时一次性分配大量内存
+const auditDefaultMaxBytesPerPoll = 1 << 20 // 单轮读取上限 1MB，避免日志积压时一次性分配大量内存
 
 // AuditTailer 增量读取 audit.log：持久化游标、inode 轮转检测、单轮读取上限、未知架构统计。
 type AuditTailer struct {
 	Path            string
 	StatePath       string // 游标持久化路径；为空表示仅内存（不跨重启）
 	MaxBytesPerPoll int64
+	Assembly        AuditAssemblyConfig
 
-	offset      int64 // 已确认（Commit）偏移
-	readPos     int64 // 本轮读取位置（Poll 推进，Commit 后落盘）
-	dev, ino    uint64
-	seen        bool
-	unsupported int64
-	lostBytes   int64
-	lastGap     bool
-	committed   bool
-	pending     map[string]*auditEntry // 跨读取批次组装未完整事件
-	emitted     map[string]time.Time   // 已输出事件键，防止跨批重复
-	seenEOE     bool                   // 日志中是否出现 EOE 结束标记
+	offset        int64 // 已确认（Commit）偏移
+	readPos       int64 // 本轮读取位置（Poll 推进，Commit 后落盘）
+	dev, ino      uint64
+	seen          bool
+	unsupported   int64
+	lostBytes     int64
+	lastGap       bool
+	committed     bool
+	pending       map[string]*auditEntry // 跨读取批次组装未完整事件（轮转时保留）
+	emitted       map[string]time.Time   // 已输出事件键，防止跨批重复
+	seenEOE       bool                   // 日志中是否出现 EOE 结束标记
+	eventOffsets  map[string]int64       // EventID -> 事件结束偏移，支持按事件部分提交游标
+	assemblyStats AuditAssemblyStats
 }
 
 // NewAuditTailer 创建仅内存游标的增量读取器（测试/临时用）。
 func NewAuditTailer(path string) *AuditTailer {
-	return &AuditTailer{Path: path, MaxBytesPerPoll: auditDefaultMaxBytesPerPoll}
+	return NewAuditTailerWithConfig(path, DefaultAuditAssemblyConfig())
 }
 
 // NewPersistentAuditTailer 创建带持久化游标的增量读取器（Agent 用）。
 func NewPersistentAuditTailer(path, statePath string) *AuditTailer {
-	return &AuditTailer{Path: path, StatePath: statePath, MaxBytesPerPoll: auditDefaultMaxBytesPerPoll}
+	return NewPersistentAuditTailerWithConfig(path, statePath, DefaultAuditAssemblyConfig())
+}
+
+// NewAuditTailerWithConfig 创建可配置组装/读取上限的增量读取器。
+func NewAuditTailerWithConfig(path string, cfg AuditAssemblyConfig) *AuditTailer {
+	cfg = cfg.normalized()
+	return &AuditTailer{Path: path, MaxBytesPerPoll: cfg.MaxBytesPerPoll, Assembly: cfg}
+}
+
+// NewPersistentAuditTailerWithConfig 创建带持久化游标与可配置上限的增量读取器。
+func NewPersistentAuditTailerWithConfig(path, statePath string, cfg AuditAssemblyConfig) *AuditTailer {
+	t := NewAuditTailerWithConfig(path, cfg)
+	t.StatePath = statePath
+	return t
+}
+
+// CommittedOffset 返回当前已确认的日志偏移。
+func (t *AuditTailer) CommittedOffset() int64 {
+	if t == nil {
+		return 0
+	}
+	return t.offset
+}
+
+// ReadOffset 返回本轮 Poll 已读取到的日志偏移（尚未全部 Commit）。
+func (t *AuditTailer) ReadOffset() int64 {
+	if t == nil {
+		return 0
+	}
+	return t.readPos
+}
+
+// CommitUpTo 仅确认到指定偏移（用于部分事件持久化成功时，不提前提交失败事件之后的游标）。
+func (t *AuditTailer) CommitUpTo(off int64) {
+	if t == nil {
+		return
+	}
+	if off < t.offset {
+		return
+	}
+	if off > t.readPos {
+		off = t.readPos
+	}
+	t.offset = off
+	t.saveCursor(t.offset, t.dev, t.ino)
+}
+
+// EventOffsets 返回本轮输出事件对应的日志结束偏移（EventID -> offset）。
+func (t *AuditTailer) EventOffsets() map[string]int64 {
+	if t == nil {
+		return nil
+	}
+	out := make(map[string]int64, len(t.eventOffsets))
+	for k, v := range t.eventOffsets {
+		out[k] = v
+	}
+	return out
+}
+
+// AssemblyStats 返回跨批组装的淘汰/超时/跳行统计。
+func (t *AuditTailer) AssemblyStats() AuditAssemblyStats {
+	if t == nil {
+		return AuditAssemblyStats{}
+	}
+	return t.assemblyStats
+}
+
+// PendingCount 返回当前尚未完成的跨批事件数量。
+func (t *AuditTailer) PendingCount() int {
+	if t == nil {
+		return 0
+	}
+	return len(t.pending)
 }
 
 // Available 判断日志文件是否存在可读。
@@ -807,8 +982,7 @@ func (t *AuditTailer) Commit() {
 	if t == nil {
 		return
 	}
-	t.offset = t.readPos
-	t.saveCursor(t.offset, t.dev, t.ino)
+	t.CommitUpTo(t.readPos)
 }
 
 // findRotated 在日志目录中按旧 inode 查找被轮转的文件（如 audit.log.1）。
@@ -877,8 +1051,14 @@ func (t *AuditTailer) Poll() (execs []model.ExecEvent, files []model.FileEvent, 
 		return nil, nil, nil, errors.New("audit tailer not configured")
 	}
 	if t.MaxBytesPerPoll <= 0 {
-		t.MaxBytesPerPoll = auditDefaultMaxBytesPerPoll
+		t.MaxBytesPerPoll = DefaultAuditAssemblyConfig().MaxBytesPerPoll
 	}
+	// 上一轮存在部分事件未持久化成功、游标只提交到安全前缀时，从已确认偏移重新读取未确认尾部。
+	if t.seen && t.offset < t.readPos {
+		t.readPos = t.offset
+	}
+	// 每轮重建事件偏移索引，避免跨轮无界增长。
+	t.eventOffsets = map[string]int64{}
 	f, err := os.Open(t.Path)
 	if err != nil {
 		return nil, nil, nil, err
@@ -908,7 +1088,7 @@ func (t *AuditTailer) Poll() (execs []model.ExecEvent, files []model.FileEvent, 
 				t.offset, t.readPos = cur.Offset, cur.Offset
 				if data, found := t.readRotatedTail(); found {
 					if len(data) > 0 {
-						preExecs, preFiles, preNets, _ = t.parseAndCount(data)
+						preExecs, preFiles, preNets, _ = t.parseAndCount(data, cur.Offset)
 					}
 				} else {
 					t.lostBytes += cur.Offset
@@ -929,7 +1109,7 @@ func (t *AuditTailer) Poll() (execs []model.ExecEvent, files []model.FileEvent, 
 		// 运行期间日志轮转：先补读旧文件剩余部分，再从新文件 0 偏移读取。
 		if data, found := t.readRotatedTail(); found {
 			if len(data) > 0 {
-				preExecs, preFiles, preNets, _ = t.parseAndCount(data)
+				preExecs, preFiles, preNets, _ = t.parseAndCount(data, t.offset)
 			}
 		} else {
 			t.lostBytes += t.offset
@@ -963,38 +1143,59 @@ func (t *AuditTailer) Poll() (execs []model.ExecEvent, files []model.FileEvent, 
 	lastNL := bytes.LastIndexByte(buf, '\n')
 	if lastNL < 0 {
 		if t.readPos+int64(m) < size {
-			// 单行超过读取上限：跳到下一个换行，避免卡死。
+			// 单行超过读取上限：跳到下一个换行并统计丢失字节/行数，避免卡死或静默丢弃。
 			t.readPos += int64(m)
-			t.skipToNewline(f, size)
+			skipped := t.skipToNewline(f, size)
+			t.lostBytes += skipped
+			t.assemblyStats.SkippedLines++
+			t.assemblyStats.SkippedBytes += skipped
 			return preExecs, preFiles, preNets, nil
 		}
 		// 末尾半行尚未写完，留待下次。
 		return preExecs, preFiles, preNets, nil
 	}
 	consumed := buf[:lastNL+1]
+	baseOffset := t.readPos
 	t.readPos += int64(len(consumed))
-	ex, fi2, ne, _ := t.parseAndCount(consumed)
+	ex, fi2, ne, _ := t.parseAndCount(consumed, baseOffset)
 	execs = append(preExecs, ex...)
 	files = append(preFiles, fi2...)
 	nets = append(preNets, ne...)
 	return execs, files, nets, nil
 }
 
-func (t *AuditTailer) parseAndCount(data []byte) (execs []model.ExecEvent, files []model.FileEvent, nets []model.NetEvent, stats AuditStats) {
+func (t *AuditTailer) parseAndCount(data []byte, baseOffset int64) (execs []model.ExecEvent, files []model.FileEvent, nets []model.NetEvent, stats AuditStats) {
 	if t.pending == nil {
 		t.pending = map[string]*auditEntry{}
 	}
 	if t.emitted == nil {
 		t.emitted = map[string]time.Time{}
 	}
-	entries := parseAuditEntriesIncremental(string(data), t.pending, t.emitted, &t.seenEOE, time.Now())
-	execs, files, nets, stats = convertAuditEntries(entries)
+	if t.eventOffsets == nil {
+		t.eventOffsets = map[string]int64{}
+	}
+	offsets := make([]int64, 0, bytes.Count(data, []byte{'\n'})+1)
+	for off := int64(0); off < int64(len(data)); {
+		offsets = append(offsets, baseOffset+off)
+		idx := bytes.IndexByte(data[off:], '\n')
+		if idx < 0 {
+			break
+		}
+		off += int64(idx) + 1
+	}
+	entries := parseAuditEntriesIncremental(string(data), offsets, t.pending, t.emitted, &t.seenEOE, t.Assembly, &t.assemblyStats, time.Now())
+	var offs map[string]int64
+	execs, files, nets, offs, stats = convertAuditEntriesWithOffsets(entries, baseOffset)
+	for k, v := range offs {
+		t.eventOffsets[k] = v
+	}
 	t.unsupported += int64(stats.Unsupported)
 	return
 }
 
-// skipToNewline 丢弃超长行，前进到下一个换行之后。
-func (t *AuditTailer) skipToNewline(f *os.File, size int64) {
+// skipToNewline 丢弃超长行，前进到下一个换行之后，返回跳过的字节数。
+func (t *AuditTailer) skipToNewline(f *os.File, size int64) int64 {
+	var skipped int64
 	buf := make([]byte, 4096)
 	for t.readPos < size {
 		n := size - t.readPos
@@ -1003,14 +1204,17 @@ func (t *AuditTailer) skipToNewline(f *os.File, size int64) {
 		}
 		m, _ := f.ReadAt(buf[:n], t.readPos)
 		if m <= 0 {
-			return
+			return skipped
 		}
 		if i := bytes.IndexByte(buf[:m], '\n'); i >= 0 {
 			t.readPos += int64(i) + 1
-			return
+			skipped += int64(i) + 1
+			return skipped
 		}
 		t.readPos += int64(m)
+		skipped += int64(m)
 	}
+	return skipped
 }
 
 // EvaluateExecEvent 对一条 auditd 执行事件套用行为规则（父子链规则 + 新进程规则）。

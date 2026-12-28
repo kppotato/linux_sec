@@ -112,16 +112,60 @@ func (r *Root) Lstat(p string) (os.FileInfo, error) {
 
 // ReadFile 读取逻辑文件，超过上限截断。
 func (r *Root) ReadFile(p string) ([]byte, error) {
+	data, _, err := r.ReadBytesLimit(p, MaxReadSize)
+	return data, err
+}
+
+// ReadBytesLimit 实施真正的限量读取：最多从 fd 读取 limit+1 字节用于判断是否超限，
+// 而不是先完整读取再截断。返回内容、是否超限与错误。
+func (r *Root) ReadBytesLimit(p string, limit int64) ([]byte, bool, error) {
+	if limit <= 0 {
+		limit = MaxReadSize
+	}
 	f, err := os.Open(r.Path(p))
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer f.Close()
-	data, err := io.ReadAll(io.LimitReader(f, MaxReadSize))
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return data, nil
+	RecordRead(len(data))
+	if int64(len(data)) > limit {
+		return data[:limit], true, nil
+	}
+	return data, false, nil
+}
+
+// Readlink 对逻辑路径执行 readlink 并统计调用次数。
+func (r *Root) Readlink(p string) (string, error) {
+	RecordReadlink()
+	return os.Readlink(r.Path(p))
+}
+
+// ReadDirNamesLimit 实施真正的限量目录遍历：最多从目录读取 limit+1 个条目，
+// 超限立即停止，返回按名称排序的前 limit 个条目与是否超限。
+func (r *Root) ReadDirNamesLimit(p string, limit int) ([]string, bool, error) {
+	if limit <= 0 {
+		limit = DefaultWalkMaxEntries
+	}
+	f, err := os.Open(r.Path(p))
+	if err != nil {
+		return nil, false, err
+	}
+	defer f.Close()
+	names, err := f.Readdirnames(limit + 1)
+	if err != nil && err != io.EOF {
+		return nil, false, err
+	}
+	RecordFDRead(len(names))
+	truncated := len(names) > limit
+	if truncated {
+		names = names[:limit]
+	}
+	sort.Strings(names)
+	return names, truncated, nil
 }
 
 // ReadString 读取文本文件。

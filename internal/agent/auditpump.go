@@ -11,21 +11,36 @@ import (
 	"mtime.com/linux_Sentinel_Sec/internal/model"
 )
 
-// 有界优先级队列容量：高危事件优先保留，普通事件溢出时聚合丢弃并计数。
+// 有界优先级队列容量：高危事件优先保留（并可靠落盘 WAL），普通事件队列独立有界。
 const (
 	defaultAuditHighQueue = 4096
 	defaultAuditLowQueue  = 2048
 )
 
-// auditPump 后台增量消费 auditd 日志：每 1s 读取新增日志 → 解析 → 套规则 → 入有界优先级队列，
-// 主循环 Drain 后随本轮上报。队列接近满时暂停消费且不提交游标（不丢事件），
-// 队列溢出时优先淘汰低优先级事件并记录丢弃数，高危事件不因限流丢失。
+// ReliabilityStats 高危/普通事件的可靠性统计。
+type ReliabilityStats struct {
+	HighEnqueued      int64 `json:"high_event_enqueued_total"`
+	HighPersisted     int64 `json:"high_event_persisted_total"`
+	HighReported      int64 `json:"high_event_reported_total"`
+	HighAcked         int64 `json:"high_event_acked_total"`
+	HighPersistFailed int64 `json:"high_event_persist_failed_total"`
+	HighLost          int64 `json:"high_event_lost_total"`
+	LowLost           int64 `json:"low_event_lost_total"`
+	QueueBacklog      int   `json:"event_queue_backlog"`
+	WALPending        int   `json:"wal_pending"`
+}
+
+// auditPump 后台增量消费 auditd 日志：
+// 读取 audit.log → 跨批组装解析 → 规则评估 → 高危事件先写入 WAL 并同步落盘 →
+// 按事件成功持久化情况提交 audit 游标（部分失败只提交安全前缀）→ 异步处理上报 → 服务端 ACK 后清理 WAL。
+// 普通事件队列独立有界，拥堵只影响普通事件，绝不阻塞高危事件读取与持久化。
 type auditPump struct {
 	mu          sync.Mutex
 	tailer      *behavior.AuditTailer
 	root        *fsutil.Root
 	hostID      string
 	rm          *ResourceManager
+	wal         *eventWAL
 	highQueue   []model.BehaviorEvent
 	lowQueue    []model.BehaviorEvent
 	maxHigh     int
@@ -36,6 +51,7 @@ type auditPump struct {
 	lastErr     string
 	unsupported int64
 	lostBytes   int64
+	reliability ReliabilityStats
 }
 
 func newAuditPump(root *fsutil.Root, hostID string, tailer *behavior.AuditTailer) *auditPump {
@@ -64,14 +80,30 @@ func (p *auditPump) run(ctx context.Context) {
 	}
 }
 
-// nearFull 判断有界队列是否接近容量上限（90%）。
+// Replay 启动恢复：将 WAL 中未 ACK 的高危事件重新入队，避免 Agent 重启丢失。
+func (p *auditPump) Replay() int {
+	if p == nil {
+		return 0
+	}
+	evs := p.wal.Replay()
+	if len(evs) == 0 {
+		return 0
+	}
+	p.mu.Lock()
+	p.enqueueLocked(evs)
+	p.mu.Unlock()
+	return len(evs)
+}
+
+// nearFull 判断普通事件队列是否接近容量上限（90%）。
+// 高危队列满不再阻塞消费：高危事件通过 WAL 可靠落盘，不因消费暂停而遗漏。
 func (p *auditPump) nearFull() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return len(p.highQueue)*10 >= p.maxHigh*9 || len(p.lowQueue)*10 >= p.maxLow*9
+	return len(p.lowQueue)*10 >= p.maxLow*9
 }
 
-// pollOnce 执行一轮增量读取与规则评估；队列接近满时直接返回（背压，不推进游标）。
+// pollOnce 执行一轮增量读取、规则评估与高危可靠持久化，随后按事件提交游标。
 func (p *auditPump) pollOnce() {
 	if p == nil || p.tailer == nil {
 		return
@@ -80,10 +112,14 @@ func (p *auditPump) pollOnce() {
 		return
 	}
 	// 资源压力下缩小单轮读取字节数，避免积压日志一次性涌入造成内存尖峰。
+	normalMax := p.tailer.Assembly.MaxBytesPerPoll
+	if normalMax <= 0 {
+		normalMax = behavior.DefaultAuditAssemblyConfig().MaxBytesPerPoll
+	}
 	if p.rm != nil && p.rm.Mode() != ModeNormal {
 		p.tailer.MaxBytesPerPoll = 512 << 10
 	} else {
-		p.tailer.MaxBytesPerPoll = 2 << 20
+		p.tailer.MaxBytesPerPoll = normalMax
 	}
 	execs, files, nets, err := p.tailer.Poll()
 	if err != nil {
@@ -94,47 +130,100 @@ func (p *auditPump) pollOnce() {
 	}
 	deep := p.rm == nil || p.rm.AllowDeepScan()
 	events := p.evaluate(execs, files, nets, deep)
+	offsets := p.tailer.EventOffsets()
+
 	p.mu.Lock()
-	p.enqueueLocked(events)
+	safe := p.processEventsLocked(events, offsets)
 	p.eventsTotal += int64(len(events))
 	p.lastErr = ""
 	p.unsupported = p.tailer.Unsupported()
 	p.lostBytes = p.tailer.LostBytes()
+	p.reliability.QueueBacklog = len(p.highQueue) + len(p.lowQueue)
+	p.reliability.WALPending, _, _, _, _ = p.wal.Stats()
 	p.mu.Unlock()
-	// 事件已进入内存队列（随后由主循环写入本地状态/上报队列）后再确认游标。
-	p.tailer.Commit()
+	// 游标仅在对应高危事件成功落盘后提交；部分失败时只提交安全前缀。
+	p.tailer.CommitUpTo(safe)
+}
+
+// processEventsLocked 高危事件先写 WAL；任何持久化失败都限制游标只提交到安全前缀。
+func (p *auditPump) processEventsLocked(events []model.BehaviorEvent, offsets map[string]int64) int64 {
+	safe := p.tailer.ReadOffset()
+	for _, ev := range events {
+		off, hasOffset := offsets[ev.EventID]
+		if !hasOffset {
+			off = p.tailer.CommittedOffset()
+		}
+		if isHighPriority(ev) {
+			p.reliability.HighEnqueued++
+			if err := p.wal.Write(ev); err != nil {
+				p.reliability.HighPersistFailed++
+				p.reliability.HighLost++
+				p.droppedHigh++
+				if off < safe {
+					safe = off
+				}
+				continue // 不得提交游标，也不得静默丢弃：等待下次重读
+			}
+			p.reliability.HighPersisted++
+			// WAL 已可靠落盘；内存队列满时仅溢出内存副本，不丢失事件。
+			if len(p.highQueue) < p.maxHigh {
+				p.highQueue = append(p.highQueue, ev)
+			}
+			continue
+		}
+		if len(p.lowQueue) >= p.maxLow {
+			p.lowQueue = p.lowQueue[1:]
+			p.droppedLow++
+			p.reliability.LowLost++
+		}
+		p.lowQueue = append(p.lowQueue, ev)
+	}
+	return safe
 }
 
 func isHighPriority(ev model.BehaviorEvent) bool {
 	return ev.Severity == model.Critical || ev.Severity == model.High
 }
 
-// enqueueLocked 按优先级入队：高危优先保留，低优先级满时淘汰最旧并计数。
+// enqueueLocked 按优先级入队（用于 WAL 恢复事件）：高危不淘汰，普通满时淘汰最旧并计数。
 func (p *auditPump) enqueueLocked(events []model.BehaviorEvent) {
 	for _, ev := range events {
 		if isHighPriority(ev) {
-			// 高危队列满时先淘汰低优先级事件腾出空间。
-			for len(p.highQueue) >= p.maxHigh && len(p.lowQueue) > 0 {
-				p.lowQueue = p.lowQueue[1:]
-				p.droppedLow++
+			if len(p.highQueue) < p.maxHigh {
+				p.highQueue = append(p.highQueue, ev)
 			}
-			if len(p.highQueue) >= p.maxHigh {
-				p.highQueue = p.highQueue[1:]
-				p.droppedHigh++
-			}
-			p.highQueue = append(p.highQueue, ev)
 			continue
 		}
 		if len(p.lowQueue) >= p.maxLow {
 			p.lowQueue = p.lowQueue[1:]
 			p.droppedLow++
+			p.reliability.LowLost++
 		}
 		p.lowQueue = append(p.lowQueue, ev)
 	}
 }
 
+// AckReported 在服务端确认上报后清理 WAL 中已确认的事件。
+func (p *auditPump) AckReported(eventIDs []string) {
+	if p == nil || len(eventIDs) == 0 {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, id := range eventIDs {
+		if id == "" {
+			continue
+		}
+		p.reliability.HighReported++
+		if p.wal.Has(id) {
+			p.wal.Ack(id)
+			p.reliability.HighAcked++
+		}
+	}
+	p.reliability.WALPending, _, _, _, _ = p.wal.Stats()
+}
+
 func (p *auditPump) evaluate(execs []model.ExecEvent, files []model.FileEvent, nets []model.NetEvent, deep bool) []model.BehaviorEvent {
-	// 补齐 audit 事件的 ProcessKey（HostID + PID + StartTime），与 /proc 快照身份保持一致。
 	behavior.EnrichProcessKeys(p.root, p.hostID, execs, files, nets)
 	var out []model.BehaviorEvent
 	for i := range execs {
@@ -147,7 +236,6 @@ func (p *auditPump) evaluate(execs []model.ExecEvent, files []model.FileEvent, n
 	out = append(out, behavior.EvaluateFileEvents(files, p.hostID)...)
 	for i := range nets {
 		nets[i].Container = containers.ResolveContainer(p.root, nets[i].Proc.PID)
-		// /proc/<pid>/fd + net 反查 socket 类型成本较高，压力下跳过，保留 audit 原始协议标签。
 		if deep {
 			behavior.ResolveNetProto(p.root, &nets[i])
 		}
@@ -200,6 +288,19 @@ func (p *auditPump) QueueStats() (length, capacity int, dropped int64, maxWait t
 	return
 }
 
+// ReliabilityStats 返回高危/普通事件可靠性统计快照。
+func (p *auditPump) ReliabilityStats() ReliabilityStats {
+	if p == nil {
+		return ReliabilityStats{}
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	st := p.reliability
+	st.QueueBacklog = len(p.highQueue) + len(p.lowQueue)
+	st.WALPending, _, _, _, _ = p.wal.Stats()
+	return st
+}
+
 // Status 返回 audit 采集状态：是否正常、原因（未知架构/日志缺口/队列丢弃/错误）与累计事件数。
 func (p *auditPump) Status() (events int64, ok bool, reason string) {
 	if p == nil {
@@ -218,7 +319,7 @@ func (p *auditPump) Status() (events int64, ok bool, reason string) {
 		parts = append(parts, "日志轮转存在缺口约 "+itoa64(p.lostBytes)+" 字节")
 	}
 	if p.droppedLow > 0 || p.droppedHigh > 0 {
-		parts = append(parts, "Agent 有界队列溢出丢弃普通事件 "+itoa64(p.droppedLow)+" 条、高危事件 "+itoa64(p.droppedHigh)+" 条")
+		parts = append(parts, "队列丢弃普通事件 "+itoa64(p.droppedLow)+" 条、高危事件持久化失败 "+itoa64(p.droppedHigh)+" 条")
 	}
 	return p.eventsTotal, true, joinReasons(parts)
 }

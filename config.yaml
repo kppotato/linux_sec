@@ -59,3 +59,19 @@ pressure_rss_mb: 120
 critical_rss_mb: 200
 # 单轮最多补发的暂存上报文件数（避免积压恢复瞬间冲击服务端）
 max_spool_per_round: 64
+# Agent 内存限制：max_memory_mb 与主机总内存 * max_memory_percent% 取更严格者
+max_memory_mb: 128
+max_memory_percent: 2
+# 服务进程 maps/fd/fdinfo 深度检查上限（真正的限量读取）
+max_proc_state_procs: 64
+max_proc_maps_bytes: 1048576
+max_proc_fds: 512
+# audit 跨批次组装缓存与单轮读取上限
+audit_max_pending: 256
+audit_max_emitted: 4096
+audit_pending_ttl_sec: 30
+audit_max_bytes_per_poll: 1048576
+# 本地 spool 容量保护（高危事件优先保留；耗尽时显式告警，不声称绝对不丢）
+spool_max_bytes: 104857600
+spool_max_file_bytes: 262144
+spool_max_age_days: 7

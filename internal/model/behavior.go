@@ -156,18 +156,20 @@ type NetEvent struct {
 
 // ProcState 服务进程自身状态快照（仅服务角色进程采集）。
 type ProcState struct {
-	Proc        ProcessKey    `json:"proc"`
-	Comm        string        `json:"comm"`
-	Container   *ContainerRef `json:"container,omitempty"`
-	UID         int           `json:"uid"`
-	EUID        int           `json:"euid"`
-	CapEff      string        `json:"cap_eff,omitempty"`
-	Cwd         string        `json:"cwd,omitempty"`
-	Exe         string        `json:"exe,omitempty"`
-	MappedFiles []string      `json:"mapped_files,omitempty"`
-	AnonExec    []string      `json:"anon_exec,omitempty"`
-	OpenWrite   []string      `json:"open_write,omitempty"`
-	ObservedAt  time.Time     `json:"observed_at"`
+	Proc           ProcessKey    `json:"proc"`
+	Comm           string        `json:"comm"`
+	Container      *ContainerRef `json:"container,omitempty"`
+	UID            int           `json:"uid"`
+	EUID           int           `json:"euid"`
+	CapEff         string        `json:"cap_eff,omitempty"`
+	Cwd            string        `json:"cwd,omitempty"`
+	Exe            string        `json:"exe,omitempty"`
+	MappedFiles    []string      `json:"mapped_files,omitempty"`
+	AnonExec       []string      `json:"anon_exec,omitempty"`
+	OpenWrite      []string      `json:"open_write,omitempty"`
+	MapsIncomplete bool          `json:"maps_incomplete,omitempty"` // maps 读取超限/失败：不得据此判定原有映射消失
+	FDIncomplete   bool          `json:"fd_incomplete,omitempty"`   // FD 遍历超限/失败：不得据此判定原有 FD 消失
+	ObservedAt     time.Time     `json:"observed_at"`
 }
 
 // SourceStatus 单个采集源健康状态。
@@ -181,23 +183,57 @@ type SourceStatus struct {
 // PerfStatus Agent 自身性能与资源预算状态（随心跳上报）。
 // 区分 Agent 自身队列丢弃（QueueDropped）与 Linux audit 内核事件丢失（AuditLost）。
 type PerfStatus struct {
-	Mode                string  `json:"mode"` // normal / pressure / critical
-	AgentCPUPercent     float64 `json:"agent_cpu_percent"`
-	AgentMemoryRSSBytes int64   `json:"agent_memory_rss_bytes"`
-	AgentGoroutines     int     `json:"agent_goroutines"`
-	AgentNice           int     `json:"agent_nice,omitempty"`
-	MaxWorkers          int     `json:"max_workers"`
-	QueueLength         int     `json:"event_queue_length"`
-	QueueCapacity       int     `json:"event_queue_capacity"`
-	QueueDropped        int64   `json:"event_queue_dropped_total"`
-	SpoolDropped        int64   `json:"spool_dropped_total,omitempty"`
-	AuditBacklog        int64   `json:"audit_backlog,omitempty"`
-	AuditBacklogLimit   int64   `json:"audit_backlog_limit,omitempty"`
-	AuditLost           int64   `json:"audit_lost_total,omitempty"`
-	ProcScanDurationMS  int64   `json:"proc_scan_duration_ms,omitempty"`
-	ProcScanCount       int     `json:"proc_scan_count,omitempty"`
-	DeepScanSkipped     int64   `json:"deep_scan_skipped_total,omitempty"`
-	DegradeReason       string  `json:"degrade_reason,omitempty"`
+	Mode                  string        `json:"mode"` // normal / pressure / critical
+	AgentCPUPercent       float64       `json:"agent_cpu_percent"`
+	AgentUserCPUPercent   float64       `json:"agent_user_cpu_percent,omitempty"`
+	AgentSystemCPUPercent float64       `json:"agent_system_cpu_percent,omitempty"`
+	AgentMemoryRSSBytes   int64         `json:"agent_memory_rss_bytes"`
+	AgentMemoryLimitBytes int64         `json:"agent_memory_limit_bytes,omitempty"`
+	AgentGoroutines       int           `json:"agent_goroutines"`
+	AgentNice             int           `json:"agent_nice,omitempty"`
+	MaxWorkers            int           `json:"max_workers"`
+	QueueLength           int           `json:"event_queue_length"`
+	QueueCapacity         int           `json:"event_queue_capacity"`
+	QueueDropped          int64         `json:"event_queue_dropped_total"`
+	SpoolDropped          int64         `json:"spool_dropped_total,omitempty"`
+	WALPending            int           `json:"wal_pending_total,omitempty"`
+	WALPersistFailed      int64         `json:"wal_persist_failed_total,omitempty"`
+	HighEventEnqueued     int64         `json:"high_event_enqueued_total,omitempty"`
+	HighEventPersisted    int64         `json:"high_event_persisted_total,omitempty"`
+	HighEventReported     int64         `json:"high_event_reported_total,omitempty"`
+	HighEventAcked        int64         `json:"high_event_acked_total,omitempty"`
+	HighEventLost         int64         `json:"high_event_lost_total,omitempty"`
+	LowEventLost          int64         `json:"low_event_lost_total,omitempty"`
+	AuditBacklog          int64         `json:"audit_backlog,omitempty"`
+	AuditBacklogLimit     int64         `json:"audit_backlog_limit,omitempty"`
+	AuditLost             int64         `json:"audit_lost_total,omitempty"`
+	ProcScanDurationMS    int64         `json:"proc_scan_duration_ms,omitempty"`
+	ProcScanMaxMS         int64         `json:"proc_scan_max_ms,omitempty"`
+	ProcScanCount         int           `json:"proc_scan_count,omitempty"`
+	DeepScanSkipped       int64         `json:"deep_scan_skipped_total,omitempty"`
+	ProcfsBytesRead       int64         `json:"procfs_bytes_read_total,omitempty"`
+	ProcfsReadCalls       int64         `json:"procfs_read_calls_total,omitempty"`
+	ProcfsReadlinkCalls   int64         `json:"procfs_readlink_calls_total,omitempty"`
+	ProcMapsReads         int64         `json:"proc_maps_reads_total,omitempty"`
+	ProcFDReads           int64         `json:"proc_fd_reads_total,omitempty"`
+	ProcCoverage          *ProcCoverage `json:"proc_scan,omitempty"`
+	DegradeReason         string        `json:"degrade_reason,omitempty"`
+}
+
+// ProcCoverage 服务进程深度扫描覆盖率统计。
+// 口径：仅描述服务进程 maps/fd/fdinfo 深度检查的覆盖情况，不代表整体安全覆盖率。
+type ProcCoverage struct {
+	TotalProcesses   int      `json:"total_processes"`
+	ServiceProcesses int      `json:"service_processes"`
+	DeepScanned      int      `json:"deep_scanned"`
+	Skipped          int      `json:"skipped"`
+	Failed           int      `json:"failed"`
+	Truncated        bool     `json:"truncated"`
+	Partial          bool     `json:"partial"`
+	Complete         bool     `json:"complete"`
+	MaxUncheckedSec  int64    `json:"max_unchecked_sec,omitempty"`
+	Scope            string   `json:"scope"`
+	FailReasons      []string `json:"fail_reasons,omitempty"`
 }
 
 // 采集可信度等级：没有发现异常，不代表没有异常，也可能是监控没有采集到。

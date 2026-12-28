@@ -34,6 +34,12 @@ type ResourceLimits struct {
 	// NormalScanBudget / PressureScanBudget 不同模式下的 /proc 扫描时间预算。
 	NormalScanBudget   time.Duration
 	PressureScanBudget time.Duration
+	// MaxMemoryMB / MaxMemoryPercent Agent 内存绝对上限与主机内存比例上限（取更严格者）。
+	MaxMemoryMB      int
+	MaxMemoryPercent float64
+	// NormalDeepProcs / PressureDeepProcs 不同模式下单轮服务进程深检上限。
+	NormalDeepProcs   int
+	PressureDeepProcs int
 	// EnterStreak 连续多少次采样超限才进入降级；RecoverStreak 连续多少次正常才恢复（滞回）。
 	EnterStreak   int
 	RecoverStreak int
@@ -50,6 +56,10 @@ func DefaultResourceLimits() ResourceLimits {
 		MaxWorkers:         2,
 		NormalScanBudget:   150 * time.Millisecond,
 		PressureScanBudget: 40 * time.Millisecond,
+		MaxMemoryMB:        128,
+		MaxMemoryPercent:   2,
+		NormalDeepProcs:    64,
+		PressureDeepProcs:  16,
 		EnterStreak:        3,
 		RecoverStreak:      6,
 	}
@@ -65,7 +75,11 @@ type ResourceManager struct {
 	enter      int
 	recover    int
 	prevCPU    uint64
+	prevUser   uint64
+	prevSystem uint64
 	prevAt     time.Time
+	prevIO     fsutil.IOStats
+	effLimit   int64 // 有效内存上限（结合配置与主机可用内存）
 	last       *model.PerfStatus
 	degraded   int64
 	recoveries int64
@@ -92,9 +106,28 @@ func NewResourceManager(root *fsutil.Root, limits ResourceLimits, enabled bool) 
 	}
 }
 
+// SampleProfile 补充本轮覆盖率、单轮最长耗时与高危可靠性统计。
+type SampleProfile struct {
+	Coverage      *model.ProcCoverage
+	MaxScanMS     int64
+	WALPending    int
+	WALFailed     int64
+	HighEnqueued  int64
+	HighPersisted int64
+	HighReported  int64
+	HighAcked     int64
+	HighLost      int64
+	LowLost       int64
+}
+
 // Sample 采集一次自身指标并更新三态模式（带滞回）。
 // queueLen/queueCap 来自事件队列；auditBacklog/auditLost 来自内核 audit（不可用时为 0）。
 func (rm *ResourceManager) Sample(now time.Time, queueLen, queueCap int, queueDropped int64, auditBacklog, auditLost int64, scanDur time.Duration, scanCount int, deepSkipped int64) *model.PerfStatus {
+	return rm.SampleWithProfile(now, queueLen, queueCap, queueDropped, auditBacklog, auditLost, scanDur, scanCount, deepSkipped, SampleProfile{})
+}
+
+// SampleWithProfile 同 Sample，并附带本轮扫描覆盖率与高危可靠性统计。
+func (rm *ResourceManager) SampleWithProfile(now time.Time, queueLen, queueCap int, queueDropped int64, auditBacklog, auditLost int64, scanDur time.Duration, scanCount int, deepSkipped int64, profile SampleProfile) *model.PerfStatus {
 	if rm == nil {
 		return nil
 	}
@@ -103,30 +136,59 @@ func (rm *ResourceManager) Sample(now time.Time, queueLen, queueCap int, queueDr
 	if now.IsZero() {
 		now = time.Now()
 	}
-	cpu := rm.sampleCPU(now)
+	cpu, userCPU, sysCPU := rm.sampleCPU(now)
 	rss := readSelfRSS(rm.root)
+	pressureRSS, criticalRSS, effLimit := rm.effectiveRSSLimits()
+	rm.effLimit = effLimit
 	backlog, limit, kernelLost := readAuditKernelStats(rm.root)
 	if auditLost > 0 {
 		kernelLost += auditLost
 	}
+	ioNow := fsutil.SnapshotIO()
+	ioDelta := fsutil.IOStats{
+		BytesRead:     ioNow.BytesRead - rm.prevIO.BytesRead,
+		ReadCalls:     ioNow.ReadCalls - rm.prevIO.ReadCalls,
+		ReadlinkCalls: ioNow.ReadlinkCalls - rm.prevIO.ReadlinkCalls,
+		MapsReads:     ioNow.MapsReads - rm.prevIO.MapsReads,
+		FDReads:       ioNow.FDReads - rm.prevIO.FDReads,
+	}
+	rm.prevIO = ioNow
 
 	st := &model.PerfStatus{
-		Mode:                string(rm.mode),
-		AgentCPUPercent:     cpu,
-		AgentMemoryRSSBytes: rss,
-		AgentGoroutines:     runtime.NumGoroutine(),
-		AgentNice:           rm.nice,
-		MaxWorkers:          rm.limits.MaxWorkers,
-		QueueLength:         queueLen,
-		QueueCapacity:       queueCap,
-		QueueDropped:        queueDropped,
-		SpoolDropped:        SpoolDropped(),
-		AuditBacklog:        backlog,
-		AuditBacklogLimit:   limit,
-		AuditLost:           kernelLost,
-		ProcScanDurationMS:  scanDur.Milliseconds(),
-		ProcScanCount:       scanCount,
-		DeepScanSkipped:     deepSkipped,
+		Mode:                  string(rm.mode),
+		AgentCPUPercent:       cpu,
+		AgentUserCPUPercent:   userCPU,
+		AgentSystemCPUPercent: sysCPU,
+		AgentMemoryRSSBytes:   rss,
+		AgentMemoryLimitBytes: effLimit,
+		AgentGoroutines:       runtime.NumGoroutine(),
+		AgentNice:             rm.nice,
+		MaxWorkers:            rm.limits.MaxWorkers,
+		QueueLength:           queueLen,
+		QueueCapacity:         queueCap,
+		QueueDropped:          queueDropped,
+		SpoolDropped:          SpoolDropped(),
+		WALPending:            profile.WALPending,
+		WALPersistFailed:      profile.WALFailed,
+		HighEventEnqueued:     profile.HighEnqueued,
+		HighEventPersisted:    profile.HighPersisted,
+		HighEventReported:     profile.HighReported,
+		HighEventAcked:        profile.HighAcked,
+		HighEventLost:         profile.HighLost,
+		LowEventLost:          profile.LowLost,
+		AuditBacklog:          backlog,
+		AuditBacklogLimit:     limit,
+		AuditLost:             kernelLost,
+		ProcScanDurationMS:    scanDur.Milliseconds(),
+		ProcScanMaxMS:         profile.MaxScanMS,
+		ProcScanCount:         scanCount,
+		DeepScanSkipped:       deepSkipped,
+		ProcfsBytesRead:       ioDelta.BytesRead,
+		ProcfsReadCalls:       ioDelta.ReadCalls,
+		ProcfsReadlinkCalls:   ioDelta.ReadlinkCalls,
+		ProcMapsReads:         ioDelta.MapsReads,
+		ProcFDReads:           ioDelta.FDReads,
+		ProcCoverage:          profile.Coverage,
 	}
 
 	if !rm.enabled {
@@ -135,11 +197,11 @@ func (rm *ResourceManager) Sample(now time.Time, queueLen, queueCap int, queueDr
 		return st
 	}
 
-	// 判定压力等级：CPU / RSS / 队列接近满载 / 扫描耗时超预算。
+	// 判定压力等级：CPU / 有效内存 RSS / 队列接近满载 / 扫描耗时超预算。
 	queuePressure := queueCap > 0 && queueLen*4 >= queueCap*3
 	scanPressure := scanDur > rm.limits.NormalScanBudget*2
-	critical := rss >= rm.limits.CriticalRSSBytes || cpu >= rm.limits.CriticalCPUPercent || (queueCap > 0 && queueLen >= queueCap)
-	pressure := rss >= rm.limits.PressureRSSBytes || cpu >= rm.limits.PressureCPUPercent || queuePressure || scanPressure
+	critical := rss >= criticalRSS || cpu >= rm.limits.CriticalCPUPercent || (queueCap > 0 && queueLen >= queueCap)
+	pressure := rss >= pressureRSS || cpu >= rm.limits.PressureCPUPercent || queuePressure || scanPressure
 
 	prev := rm.mode
 	switch {
@@ -189,7 +251,8 @@ func (rm *ResourceManager) Sample(now time.Time, queueLen, queueCap int, queueDr
 
 func (rm *ResourceManager) degradeReason(rss int64, cpu float64, queueLen, queueCap int, scanDur time.Duration) string {
 	var parts []string
-	if rss >= rm.limits.PressureRSSBytes {
+	pressureRSS, _, _ := rm.effectiveRSSLimits()
+	if rss >= pressureRSS {
 		parts = append(parts, "Agent RSS 超限")
 	}
 	if cpu >= rm.limits.PressureCPUPercent {
@@ -246,6 +309,59 @@ func (rm *ResourceManager) ScanBudget() *behavior.ScanBudget {
 	return behavior.NewScanBudget(rm.limits.PressureScanBudget, behavior.DefaultMaxProcs/2)
 }
 
+// DeepMaxProcs 返回当前模式每轮允许的服务进程深检上限。
+func (rm *ResourceManager) DeepMaxProcs() int {
+	if rm == nil {
+		return behavior.DefaultProcStateOptions().MaxProcs
+	}
+	rm.mu.Lock()
+	defer rm.mu.Unlock()
+	if rm.mode == ModeNormal {
+		return rm.limits.NormalDeepProcs
+	}
+	return rm.limits.PressureDeepProcs
+}
+
+// effectiveRSSLimits 结合配置 RSS 阈值、max_memory_mb、max_memory_percent 与主机可用内存，
+// 返回更严格的压力/严重阈值及有效内存上限。调用方需持有 rm.mu。
+func (rm *ResourceManager) effectiveRSSLimits() (pressureRSS, criticalRSS, effectiveMax int64) {
+	pressureRSS = rm.limits.PressureRSSBytes
+	criticalRSS = rm.limits.CriticalRSSBytes
+	effectiveMax = criticalRSS
+	if effectiveMax <= 0 {
+		effectiveMax = 128 << 20
+	}
+	total, avail := readHostMemory(rm.root)
+	if total > 0 && rm.limits.MaxMemoryPercent > 0 {
+		pct := int64(float64(total) * rm.limits.MaxMemoryPercent / 100.0)
+		if pct > 0 && pct < effectiveMax {
+			effectiveMax = pct
+		}
+	}
+	if rm.limits.MaxMemoryMB > 0 {
+		abs := int64(rm.limits.MaxMemoryMB) << 20
+		if abs < effectiveMax {
+			effectiveMax = abs
+		}
+	}
+	if avail > 0 {
+		// 可用内存保护：Agent 内存上限不超过当前可用内存的 1/4。
+		availCap := avail / 4
+		if availCap > 0 && availCap < effectiveMax {
+			effectiveMax = availCap
+		}
+	}
+	criticalRSS = effectiveMax
+	pressureRSS = effectiveMax * 6 / 10
+	if pressureRSS < 1<<20 {
+		pressureRSS = 1 << 20
+	}
+	if criticalRSS <= pressureRSS {
+		criticalRSS = pressureRSS + (1 << 20)
+	}
+	return pressureRSS, criticalRSS, effectiveMax
+}
+
 // DegradedTotal / RecoveryTotal 返回累计降级与恢复次数。
 func (rm *ResourceManager) DegradedTotal() (degraded, recoveries int64) {
 	if rm == nil {
@@ -256,40 +372,79 @@ func (rm *ResourceManager) DegradedTotal() (degraded, recoveries int64) {
 	return rm.degraded, rm.recoveries
 }
 
-// sampleCPU 通过 /proc/self/stat 计算 Agent 自身单核 CPU 百分比（Linux 下有效）。
-func (rm *ResourceManager) sampleCPU(now time.Time) float64 {
+// sampleCPU 通过 /proc/self/stat 计算 Agent 自身用户态/系统态/合计单核 CPU 百分比（Linux 下有效）。
+func (rm *ResourceManager) sampleCPU(now time.Time) (total, user, system float64) {
 	if rm.root == nil || !rm.root.Exists("/proc/self/stat") {
-		return 0
+		return 0, 0, 0
 	}
 	st, err := rm.root.ReadString("/proc/self/stat")
 	if err != nil {
-		return 0
+		return 0, 0, 0
 	}
 	rb := strings.LastIndex(st, ")")
 	if rb < 0 {
-		return 0
+		return 0, 0, 0
 	}
 	fields := strings.Fields(st[rb+1:])
 	if len(fields) < 13 {
-		return 0
+		return 0, 0, 0
 	}
 	utime, e1 := strconv.ParseUint(fields[11], 10, 64)
 	stime, e2 := strconv.ParseUint(fields[12], 10, 64)
 	if e1 != nil || e2 != nil {
-		return 0
+		return 0, 0, 0
 	}
 	cur := utime + stime
-	defer func() { rm.prevCPU, rm.prevAt = cur, now }()
+	defer func() {
+		rm.prevCPU, rm.prevUser, rm.prevSystem, rm.prevAt = cur, utime, stime, now
+	}()
 	if rm.prevAt.IsZero() || now.Sub(rm.prevAt) <= 0 {
-		return 0
+		return 0, 0, 0
 	}
 	// Linux USER_HZ 常量为 100 ticks/s。
 	elapsed := now.Sub(rm.prevAt).Seconds()
-	pct := float64(cur-rm.prevCPU) / 100.0 / elapsed * 100.0
-	if pct < 0 {
-		return 0
+	toPct := func(delta uint64) float64 {
+		p := float64(delta) / 100.0 / elapsed * 100.0
+		if p < 0 {
+			return 0
+		}
+		return p
 	}
-	return pct
+	u := toPct(utime - rm.prevUser)
+	s := toPct(stime - rm.prevSystem)
+	return toPct(cur - rm.prevCPU), u, s
+}
+
+// readHostMemory 读取 /proc/meminfo 的 MemTotal / MemAvailable（字节）。
+func readHostMemory(root *fsutil.Root) (total, avail int64) {
+	if root == nil || !root.Exists("/proc/meminfo") {
+		return 0, 0
+	}
+	lines, err := root.ReadLines("/proc/meminfo")
+	if err != nil {
+		return 0, 0
+	}
+	for _, l := range lines {
+		fs := strings.Fields(l)
+		if len(fs) < 2 {
+			continue
+		}
+		kb, err := strconv.ParseInt(fs[1], 10, 64)
+		if err != nil {
+			continue
+		}
+		switch strings.TrimSuffix(fs[0], ":") {
+		case "MemTotal":
+			total = kb * 1024
+		case "MemAvailable":
+			avail = kb * 1024
+		case "MemFree":
+			if avail == 0 {
+				avail = kb * 1024
+			}
+		}
+	}
+	return total, avail
 }
 
 // EvaluateCollectHealth 汇总采集可信度分级：
@@ -352,6 +507,9 @@ func EvaluateCollectHealth(cs *model.CollectStatus, perf *model.PerfStatus, scan
 		}
 		if perf.SpoolDropped > 0 {
 			reasons = append(reasons, "本地 spool 容量保护已淘汰/拒绝事件")
+		}
+		if perf.WALPersistFailed > 0 || perf.HighEventLost > 0 {
+			reasons = append(reasons, "高危事件 WAL 持久化失败（未提交对应 audit 游标，需人工核查）")
 		}
 	}
 	for _, src := range []struct {

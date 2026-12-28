@@ -73,7 +73,7 @@ func TestProcStateTwoPhaseHighPIDNotStarved(t *testing.T) {
 	}
 	makeServiceProc(t, dir, 9999, "mysqld", "")
 	root := fsutil.NewRoot(dir)
-	res := collectProcStates(root, time.Now(), NewScanBudget(time.Second, 3), 0)
+	res := collectProcStates(root, time.Now(), NewScanBudget(time.Second, 3), 0, DefaultProcStateOptions(), nil)
 	if res.Scanned != 1 || !res.Complete {
 		t.Fatalf("两阶段扫描应识别并深检高 PID 服务进程: %+v", res)
 	}
