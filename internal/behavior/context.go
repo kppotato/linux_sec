@@ -26,7 +26,7 @@ func attachContext(ev *model.BehaviorEvent, hostID string, p *Proc) {
 	ev.Target = Redact(ev.Target)
 	ev.Chain = RedactChain(ev.Chain)
 	if p != nil {
-		key := model.ProcessKey{HostID: hostID, PID: p.PID, StartTime: p.StartTime}
+		key := model.ProcessKey{HostID: hostID, PID: p.PID, StartTime: p.StartTime, Incomplete: p.IdentityIncomplete}
 		ev.Proc = &key
 		if ev.Comm == "" {
 			ev.Comm = p.Comm

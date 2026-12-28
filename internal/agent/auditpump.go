@@ -134,6 +134,8 @@ func (p *auditPump) enqueueLocked(events []model.BehaviorEvent) {
 }
 
 func (p *auditPump) evaluate(execs []model.ExecEvent, files []model.FileEvent, nets []model.NetEvent, deep bool) []model.BehaviorEvent {
+	// 补齐 audit 事件的 ProcessKey（HostID + PID + StartTime），与 /proc 快照身份保持一致。
+	behavior.EnrichProcessKeys(p.root, p.hostID, execs, files, nets)
 	var out []model.BehaviorEvent
 	for i := range execs {
 		execs[i].Container = containers.ResolveContainer(p.root, execs[i].Proc.PID)

@@ -128,6 +128,49 @@ func TestResourceManagerQueuePressureAndPerfJSON(t *testing.T) {
 	}
 }
 
+func TestEvaluateCollectHealth(t *testing.T) {
+	base := func() model.CollectStatus {
+		return model.CollectStatus{
+			ProcessSource: model.SourceStatus{State: "ok"},
+			FileSource:    model.SourceStatus{State: "ok"},
+			NetworkSource: model.SourceStatus{State: "ok"},
+			AuditSource:   model.SourceStatus{State: "ok"},
+		}
+	}
+	cs := base()
+	health, reasons := EvaluateCollectHealth(&cs, nil, false, false)
+	if health != model.HealthHealthy || len(reasons) != 0 {
+		t.Fatalf("健康采集应为 healthy: %s %v", health, reasons)
+	}
+	cs = base()
+	cs.AuditSource = model.SourceStatus{State: "partial", Reason: "未知 syscall"}
+	health, reasons = EvaluateCollectHealth(&cs, nil, true, true)
+	if health != model.HealthPartial || len(reasons) < 3 || cs.DegradedNow() {
+		t.Fatalf("局部不支持/预算截断应为 partial 且不误判核心降级: %s %v", health, reasons)
+	}
+	cs = base()
+	perf := &model.PerfStatus{Mode: string(ModePressure), DegradeReason: "RSS 超限"}
+	health, _ = EvaluateCollectHealth(&cs, perf, false, false)
+	if health != model.HealthDegraded {
+		t.Fatalf("压力模式应为 degraded: %s", health)
+	}
+	cs = base()
+	perf = &model.PerfStatus{Mode: string(ModeCritical), DegradeReason: "暂停深检"}
+	health, _ = EvaluateCollectHealth(&cs, perf, false, false)
+	if health != model.HealthOverloaded || !cs.DegradedNow() {
+		t.Fatalf("严重压力应为 overloaded 且判定采集不完整: %s", health)
+	}
+	cs = base()
+	cs.ProcessSource = model.SourceStatus{State: "unavailable", Reason: "/proc 不可读"}
+	health, _ = EvaluateCollectHealth(&cs, nil, false, false)
+	if health != model.HealthUnavailable || !cs.DegradedNow() {
+		t.Fatalf("核心源不可用应为 unavailable: %s", health)
+	}
+	if n := setAgentLowPriority(); n < 0 {
+		t.Fatalf("低优先级设置返回值不应为负: %d", n)
+	}
+}
+
 func TestResourceManagerDisabled(t *testing.T) {
 	dir := t.TempDir()
 	writeFakeSelfProc(t, dir, 99999, 100, 50)

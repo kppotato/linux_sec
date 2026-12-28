@@ -334,6 +334,9 @@ function hostCard(h){
     <div class="badges">
       ${h.compromised?`<span class="badge danger">疑似被控制</span>`:""}
       ${h.collect_degraded?`<span class="badge danger">监测降级</span>`:""}
+      ${(()=>{const cs=h.collect_status; if(!cs||!cs.health||cs.health==="healthy") return "";
+        const labels={partial:"部分采集",degraded:"监测降级",overloaded:"资源过载",unavailable:"采集不可用"};
+        return `<span class="badge ${cs.health==="partial"?"warnb":"danger"}" title="${esc((cs.health_reasons||[]).join("；"))}">${labels[cs.health]||esc(cs.health)}</span>`;})()}
       ${h.active_incidents?`<span class="badge warnb">入侵节点 ${h.active_incidents}</span>`:""}
       ${h.active_anomalies?`<span class="badge warnb">活动异常 ${h.active_anomalies}</span>`:""}
       ${(()=>{const p=h.collect_status?.perf; if(!p) return ""; const mode=p.mode==="normal"?"正常":p.mode==="pressure"?"资源压力":"严重压力";

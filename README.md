@@ -64,6 +64,8 @@ Linux 主机安全巡检平台：**Agent（虚机 / 容器 / 数据库服务器�
   - 服务进程自身监测：Java/V8/PHP 等 JIT 运行时的匿名可执行映射不误报 `BEH-024`（memfd 特征仍告警）；首次观察即对可疑 `.so`/插件、写模式敏感文件、非 JIT 匿名可执行映射告警，避免"先注入后启动 Agent"的盲区。
   - 入侵节点达上限只淘汰已关闭节点并归档到 `<state-dir>/incidents-archive.jsonl`；`open/ongoing/quiet/unknown` 活动节点绝不静默删除，超限通过 `collect_status.incident_overflow` 告警。
   - 网络事件支持 `connect`（出站）、`accept/accept4`（入站）、`bind`（监听），区分成功/失败，并通过 `/proc/<pid>/fd/<fd>` 反查 socket inode 识别 tcp/udp（`ResolveNetProto`）。
+  - 进程身份一致性：`ProcessKey` 支持 `Incomplete` 标记，audit 事件通过 `EnrichProcessKeys` 从 `/proc/<pid>/stat` 补齐 `StartTime`；进程已退出等无法确认 StartTime 时不参与按身份的跨源合并。`IncidentTracker.Feed` 按 `EventID` 与「完整 ProcessKey + 规则 + 2s 窗口」去重，auditd 与 `/proc` 快照重复上报只记一次信号，并优先保留 auditd 精确证据。
+  - 采集可信度分级：`collect_status.health` 区分 `healthy / partial / degraded / overloaded / unavailable` 并给出 `health_reasons`（未知 syscall、轮转缺口、队列丢弃、内核 audit lost、预算截断等），明确“没有发现异常 ≠ 没有攻击”。Linux 下启用 `--perf` 时 Agent 自动设置 `nice=10`，业务优先于监控进程。
 - **说明**：容器重启/重建/消失等生命周期事件、镜像/资产台账不在本链路范围内；本链路只关注"运行中环境出现异常行为并定位入侵节点"。
 
 ### 非侵入与性能保证

@@ -5,15 +5,22 @@ import "time"
 // ---------------- 身份与统一事件模型（v1.1） ----------------
 
 // ProcessKey 进程唯一身份：HostID + PID + StartTime，避免 PID 复用导致错误合并。
+// Incomplete=true 表示无法确认 StartTime（如进程已退出、audit 日志未含启动时间），
+// 此类身份绝不视为已确认的同一进程，也不参与按身份的跨源合并。
 type ProcessKey struct {
-	HostID    string `json:"host_id,omitempty"`
-	PID       int    `json:"pid"`
-	StartTime uint64 `json:"start_time,omitempty"`
+	HostID     string `json:"host_id,omitempty"`
+	PID        int    `json:"pid"`
+	StartTime  uint64 `json:"start_time,omitempty"`
+	Incomplete bool   `json:"incomplete,omitempty"`
 }
 
-// Key 返回可比较的字符串形式。
+// Key 返回可比较的字符串形式；不完整身份加 "?" 前缀，避免与已确认身份碰撞。
 func (k ProcessKey) Key() string {
-	return k.HostID + "|" + itoa(k.PID) + "|" + utoa(k.StartTime)
+	prefix := ""
+	if k.Incomplete {
+		prefix = "?"
+	}
+	return prefix + k.HostID + "|" + itoa(k.PID) + "|" + utoa(k.StartTime)
 }
 
 func itoa(n int) string {
@@ -165,7 +172,7 @@ type ProcState struct {
 
 // SourceStatus 单个采集源健康状态。
 type SourceStatus struct {
-	State     string    `json:"state"` // ok / degraded / unavailable / disabled
+	State     string    `json:"state"` // ok / partial / degraded / overloaded / unavailable / disabled
 	Reason    string    `json:"reason,omitempty"`
 	Events    int64     `json:"events,omitempty"`
 	LastEvent time.Time `json:"last_event,omitempty"`
@@ -178,6 +185,7 @@ type PerfStatus struct {
 	AgentCPUPercent     float64 `json:"agent_cpu_percent"`
 	AgentMemoryRSSBytes int64   `json:"agent_memory_rss_bytes"`
 	AgentGoroutines     int     `json:"agent_goroutines"`
+	AgentNice           int     `json:"agent_nice,omitempty"`
 	MaxWorkers          int     `json:"max_workers"`
 	QueueLength         int     `json:"event_queue_length"`
 	QueueCapacity       int     `json:"event_queue_capacity"`
@@ -191,6 +199,15 @@ type PerfStatus struct {
 	DegradeReason       string  `json:"degrade_reason,omitempty"`
 }
 
+// 采集可信度等级：没有发现异常，不代表没有异常，也可能是监控没有采集到。
+const (
+	HealthHealthy     = "healthy"     // 采集正常
+	HealthPartial     = "partial"     // 部分采集失败/不支持记录/预算截断，检测能力略降
+	HealthDegraded    = "degraded"    // 重要采集源不可用或资源压力降级
+	HealthOverloaded  = "overloaded"  // 预算持续耗尽或严重资源压力下暂停深检
+	HealthUnavailable = "unavailable" // 核心采集源完全不可用
+)
+
 // CollectStatus 统一采集健康状态（随心跳上报）。
 type CollectStatus struct {
 	ProcessSource    SourceStatus `json:"process_source"`
@@ -199,6 +216,8 @@ type CollectStatus struct {
 	AuditSource      SourceStatus `json:"audit_source"`
 	EBPFSource       SourceStatus `json:"ebpf_source"`
 	Degraded         bool         `json:"collect_degraded"`
+	Health           string       `json:"health,omitempty"`         // healthy / partial / degraded / overloaded / unavailable
+	HealthReasons    []string     `json:"health_reasons,omitempty"` // 具体降级/不可信原因
 	LostEvents       int64        `json:"lost_events"`
 	IncidentOverflow int          `json:"incident_overflow,omitempty"` // 超过本地节点上限的未关闭入侵节点数（不静默删除）
 	Perf             *PerfStatus  `json:"perf,omitempty"`              // Agent 自身性能与资源预算状态
@@ -207,8 +226,12 @@ type CollectStatus struct {
 
 // DegradedNow 判断当前是否处于"采集不完整、无法判断"状态。
 // 进程采集不可用属于核心降级；文件/网络源（auditd）不可用是能力缺口，单独展示，不阻断事件级判断。
+// partial（局部不支持/预算截断）保留原判定能力，不把节点误转 Unknown。
 func (c CollectStatus) DegradedNow() bool {
 	if c.Degraded {
+		return true
+	}
+	if c.Health == HealthOverloaded || c.Health == HealthUnavailable {
 		return true
 	}
 	return c.ProcessSource.State == "unavailable" || c.ProcessSource.State == "degraded"

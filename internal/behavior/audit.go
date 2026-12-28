@@ -355,8 +355,10 @@ func isHexString(s string) bool {
 	return true
 }
 
+// procKey 返回 audit 日志中的进程身份；audit 记录不含 StartTime，
+// 因此初始标记 Incomplete，需由 EnrichProcessKeys 从 /proc/<pid>/stat 补齐后才视为已确认身份。
 func (e *auditEntry) procKey() model.ProcessKey {
-	return model.ProcessKey{PID: e.pid}
+	return model.ProcessKey{PID: e.pid, Incomplete: true}
 }
 
 func (e *auditEntry) comm() string {
@@ -877,16 +879,17 @@ func EvaluateExecEvent(ev model.ExecEvent, root *fsutil.Root, hostID string) []m
 		return nil
 	}
 	p := Proc{
-		PID:       ev.Proc.PID,
-		PPID:      ev.PPID,
-		Comm:      ev.Comm,
-		Cmdline:   ev.Cmdline,
-		Exe:       ev.Exe,
-		Cwd:       ev.Cwd,
-		UID:       ev.UID,
-		EUID:      ev.EUID,
-		StartTime: ev.Proc.StartTime,
-		Container: ev.Container,
+		PID:                ev.Proc.PID,
+		PPID:               ev.PPID,
+		Comm:               ev.Comm,
+		Cmdline:            ev.Cmdline,
+		Exe:                ev.Exe,
+		Cwd:                ev.Cwd,
+		UID:                ev.UID,
+		EUID:               ev.EUID,
+		StartTime:          ev.Proc.StartTime,
+		IdentityIncomplete: ev.Proc.Incomplete,
+		Container:          ev.Container,
 	}
 	snap := &Snapshot{At: ev.Time, Procs: map[int]Proc{p.PID: p}}
 	if p.PPID > 0 && p.PPID != p.PID {

@@ -220,6 +220,7 @@ func Execute(args []string) int {
 	tracker.DedupWindow = dedupWindow
 
 	trigger := "startup"
+	var lastDeepSkipped int64
 	for {
 		// 先尝试补发历史失败上报（异常事件/全量报告/入侵节点），单轮限量避免积压恢复冲击。
 		if n := drainSpool(ctx, opt, scanCfg.Performance.MaxSpoolPerRound); n > 0 {
@@ -240,9 +241,13 @@ func Execute(args []string) int {
 			}
 			rep.Events = append(rep.Events, pump.Drain()...)
 			if evs, ok, reason := pump.Status(); ok {
-				status.AuditSource = model.SourceStatus{State: "ok", Events: evs, LastEvent: now, Reason: reason}
-				status.FileSource = model.SourceStatus{State: "ok", Events: evs, LastEvent: now, Reason: reason}
-				status.NetworkSource = model.SourceStatus{State: "ok", Events: evs, LastEvent: now, Reason: reason}
+				srcState := "ok"
+				if reason != "" {
+					srcState = "partial" // 存在未知 syscall/轮转缺口/队列丢弃，检测能力局部下降
+				}
+				status.AuditSource = model.SourceStatus{State: srcState, Events: evs, LastEvent: now, Reason: reason}
+				status.FileSource = model.SourceStatus{State: srcState, Events: evs, LastEvent: now, Reason: reason}
+				status.NetworkSource = model.SourceStatus{State: srcState, Events: evs, LastEvent: now, Reason: reason}
 			} else {
 				if reason == "" {
 					reason = "audit 采集异常"
@@ -259,15 +264,15 @@ func Execute(args []string) int {
 				root, agentID, now, rm.ScanBudget(), rm.AllowDeepScan())...)
 		}
 		// 采集自身性能指标并更新三态模式（带滞回）。
-		scanDur, scanCount, _ := eng.ScanStats()
+		scanDur, scanCount, scanTruncated := eng.ScanStats()
 		queueLen, queueCap, queueDropped, _ := pump.QueueStats()
 		auditLost := status.LostEvents
+		deepSkipped := procWatcher.Skipped()
 		perf := rm.Sample(now, queueLen, queueCap, queueDropped, 0, auditLost,
-			scanDur, scanCount, procWatcher.Skipped())
+			scanDur, scanCount, deepSkipped)
 		status.Perf = perf
-		if perf != nil && perf.Mode == string(ModeCritical) {
-			status.Degraded = true
-		}
+		EvaluateCollectHealth(&status, perf, scanTruncated, deepSkipped > lastDeepSkipped)
+		lastDeepSkipped = deepSkipped
 		rep.CollectStatus = &status
 		complete := !status.DegradedNow()
 

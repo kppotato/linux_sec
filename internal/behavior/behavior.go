@@ -44,6 +44,8 @@ type Proc struct {
 	UID       int
 	EUID      int
 	StartTime uint64 // /proc/<pid>/stat 第 22 字段，用于区分 PID 复用
+	// IdentityIncomplete 表示无法确认 StartTime（如 audit 事件中进程已退出），不参与按身份的跨源合并。
+	IdentityIncomplete bool
 	// Container 所属容器（宿主机上的容器进程才有值，由 Engine/快照补充解析）。
 	Container *model.ContainerRef
 }

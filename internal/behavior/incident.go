@@ -54,16 +54,31 @@ func (o IncidentOptions) withDefaults() IncidentOptions {
 	return o
 }
 
+// crossSourceWindow 同一进程（已确认 ProcessKey）与同一规则在 auditd 与 /proc 快照间
+// 视为同一次行为的时间窗口；过长会误合并同一进程的重复执行，过短则无法跨源去重。
+const crossSourceWindow = 2 * time.Second
+
+// seenSignal 跨源去重记录（保留原始 EventID 与采集来源，便于优先保留 auditd 证据）。
+type seenSignal struct {
+	at         time.Time
+	incidentID string
+	idx        int
+	eventID    string
+	source     string
+}
+
 // IncidentTracker 入侵节点聚合器 + 本地持久化状态机。
 type IncidentTracker struct {
-	mu       sync.Mutex
-	path     string
-	hostID   string
-	hostname string
-	opts     IncidentOptions
-	nodes    map[string]*model.IntrusionNode
-	lastSeen map[string]time.Time // eventFP -> 上次发生时间（去重窗口）
-	dirty    map[string]bool
+	mu           sync.Mutex
+	path         string
+	hostID       string
+	hostname     string
+	opts         IncidentOptions
+	nodes        map[string]*model.IntrusionNode
+	lastSeen     map[string]time.Time  // eventFP -> 上次发生时间（去重窗口）
+	seenEvents   map[string]seenSignal // EventID -> 已入库信号（精确去重）
+	seenIdentity map[string]seenSignal // rule|完整 ProcessKey -> 已入库信号（跨源时间窗口去重）
+	dirty        map[string]bool
 	// closed 记录服务端已人工关闭的 Incident（同步后不再被自动状态覆盖）。
 	closed map[string]bool
 }
@@ -71,17 +86,69 @@ type IncidentTracker struct {
 // NewIncidentTracker 创建/加载入侵节点跟踪器；path 为空表示仅内存。
 func NewIncidentTracker(path, hostID, hostname string, opts IncidentOptions) *IncidentTracker {
 	t := &IncidentTracker{
-		path:     path,
-		hostID:   hostID,
-		hostname: hostname,
-		opts:     opts.withDefaults(),
-		nodes:    map[string]*model.IntrusionNode{},
-		lastSeen: map[string]time.Time{},
-		dirty:    map[string]bool{},
-		closed:   map[string]bool{},
+		path:         path,
+		hostID:       hostID,
+		hostname:     hostname,
+		opts:         opts.withDefaults(),
+		nodes:        map[string]*model.IntrusionNode{},
+		lastSeen:     map[string]time.Time{},
+		seenEvents:   map[string]seenSignal{},
+		seenIdentity: map[string]seenSignal{},
+		dirty:        map[string]bool{},
+		closed:       map[string]bool{},
 	}
 	t.load()
 	return t
+}
+
+// pruneSeenLocked 清理过期的跨源去重索引并限制其容量，防止长期运行内存增长。
+func (t *IncidentTracker) pruneSeenLocked(now time.Time) {
+	const maxSeen = 8192
+	for k, v := range t.seenEvents {
+		if now.Sub(v.at) > t.opts.DedupWindow {
+			delete(t.seenEvents, k)
+		}
+	}
+	for k, v := range t.seenIdentity {
+		if now.Sub(v.at) > crossSourceWindow {
+			delete(t.seenIdentity, k)
+		}
+	}
+	for len(t.seenEvents) > maxSeen {
+		var oldest string
+		var at time.Time
+		for k, v := range t.seenEvents {
+			if oldest == "" || v.at.Before(at) {
+				oldest, at = k, v.at
+			}
+		}
+		delete(t.seenEvents, oldest)
+	}
+	for len(t.seenIdentity) > maxSeen {
+		var oldest string
+		var at time.Time
+		for k, v := range t.seenIdentity {
+			if oldest == "" || v.at.Before(at) {
+				oldest, at = k, v.at
+			}
+		}
+		delete(t.seenIdentity, oldest)
+	}
+}
+
+// preferAuditSignal 若同一 EventID / 进程事件先前由快照记录、现在由 auditd 精确捕获，
+// 则用 auditd 版本替换信号，保留原始 EventID 与更精确的采集来源，避免证据降级。
+func (t *IncidentTracker) preferAuditSignal(s seenSignal, ev model.BehaviorEvent) bool {
+	if ev.Source != "auditd" || s.source == "auditd" {
+		return false
+	}
+	node, ok := t.nodes[s.incidentID]
+	if !ok || s.idx >= len(node.Signals) || node.Signals[s.idx].EventID != s.eventID {
+		return false
+	}
+	node.Signals[s.idx] = ev
+	t.dirty[s.incidentID] = true
+	return true
 }
 
 // IncidentID 生成一次具体入侵的 ID（基于关联键 + 入口事件，一次攻击一个 ID）。
@@ -119,6 +186,7 @@ func (t *IncidentTracker) Feed(events []model.BehaviorEvent, now time.Time, comp
 		t.dirty = map[string]bool{}
 	}
 
+	t.pruneSeenLocked(now)
 	touched := map[string]bool{}
 	for i := range events {
 		ev := events[i]
@@ -131,6 +199,24 @@ func (t *IncidentTracker) Feed(events []model.BehaviorEvent, now time.Time, comp
 		ev.Detail = Redact(ev.Detail)
 		ev.Target = Redact(ev.Target)
 		ev.Chain = RedactChain(ev.Chain)
+
+		// 1) 精确 EventID 去重：auditd 与 /proc 快照重复上报同一事件时只保留一次信号，
+		//    若先前由快照记录、现在由 auditd 捕获，则替换为 auditd 证据。
+		if prev, ok := t.seenEvents[ev.EventID]; ok && now.Sub(prev.at) <= t.opts.DedupWindow {
+			t.preferAuditSignal(prev, ev)
+			continue
+		}
+		// 2) 跨源身份去重：仅当 ProcessKey 完整（HostID+PID+StartTime 已确认）时，
+		//    同一进程同一规则在 2s 内视为同一次行为；不完整身份不做身份合并。
+		key := derefProc(ev.Proc)
+		identityKey := ""
+		if !key.Incomplete && key.PID > 0 && key.StartTime > 0 {
+			identityKey = ev.Rule + "|" + key.Key()
+			if prev, ok := t.seenIdentity[identityKey]; ok && now.Sub(prev.at) <= crossSourceWindow {
+				t.preferAuditSignal(prev, ev)
+				continue
+			}
+		}
 
 		fp := EventFingerprint(ev)
 		corr := correlationOf(t.hostID, ev)
@@ -149,6 +235,18 @@ func (t *IncidentTracker) Feed(events []model.BehaviorEvent, now time.Time, comp
 				setState(node, model.StateOngoing, "", now)
 			}
 			node.DataComplete = complete
+		}
+		// 记录跨源去重索引（指向刚入库的信号，保留原始 EventID 与采集来源）。
+		rec := seenSignal{
+			at:         now,
+			incidentID: node.IncidentID,
+			idx:        len(node.Signals) - 1,
+			eventID:    ev.EventID,
+			source:     ev.Source,
+		}
+		t.seenEvents[ev.EventID] = rec
+		if identityKey != "" {
+			t.seenIdentity[identityKey] = rec
 		}
 		// 每次发生都计数并保留 EventID/时间/证据，不做丢弃。
 		node.Count++

@@ -70,18 +70,25 @@ type ResourceManager struct {
 	degraded   int64
 	recoveries int64
 	enabled    bool
+	nice       int
 }
 
 // NewResourceManager 创建资源管理器。enabled=false 时始终处于 NORMAL 且只做只读指标采集。
+// 在 Linux 实时根模式下启用低调度优先级（nice=10），业务优先于监控进程。
 func NewResourceManager(root *fsutil.Root, limits ResourceLimits, enabled bool) *ResourceManager {
 	if limits.PressureRSSBytes <= 0 {
 		limits = DefaultResourceLimits()
+	}
+	nice := 0
+	if enabled && root != nil && root.IsLive() {
+		nice = setAgentLowPriority()
 	}
 	return &ResourceManager{
 		root:    root,
 		limits:  limits,
 		mode:    ModeNormal,
 		enabled: enabled,
+		nice:    nice,
 	}
 }
 
@@ -108,6 +115,7 @@ func (rm *ResourceManager) Sample(now time.Time, queueLen, queueCap int, queueDr
 		AgentCPUPercent:     cpu,
 		AgentMemoryRSSBytes: rss,
 		AgentGoroutines:     runtime.NumGoroutine(),
+		AgentNice:           rm.nice,
 		MaxWorkers:          rm.limits.MaxWorkers,
 		QueueLength:         queueLen,
 		QueueCapacity:       queueCap,
@@ -281,6 +289,90 @@ func (rm *ResourceManager) sampleCPU(now time.Time) float64 {
 		return 0
 	}
 	return pct
+}
+
+// EvaluateCollectHealth 汇总采集可信度分级：
+// healthy / partial / degraded / overloaded / unavailable。
+// 原则：没有发现异常，不代表没有异常，也可能是监控没有采集到。
+func EvaluateCollectHealth(cs *model.CollectStatus, perf *model.PerfStatus, scanTruncated, deepSkippedThisRound bool) (string, []string) {
+	if cs == nil {
+		return model.HealthUnavailable, []string{"采集状态缺失"}
+	}
+	finish := func(health string, reasons []string) (string, []string) {
+		cs.Health = health
+		cs.HealthReasons = reasons
+		return health, reasons
+	}
+	var reasons []string
+	for _, src := range []struct {
+		name string
+		st   model.SourceStatus
+	}{
+		{"进程采集", cs.ProcessSource},
+		{"文件采集", cs.FileSource},
+		{"网络采集", cs.NetworkSource},
+		{"audit 采集", cs.AuditSource},
+	} {
+		if src.st.State == "unavailable" {
+			reasons = append(reasons, src.name+"不可用"+reasonSuffix(src.st.Reason))
+		}
+	}
+	if cs.ProcessSource.State == "unavailable" {
+		return finish(model.HealthUnavailable, reasons)
+	}
+	if perf != nil && perf.Mode == string(ModeCritical) {
+		reasons = append(reasons, "严重资源压力：已暂停非关键深度检查，仅保留核心事件采集")
+		return finish(model.HealthOverloaded, reasons)
+	}
+	if cs.Degraded || cs.ProcessSource.State == "degraded" || (perf != nil && perf.Mode == string(ModePressure)) {
+		if perf != nil && perf.DegradeReason != "" {
+			reasons = append(reasons, perf.DegradeReason)
+		}
+		if len(reasons) == 0 {
+			reasons = append(reasons, "重要采集源降级")
+		}
+		return finish(model.HealthDegraded, reasons)
+	}
+	if scanTruncated {
+		reasons = append(reasons, "本轮 /proc 扫描触达时间/条目预算，部分进程未纳入本轮快照")
+	}
+	if deepSkippedThisRound {
+		reasons = append(reasons, "本轮跳过服务进程 maps/fd 深度检查")
+	}
+	if cs.LostEvents > 0 {
+		reasons = append(reasons, "audit 日志轮转存在缺口")
+	}
+	if perf != nil {
+		if perf.QueueDropped > 0 {
+			reasons = append(reasons, "Agent 有界队列丢弃普通事件（高危事件优先保留）")
+		}
+		if perf.AuditLost > 0 {
+			reasons = append(reasons, "Linux 内核 audit 事件丢失")
+		}
+	}
+	for _, src := range []struct {
+		name string
+		st   model.SourceStatus
+	}{
+		{"文件采集", cs.FileSource},
+		{"网络采集", cs.NetworkSource},
+		{"audit 采集", cs.AuditSource},
+	} {
+		if src.st.State == "partial" {
+			reasons = append(reasons, src.name+"部分不可用"+reasonSuffix(src.st.Reason))
+		}
+	}
+	if len(reasons) > 0 {
+		return finish(model.HealthPartial, reasons)
+	}
+	return finish(model.HealthHealthy, nil)
+}
+
+func reasonSuffix(reason string) string {
+	if reason == "" {
+		return ""
+	}
+	return "：" + reason
 }
 
 // readSelfRSS 读取 /proc/self/status 的 VmRSS（字节）；非 Linux 或不可读返回 0。
