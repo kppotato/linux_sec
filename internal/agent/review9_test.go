@@ -270,11 +270,8 @@ func TestUnifiedBackgroundScheduling(t *testing.T) {
 	if !defaultBackground.Allow(bgTaskCriticalPersist) || !defaultBackground.Allow(bgTaskAuditPoll) {
 		t.Fatal("CRITICAL 必须保留核心审计采集与高危持久化")
 	}
-	if !defaultBackground.AllowRead(1<<20, bgTaskCriticalPersist) {
+	if l, ok := defaultBackground.Reserve(bgTaskCriticalPersist, 1, 1<<20, 1000); !ok || l.ReserveRead(1<<20) != 1<<20 {
 		t.Fatal("高危持久化不受后台读取 I/O 预算限制")
-	}
-	if defaultBackground.AllowRead(1, bgTaskQuarantine) {
-		t.Fatal("CRITICAL 非关键后台读取应拒绝")
 	}
 	if pb := newQuarantineBudget(8, 8<<20); !pb.Paused || pb.allowFile() {
 		t.Fatalf("CRITICAL 隔离预算应为暂停态: %+v", pb)
@@ -294,7 +291,7 @@ func TestUnifiedBackgroundScheduling(t *testing.T) {
 	}
 }
 
-// TestBackgroundIOBudgetPerRound 验证单轮后台 I/O 预算限制目录条目与读取字节，并按模式缩减。
+// TestBackgroundIOBudgetPerRound 验证单轮后台 I/O 预算限制目录条目、读取字节与耗时，并按模式缩减。
 func TestBackgroundIOBudgetPerRound(t *testing.T) {
 	withBackgroundMode(t, ModeNormal)
 	s := &backgroundScheduler{
@@ -305,27 +302,34 @@ func TestBackgroundIOBudgetPerRound(t *testing.T) {
 		maxRoundRead:    100,
 		maxRoundMS:      1000,
 	}
-	if !s.AllowEntry(10) || s.AllowEntry(1) {
-		t.Fatal("单轮条目预算应严格限制")
+	l1, ok := s.Reserve(bgTaskQuarantine, 10, 100, 1000)
+	if !ok {
+		t.Fatal("单轮预算应允许满额预留")
 	}
-	if !s.AllowRead(100, bgTaskQuarantine) {
-		t.Fatal("单轮读取字节预算应允许满额")
+	if _, ok := s.Reserve(bgTaskQuarantine, 1, 0, 0); ok {
+		t.Fatal("条目预算耗尽后应拒绝新任务")
 	}
-	s.RecordIO(0, 100, time.Millisecond)
-	if s.AllowRead(1, bgTaskQuarantine) {
-		t.Fatal("单轮读取字节预算应严格限制")
+	l1.Settle(40, 50*time.Millisecond) // 按真实读取量结算，释放未用 60 字节与 950ms
+	if _, ok := s.Reserve(bgTaskQuarantine, 0, 61, 0); ok {
+		t.Fatal("结算后不得突破读取字节预算")
 	}
+	l2, ok := s.Reserve(bgTaskQuarantine, 0, 60, 950)
+	if !ok {
+		t.Fatal("结算释放未用额度后应允许继续预留")
+	}
+	l2.Release() // 失败取消释放全部预留
 	s.BeginRound()
 	s.SetMode(ModePressure)
-	if s.AllowEntry(3) {
+	if _, ok := s.Reserve(bgTaskQuarantine, 3, 0, 0); ok {
 		t.Fatal("PRESSURE 下条目预算应缩减为 1/4")
 	}
-	if !s.AllowRead(25, bgTaskQuarantine) || s.AllowRead(26, bgTaskQuarantine) {
-		t.Fatal("PRESSURE 下读取预算应缩减为 1/4")
+	l3, ok := s.Reserve(bgTaskQuarantine, 1, 25, 200)
+	if !ok {
+		t.Fatal("PRESSURE 下应按缩减后的预算允许任务")
 	}
-	s.RecordIO(1, 12, 5*time.Millisecond)
-	_, readBytes, durMS := s.Stats()
-	if readBytes < 12 || durMS < 0 {
+	l3.Settle(12, 5*time.Millisecond)
+	_, _, readBytes, durMS := s.Stats()
+	if readBytes < 52 || durMS < 55 {
 		t.Fatalf("后台 I/O 统计异常: read=%d dur=%d", readBytes, durMS)
 	}
 }

@@ -432,7 +432,7 @@ function renderDetail(){
       <div><div class="k">最近 maps / FD 深检</div><div class="v">${ah.last_maps_check_at?ago(ah.last_maps_check_at):"-"} / ${ah.last_fd_check_at?ago(ah.last_fd_check_at):"-"}</div></div>
       <div><div class="k">资源降级持续</div><div class="v">${ah.degraded_duration_sec?ah.degraded_duration_sec+"s":"无"}</div></div>
       ${(()=>{const p=cs.perf; if(!p||!p.background_deferred_tasks_total&&!p.background_read_bytes_total) return "";
-        return `<div><div class="k">后台任务延迟 / 读取 / 耗时</div><div class="v">${p.background_deferred_tasks_total||0} 次 / ${Math.round((p.background_read_bytes_total||0)/1024)}KB / ${p.background_duration_ms_total||0}ms</div></div>`;})()}
+        return `<div><div class="k">后台任务延迟 / 超时 / 读取 / 耗时</div><div class="v">${p.background_deferred_tasks_total||0} / ${p.background_timeout_tasks_total||0} 次 / ${Math.round((p.background_read_bytes_total||0)/1024)}KB / ${p.background_duration_ms_total||0}ms</div></div>`;})()}
       <div><div class="k">本地清理状态</div><div class="v">${ah.delivery_cleanup_uncertain?"不确定（删除后目录同步失败，可能重复上报）":"正常"}${ah.last_cleanup_sync_success_at?` · 最近成功 ${ago(ah.last_cleanup_sync_success_at)}`:""}${ah.delivery_cleanup_uncertain&&ah.last_cleanup_sync_failed_at?` · 最近失败 ${ago(ah.last_cleanup_sync_failed_at)}`:""}</div></div>
     </div>
     ${(cs.health_reasons||[]).length?`<div class="reasons" style="margin-top:10px">${cs.health_reasons.map(esc).join("；")}</div>`:""}

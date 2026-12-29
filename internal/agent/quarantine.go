@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -115,18 +116,63 @@ func quarantineMoveErrorBreakdown() map[string]int64 {
 	return out
 }
 
+const (
+	quarantineCooldownMaxEntries    = 256
+	quarantineCooldownSweepInterval = 5 * time.Minute
+)
+
+var quarantineCooldownLastSweep time.Time
+
+// sweepQuarantineCooldownLocked 清理过期文件系统冷却项，并限制缓存数量，避免长期运行
+// 遇到大量挂载点/文件系统时无限增长。调用方需持有 quarantineCooldownMu。
+func sweepQuarantineCooldownLocked(now time.Time) {
+	for k, until := range quarantineCooldown {
+		if !now.Before(until) {
+			delete(quarantineCooldown, k)
+		}
+	}
+	if quarantineCooldownLastSweep.IsZero() || now.Sub(quarantineCooldownLastSweep) >= quarantineCooldownSweepInterval {
+		quarantineCooldownLastSweep = now
+	}
+	// 即使仍有活跃条目也限制上限：淘汰最早到期的文件系统（对应错误冷却最短），
+	// 其余文件系统的冷却与隔离行为不受影响。
+	for len(quarantineCooldown) > quarantineCooldownMaxEntries {
+		var oldestKey string
+		var oldestUntil time.Time
+		for k, until := range quarantineCooldown {
+			if oldestKey == "" || until.Before(oldestUntil) {
+				oldestKey, oldestUntil = k, until
+			}
+		}
+		delete(quarantineCooldown, oldestKey)
+	}
+}
+
+// QuarantineCooldownFSCount 返回当前处于冷却中的文件系统数量（含过期项清理）。
+func QuarantineCooldownFSCount() int {
+	quarantineCooldownMu.Lock()
+	sweepQuarantineCooldownLocked(time.Now())
+	n := len(quarantineCooldown)
+	quarantineCooldownMu.Unlock()
+	return n
+}
+
 func quarantineCooldownActive(dir string) bool {
 	key := fsKeyFn(dir)
+	now := time.Now()
 	quarantineCooldownMu.Lock()
+	sweepQuarantineCooldownLocked(now)
 	until, ok := quarantineCooldown[key]
 	quarantineCooldownMu.Unlock()
-	return ok && time.Now().Before(until)
+	return ok && now.Before(until)
 }
 
 func markQuarantineMoveError(dir, kind string) {
 	key := fsKeyFn(dir)
+	now := time.Now()
 	quarantineCooldownMu.Lock()
-	quarantineCooldown[key] = time.Now().Add(moveErrCooldown(kind))
+	sweepQuarantineCooldownLocked(now)
+	quarantineCooldown[key] = now.Add(moveErrCooldown(kind))
 	quarantineCooldownMu.Unlock()
 	if kind == moveErrUnsupported {
 		atomic.AddInt64(&quarantineUnsupportedCount, 1)
@@ -141,6 +187,7 @@ func markQuarantineMoveError(dir, kind string) {
 func resetQuarantineCooldowns() {
 	quarantineCooldownMu.Lock()
 	quarantineCooldown = map[string]time.Time{}
+	quarantineCooldownLastSweep = time.Time{}
 	quarantineCooldownMu.Unlock()
 }
 
@@ -235,7 +282,8 @@ type quarantineMeta struct {
 	QuarantinedAs    string    `json:"quarantined_as"`
 	Size             int64     `json:"size"`
 	SHA256           string    `json:"sha256,omitempty"`
-	SHA256Incomplete bool      `json:"sha256_incomplete,omitempty"` // 超过单次哈希上限/非普通文件/预算耗尽
+	SHA256Incomplete bool      `json:"sha256_incomplete,omitempty"` // 超过单次哈希上限/非普通文件/预算耗尽/读取失败
+	SHA256Reason     string    `json:"sha256_reason,omitempty"`     // 不完整原因：not_regular/file_replaced/permission/read_error/budget_exhausted/size_limit_exceeded
 	SHA256Bytes      int64     `json:"sha256_bytes,omitempty"`      // 有效哈希字节数（参与完整 SHA256 的字节；不完整时为 0）
 	SHA256ReadBytes  int64     `json:"sha256_read_bytes,omitempty"` // 实际读取字节数（用于核对哈希读取预算）
 	SHA256DurationMS int64     `json:"sha256_duration_ms,omitempty"`
@@ -258,14 +306,44 @@ type QuarantineResult struct {
 	Err           error
 }
 
+// 哈希不完整原因分类（写入隔离元数据 sha256_reason，便于区分"被替换/权限/读取错误/预算不足"）。
+const (
+	hashReasonNotRegular = "not_regular"
+	hashReasonReplaced   = "file_replaced"
+	hashReasonPermission = "permission"
+	hashReasonReadError  = "read_error"
+	hashReasonBudget     = "budget_exhausted"
+	hashReasonSizeLimit  = "size_limit_exceeded"
+)
+
+// classifyHashFailure 将哈希失败错误分类为可上报的原因标签。
+func classifyHashFailure(err error) string {
+	if err == nil {
+		return ""
+	}
+	if os.IsPermission(err) {
+		return hashReasonPermission
+	}
+	if os.IsNotExist(err) || errors.Is(err, errNoAtomicMoveUnsupported) ||
+		strings.Contains(err.Error(), "reparse point") || strings.Contains(err.Error(), "符号链接") {
+		return hashReasonReplaced
+	}
+	return hashReasonReadError
+}
+
 // hashFileLimited 流式计算文件 SHA256，最多读取 maxBytes 字节（不再多读 1 字节，避免预算偏差）：
 //   - 通过 O_NOFOLLOW+O_NONBLOCK（Unix）/ OPEN_REPARSE_POINT（Windows）打开并校验 fstat 为普通文件；
 //   - 依据 fstat 的文件大小判断是否超过 maxBytes，超过时只读取 maxBytes 字节并标记 incomplete；
+//   - 任何打开/Stat/读取失败均返回 incomplete=true、hash=""、validBytes=0，避免元数据误标为完整；
 //   - 返回实际读取字节数 readBytes 与有效哈希字节数 validBytes（不完整时有效哈希为 0）。
+//
+// openNoFollowFn 安全打开文件实现（测试可注入"打开失败/文件被替换"故障）。
+var openNoFollowFn = openNoFollow
+
 func hashFileLimited(path string, maxBytes int64) (hash string, readBytes int64, validBytes int64, incomplete bool, err error) {
-	f, err := openNoFollow(path)
+	f, err := openNoFollowFn(path)
 	if err != nil {
-		return "", 0, 0, false, err
+		return "", 0, 0, true, err
 	}
 	defer func() {
 		if cerr := f.Close(); cerr != nil && err == nil {
@@ -274,7 +352,7 @@ func hashFileLimited(path string, maxBytes int64) (hash string, readBytes int64,
 	}()
 	fi, serr := f.Stat()
 	if serr != nil {
-		return "", 0, 0, false, serr
+		return "", 0, 0, true, serr
 	}
 	if !fi.Mode().IsRegular() {
 		// 非普通文件（符号链接/设备/FIFO 等，或 Lstat 后被并发替换）：不读取内容，标记不完整。
@@ -294,7 +372,7 @@ func hashFileLimited(path string, maxBytes int64) (hash string, readBytes int64,
 	n, err := io.Copy(h, io.LimitReader(f, maxBytes))
 	readBytes = n
 	if err != nil {
-		return "", readBytes, 0, false, err
+		return "", readBytes, 0, true, err
 	}
 	if incomplete {
 		return "", readBytes, 0, true, nil
@@ -384,23 +462,21 @@ func quarantineFile(source, srcPath, qdir, reason string, syncFn func(string) er
 }
 
 // quarantineFileLimit 同 quarantineFile，但允许调用方限制本次哈希读取的最大字节数（如每轮哈希预算）。
+// 关键原则：**文件隔离优先于哈希取证**——先完成原子 no-replace 移动，再按剩余后台读取预算
+// 决定哈希长度；哈希预算不足时缩短或跳过 SHA256 并标记 sha256_incomplete，绝不因此放弃隔离。
 func quarantineFileLimit(source, srcPath, qdir, reason string, syncFn func(string) error, maxHash int64) QuarantineResult {
 	if syncFn == nil {
 		syncFn = syncDirFn
 	}
-	// 统一后台调度：CRITICAL 暂停非紧急隔离（原文件保留索引，恢复后继续）；
-	// PRESSURE 下受每轮目录条目、读取字节与耗时预算约束。
-	if !defaultBackground.Allow(bgTaskQuarantine) || !defaultBackground.AllowEntry(1) {
+	// 统一后台调度：在单锁内完成模式判定与条目/耗时预算检查与预留（哈希预算在移动后按需预留）。
+	// CRITICAL 暂停非紧急隔离；PRESSURE 下受每轮目录条目与耗时预算约束。
+	lease, ok := defaultBackground.Reserve(bgTaskQuarantine, 1, 0, estimateQuarantineMS)
+	if !ok {
 		return QuarantineResult{}
 	}
-	if !defaultBackground.AllowRead(maxHash, bgTaskQuarantine) {
-		return QuarantineResult{}
-	}
+	// 兜底：任何提前返回路径（失败/取消）都释放未结算的预留额度。
+	defer lease.Release()
 	start := time.Now()
-	startHashBytes := atomic.LoadInt64(&quarantineHashReadBytes)
-	defer func() {
-		defaultBackground.RecordIO(1, atomic.LoadInt64(&quarantineHashReadBytes)-startHashBytes, time.Since(start))
-	}()
 	// 使用 Lstat 判断文件实际类型（不跟随符号链接）：符号链接只移动链接本身，
 	// 绝不读取链接指向的目标内容；非普通文件（目录/FIFO/设备等）拒绝隔离并保留原文件。
 	info, statErr := os.Lstat(srcPath)
@@ -435,6 +511,14 @@ func quarantineFileLimit(source, srcPath, qdir, reason string, syncFn func(strin
 	}
 	atomic.AddInt64(&quarantineMoveCount, 1)
 	// rename 成功：原路径已不存在，后续无论 fsync/meta 是否失败都视为已移动（保留隔离文件并告警）。
+	// 先按真实读取量/耗时结算后台任务预算，释放未用预留额度（条目已消耗）。
+	hashStart := time.Now()
+	var hash string
+	var hashReadBytes, hashValidBytes int64
+	var hashIncomplete bool
+	var hashReason string
+	var hashErr error
+	defer func() { lease.Settle(hashReadBytes, time.Since(start)) }()
 	res := QuarantineResult{Moved: true, Path: dst}
 	var errs []error
 	if err := syncFn(filepath.Dir(srcPath)); err != nil {
@@ -445,19 +529,40 @@ func quarantineFileLimit(source, srcPath, qdir, reason string, syncFn func(strin
 	}
 	// 仅隔离时流式计算一次 SHA256（限量读取、O_NOFOLLOW）；哈希失败/超限不影响隔离结果，也不重新移动证据。
 	// 符号链接只记录链接本身（不读取目标内容），统一标记哈希不完整。
-	hashStart := time.Now()
-	var hash string
-	var hashReadBytes, hashValidBytes int64
-	var hashIncomplete bool
-	var hashErr error
 	if fileType != "regular" || maxHash == 0 {
-		// 非普通文件或本轮哈希预算已耗尽：仍移动隔离，但跳过哈希并标记不完整。
+		// 非普通文件或调用方哈希预算已耗尽：仍移动隔离，但跳过哈希并标记不完整。
 		hashIncomplete = true
+		if fileType != "regular" {
+			hashReason = hashReasonNotRegular
+		} else {
+			hashReason = hashReasonBudget
+		}
 	} else {
 		if maxHash < 0 {
 			maxHash = quarantineHashMaxBytes
 		}
-		hash, hashReadBytes, hashValidBytes, hashIncomplete, hashErr = hashFileLimited(dst, maxHash)
+		// 移动已完成，再按需在单锁内预留真实可读取的哈希预算；
+		// 预算不足时只缩短/跳过哈希，绝不回滚或放弃隔离。
+		allowed := lease.ReserveRead(maxHash)
+		if allowed <= 0 {
+			hashIncomplete = true
+			hashReason = hashReasonBudget
+		} else {
+			hash, hashReadBytes, hashValidBytes, hashIncomplete, hashErr = hashFileLimited(dst, allowed)
+			switch {
+			case hashErr != nil:
+				hash = ""
+				hashValidBytes = 0
+				hashIncomplete = true
+				hashReason = classifyHashFailure(hashErr)
+			case hashIncomplete:
+				if allowed < maxHash {
+					hashReason = hashReasonBudget
+				} else {
+					hashReason = hashReasonSizeLimit
+				}
+			}
+		}
 	}
 	hashDur := time.Since(hashStart).Milliseconds()
 	if hashReadBytes > 0 {
@@ -475,6 +580,7 @@ func quarantineFileLimit(source, srcPath, qdir, reason string, syncFn func(strin
 		Size:             info.Size(),
 		SHA256:           hash,
 		SHA256Incomplete: hashIncomplete,
+		SHA256Reason:     hashReason,
 		SHA256Bytes:      hashValidBytes,
 		SHA256ReadBytes:  hashReadBytes,
 		SHA256DurationMS: hashDur,

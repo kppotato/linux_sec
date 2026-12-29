@@ -212,6 +212,7 @@ type PerfStatus struct {
 	QuarantineAtomicMoveUnsupported int64            `json:"quarantine_atomic_move_unsupported_total,omitempty"`
 	QuarantineMoveErrors            map[string]int64 `json:"quarantine_move_errors,omitempty"`
 	BackgroundDeferredTasks         int64            `json:"background_deferred_tasks_total,omitempty"`
+	BackgroundTimeoutTasks          int64            `json:"background_timeout_tasks_total,omitempty"`
 	BackgroundReadBytes             int64            `json:"background_read_bytes_total,omitempty"`
 	BackgroundDurationMS            int64            `json:"background_duration_ms_total,omitempty"`
 	DeliveryCleanupUncertain        bool             `json:"delivery_cleanup_uncertain,omitempty"`

@@ -11,7 +11,7 @@ import (
 type backgroundTask string
 
 const (
-	bgTaskCriticalPersist  backgroundTask = "critical_persist"   // 高危事件 WAL 落盘、必要网络补发（任何模式保留）
+	bgTaskCriticalPersist  backgroundTask = "critical_persist"   // 高危事件 WAL 落盘、必要网络补发（任何模式保留，不受非关键预算约束）
 	bgTaskAuditPoll        backgroundTask = "audit_poll"         // 核心 auditd 增量采集（任何模式保留）
 	bgTaskDeepScan         backgroundTask = "deep_scan"          // 正常 /proc 与服务进程深度扫描
 	bgTaskSpoolCalibration backgroundTask = "spool_calibration"  // 正常 spool 容量校准
@@ -40,8 +40,10 @@ func backgroundTaskAllowed(mode MonitorMode, task backgroundTask) bool {
 
 // backgroundScheduler 统一后台任务调度与磁盘 I/O 预算：
 //   - 按 NORMAL/PRESSURE/CRITICAL 三态决定任务是否允许执行；
-//   - 限制每轮后台目录扫描条目数、哈希/读取字节数与执行耗时；
-//   - 记录后台任务耗时、读取字节数与延迟执行次数，供健康面板与性能统计使用。
+//   - 通过 backgroundLease 在单锁内完成目录条目、读取字节与任务耗时的检查与预留，
+//     任务完成后按真实读取量/耗时结算，失败或取消时释放未用额度；
+//   - 核心高危事件 WAL 持久化不占用非关键任务预算；
+//   - 记录后台任务耗时、读取字节数、延迟次数与超时次数，供健康面板与性能统计使用。
 type backgroundScheduler struct {
 	mu              sync.Mutex
 	mode            MonitorMode
@@ -55,15 +57,31 @@ type backgroundScheduler struct {
 	roundWindow     time.Duration
 
 	deferredTasks   int64
+	timeoutTasks    int64
 	totalReadBytes  int64
 	totalDurationMS int64
+}
+
+// backgroundLease 单个后台任务的预算租约：
+// 检查与预留在同一把锁内完成，防止并发任务同时通过检查导致超预算；
+// Settle 按实际读取量/耗时结算并释放未用额度；Release 在任务取消/失败时释放全部预留。
+type backgroundLease struct {
+	s            *backgroundScheduler
+	task         backgroundTask
+	entries      int
+	reservedRead int64
+	reservedMS   int64
+	released     bool
 }
 
 const (
 	defaultBackgroundMaxEntries = 4096
 	defaultBackgroundMaxRead    = 16 << 20
 	defaultBackgroundMaxMS      = 500
-	defaultBackgroundRoundWin   = 10 * time.Second
+	defaultBackgroundRoundWin   = time.Second
+	// estimateQuarantineMS 单个隔离操作的预估耗时（用于任务开始前的时间预算检查；
+	// 完成后按实际耗时结算，未用额度自动释放）。
+	estimateQuarantineMS = 25
 )
 
 func newBackgroundScheduler() *backgroundScheduler {
@@ -78,7 +96,7 @@ func newBackgroundScheduler() *backgroundScheduler {
 }
 
 // resetRoundLocked 重置单轮 I/O 预算；超过 roundWindow 时自动开启新一轮，
-// 避免主循环间隔较长时后台配额长期耗尽。
+// 避免主循环间隔较长时后台配额长期耗尽。调用方需持有 s.mu。
 func (s *backgroundScheduler) resetRoundLocked(now time.Time) {
 	if s.roundWindow > 0 && now.Sub(s.roundAt) >= s.roundWindow {
 		s.roundAt = now
@@ -86,6 +104,28 @@ func (s *backgroundScheduler) resetRoundLocked(now time.Time) {
 		s.roundReadBytes = 0
 		s.roundDurationMS = 0
 	}
+}
+
+// limitsLocked 返回当前模式下的单轮条目/读取字节/耗时上限。调用方需持有 s.mu。
+func (s *backgroundScheduler) limitsLocked() (entries int, readBytes, ms int64) {
+	entries = s.maxRoundEntries
+	readBytes = s.maxRoundRead
+	ms = s.maxRoundMS
+	if s.mode == ModePressure {
+		entries /= 4
+		readBytes /= 4
+		ms /= 4
+	}
+	if entries <= 0 {
+		entries = 1
+	}
+	if readBytes <= 0 {
+		readBytes = 1 << 20
+	}
+	if ms <= 0 {
+		ms = 1
+	}
+	return entries, readBytes, ms
 }
 
 // defaultBackground 进程级默认后台调度器，由 Agent 启动时同步 ResourceManager 模式。
@@ -131,83 +171,138 @@ func (s *backgroundScheduler) BeginRound() {
 	s.mu.Unlock()
 }
 
-// Allow 判断当前模式是否允许执行该后台任务；被延迟时计数上报，不静默丢弃。
-func (s *backgroundScheduler) Allow(task backgroundTask) bool {
+// Reserve 在单锁内完成模式判定与目录条目/读取字节/耗时预算的检查与预留。
+// 核心高危持久化任务返回 nil 租约且始终允许，不受非关键任务预算约束。
+// 任一预算不足时拒绝任务、计入延迟/超时次数，调用方应延后执行而非丢弃证据。
+func (s *backgroundScheduler) Reserve(task backgroundTask, entries int, maxRead int64, estimateMS int64) (*backgroundLease, bool) {
 	if s == nil {
-		return backgroundTaskAllowed(ModeNormal, task)
+		return nil, backgroundTaskAllowed(ModeNormal, task)
+	}
+	if task == bgTaskCriticalPersist {
+		return nil, true
+	}
+	if entries < 0 {
+		entries = 0
+	}
+	if maxRead < 0 {
+		maxRead = 0
+	}
+	if estimateMS < 0 {
+		estimateMS = 0
 	}
 	s.mu.Lock()
-	ok := backgroundTaskAllowed(s.mode, task)
-	if !ok {
+	defer s.mu.Unlock()
+	s.resetRoundLocked(time.Now())
+	capEntries, capRead, capMS := s.limitsLocked()
+	if !backgroundTaskAllowed(s.mode, task) {
 		atomic.AddInt64(&s.deferredTasks, 1)
+		return nil, false
 	}
-	s.mu.Unlock()
+	timeExceeded := s.roundDurationMS+estimateMS > capMS
+	if s.roundEntries+entries > capEntries || s.roundReadBytes+maxRead > capRead || timeExceeded {
+		atomic.AddInt64(&s.deferredTasks, 1)
+		if timeExceeded {
+			atomic.AddInt64(&s.timeoutTasks, 1)
+		}
+		return nil, false
+	}
+	s.roundEntries += entries
+	s.roundReadBytes += maxRead
+	s.roundDurationMS += estimateMS
+	return &backgroundLease{
+		s:            s,
+		task:         task,
+		entries:      entries,
+		reservedRead: maxRead,
+		reservedMS:   estimateMS,
+	}, true
+}
+
+// Allow 判断当前模式与剩余时间预算是否允许执行该后台任务（零消耗检查）。
+func (s *backgroundScheduler) Allow(task backgroundTask) bool {
+	lease, ok := s.Reserve(task, 0, 0, 0)
+	if ok {
+		lease.Release()
+	}
 	return ok
 }
 
-// AllowEntry 预留本轮目录条目/文件配额（检查成功后立即扣减，避免调用方绕过预算）。
-func (s *backgroundScheduler) AllowEntry(n int) bool {
-	if s == nil || n <= 0 {
-		return true
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.resetRoundLocked(time.Now())
-	if s.mode == ModeCritical {
-		return false
-	}
-	cap := s.maxRoundEntries
-	if s.mode == ModePressure {
-		cap /= 4
-	}
-	if cap <= 0 {
-		cap = 1
-	}
-	if s.roundEntries+n > cap {
-		return false
-	}
-	s.roundEntries += n
-	return true
-}
-
-// AllowRead 判断本轮是否还能读取指定字节数（只检查不预扣，避免按最大可能值虚扣预算；
-// 实际读取量由 RecordIO 精确扣减；核心高危持久化任务不受此限制）。
-func (s *backgroundScheduler) AllowRead(bytes int64, task backgroundTask) bool {
-	if s == nil || bytes <= 0 || task == bgTaskCriticalPersist {
-		return true
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.resetRoundLocked(time.Now())
-	if s.mode == ModeCritical {
-		return false
-	}
-	cap := s.maxRoundRead
-	if s.mode == ModePressure {
-		cap /= 4
-	}
-	if cap <= 0 {
-		cap = 1 << 20
-	}
-	return s.roundReadBytes+bytes <= cap
-}
-
-// RecordIO 记录一次后台任务的实际读取字节与耗时，并精确扣减本轮读取配额
-// （条目配额已由 AllowEntry 预留）。
-func (s *backgroundScheduler) RecordIO(entries int, readBytes int64, dur time.Duration) {
+// RemainingMS 返回本轮剩余时间预算（毫秒），供长任务分批执行决策。
+func (s *backgroundScheduler) RemainingMS() int64 {
 	if s == nil {
+		return defaultBackgroundMaxMS
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.resetRoundLocked(time.Now())
+	_, _, capMS := s.limitsLocked()
+	rem := capMS - s.roundDurationMS
+	if rem < 0 {
+		rem = 0
+	}
+	return rem
+}
+
+// ReserveRead 在单锁内为任务追加预留读取字节，返回实际允许读取的最大字节数（0 表示预算耗尽）。
+// 供隔离后取证哈希按需申请：文件隔离已优先完成，哈希预算不足只跳过/截断哈希，不影响隔离本身。
+func (l *backgroundLease) ReserveRead(maxBytes int64) int64 {
+	if l == nil || l.s == nil || l.task == bgTaskCriticalPersist {
+		if maxBytes < 0 {
+			return 0
+		}
+		return maxBytes
+	}
+	if maxBytes <= 0 {
+		return 0
+	}
+	s := l.s
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.resetRoundLocked(time.Now())
+	_, capRead, _ := s.limitsLocked()
+	rem := capRead - s.roundReadBytes
+	if rem < 0 {
+		rem = 0
+	}
+	if maxBytes > rem {
+		maxBytes = rem
+	}
+	s.roundReadBytes += maxBytes
+	l.reservedRead += maxBytes
+	return maxBytes
+}
+
+// Settle 按真实读取字节与耗时结算任务预算，释放未使用的预留额度；
+// 条目配额在任务成功执行后保留消耗。实际耗时超过预估时计入超时次数。
+func (l *backgroundLease) Settle(readBytes int64, dur time.Duration) {
+	if l == nil || l.s == nil {
 		return
 	}
 	ms := dur.Milliseconds()
 	if ms < 0 {
 		ms = 0
 	}
-	s.mu.Lock()
-	s.resetRoundLocked(time.Now())
-	if readBytes > 0 {
-		s.roundReadBytes += readBytes
+	if readBytes < 0 {
+		readBytes = 0
 	}
-	s.roundDurationMS += ms
+	s := l.s
+	s.mu.Lock()
+	if !l.released {
+		l.released = true
+		s.roundReadBytes -= l.reservedRead
+		s.roundDurationMS -= l.reservedMS
+		if s.roundReadBytes < 0 {
+			s.roundReadBytes = 0
+		}
+		if s.roundDurationMS < 0 {
+			s.roundDurationMS = 0
+		}
+		s.roundReadBytes += readBytes
+		s.roundDurationMS += ms
+		if ms > l.reservedMS {
+			atomic.AddInt64(&s.timeoutTasks, 1)
+		}
+	}
 	s.mu.Unlock()
 	if readBytes > 0 {
 		atomic.AddInt64(&s.totalReadBytes, readBytes)
@@ -217,17 +312,43 @@ func (s *backgroundScheduler) RecordIO(entries int, readBytes int64, dur time.Du
 	}
 }
 
-// Stats 返回累计延迟任务数、后台读取字节与耗时（毫秒）。
-func (s *backgroundScheduler) Stats() (deferred int64, readBytes int64, durationMS int64) {
+// Release 在任务失败/取消时释放全部未结算的预留额度（含条目）。
+func (l *backgroundLease) Release() {
+	if l == nil || l.s == nil {
+		return
+	}
+	s := l.s
+	s.mu.Lock()
+	if !l.released {
+		l.released = true
+		s.roundEntries -= l.entries
+		s.roundReadBytes -= l.reservedRead
+		s.roundDurationMS -= l.reservedMS
+		if s.roundEntries < 0 {
+			s.roundEntries = 0
+		}
+		if s.roundReadBytes < 0 {
+			s.roundReadBytes = 0
+		}
+		if s.roundDurationMS < 0 {
+			s.roundDurationMS = 0
+		}
+	}
+	s.mu.Unlock()
+}
+
+// Stats 返回累计延迟任务数、超时任务数、后台读取字节与耗时（毫秒）。
+func (s *backgroundScheduler) Stats() (deferred, timeouts, readBytes, durationMS int64) {
 	if s == nil {
-		return 0, 0, 0
+		return 0, 0, 0, 0
 	}
 	return atomic.LoadInt64(&s.deferredTasks),
+		atomic.LoadInt64(&s.timeoutTasks),
 		atomic.LoadInt64(&s.totalReadBytes),
 		atomic.LoadInt64(&s.totalDurationMS)
 }
 
-// modeScale 按统一资源模式缩放非关键后台任务预算：
+// modeScale 按统一后台调度器的资源模式缩放隔离预算：
 // NORMAL 全量，PRESSURE 减半数量/四分之一哈希，CRITICAL 返回 (0,0) 暂停。
 func (s *backgroundScheduler) modeScale(baseFiles int, baseHash int64) (files int, hash int64) {
 	switch s.Mode() {

@@ -163,6 +163,7 @@ type SampleProfile struct {
 	LowLost             int64
 	// 统一后台任务调度统计（延迟任务数、后台读取字节与耗时）。
 	BackgroundDeferredTasks int64
+	BackgroundTimeoutTasks  int64
 	BackgroundReadBytes     int64
 	BackgroundDurationMS    int64
 }
@@ -233,6 +234,7 @@ func (rm *ResourceManager) SampleWithProfile(now time.Time, queueLen, queueCap i
 		QuarantineAtomicMoveUnsupported: QuarantineAtomicMoveUnsupported(),
 		QuarantineMoveErrors:            quarantineMoveErrorBreakdown(),
 		BackgroundDeferredTasks:         profile.BackgroundDeferredTasks,
+		BackgroundTimeoutTasks:          profile.BackgroundTimeoutTasks,
 		BackgroundReadBytes:             profile.BackgroundReadBytes,
 		BackgroundDurationMS:            profile.BackgroundDurationMS,
 		WALPending:                      profile.WALPending,

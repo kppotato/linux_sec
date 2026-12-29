@@ -409,10 +409,11 @@ func Execute(args []string) int {
 				coverage.FailReasons = append(coverage.FailReasons, r)
 			}
 		}
-		bgDeferred, bgReadBytes, bgDurMS := defaultBackground.Stats()
+		bgDeferred, bgTimeouts, bgReadBytes, bgDurMS := defaultBackground.Stats()
 		perf := rm.SampleWithProfile(now, queueLen, queueCap, queueDropped, 0, auditLost,
 			scanDur, scanCount, deepSkipped, SampleProfile{
 				BackgroundDeferredTasks: bgDeferred,
+				BackgroundTimeoutTasks:  bgTimeouts,
 				BackgroundReadBytes:     bgReadBytes,
 				BackgroundDurationMS:    bgDurMS,
 				Coverage:                coverage,
