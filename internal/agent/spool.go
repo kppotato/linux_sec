@@ -367,6 +367,11 @@ func (idx *spoolIndex) prepareLocked(now time.Time) error {
 	if idx.ready && now.Sub(idx.lastCalib) < spoolCalibrateInterval && idx.ops < spoolCalibrateOps {
 		return nil
 	}
+	// 周期性校准属于非关键后台任务：压力/严重模式下延迟，保留已有容量索引与证据，恢复后校准。
+	if idx.ready && !defaultBackground.Allow(bgTaskSpoolCalibration) {
+		idx.lastCalib = now
+		return nil
+	}
 	return idx.scanLocked(now)
 }
 
@@ -575,7 +580,8 @@ func spoolQuarantineFile(dir, path, reason string, size int64, budget *quarantin
 	}
 	res := quarantineFileLimit("spool", path, filepath.Join(dir, "quarantine"), reason, syncDirFn, maxHash)
 	if budget != nil {
-		budget.spend(size)
+		// 按实际读取用于 SHA256 的字节扣减预算（未移动/哈希失败通常为 0，不虚扣）。
+		budget.spend(res.HashReadBytes)
 	}
 	if res.Err != nil {
 		atomic.AddInt64(&spoolQuarantineFailed, 1)

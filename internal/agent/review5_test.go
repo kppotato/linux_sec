@@ -81,8 +81,8 @@ func TestQuarantineHashStreamingLimit(t *testing.T) {
 		t.Fatalf("哈希超限不应阻塞隔离: %+v", res)
 	}
 	meta := readQuarantineMeta(t, res.Path+".meta.json")
-	if !meta.SHA256Incomplete || meta.SHA256 != "" || meta.SHA256Bytes != 1024 || meta.Size != 4096 {
-		t.Fatalf("超限应标记 sha256_incomplete 并记录读取字节数: %+v", meta)
+	if !meta.SHA256Incomplete || meta.SHA256 != "" || meta.SHA256Bytes != 0 || meta.SHA256ReadBytes != 1024 || meta.Size != 4096 {
+		t.Fatalf("超限应标记 sha256_incomplete 并区分有效哈希字节与实际读取字节: %+v", meta)
 	}
 	if meta.SHA256DurationMS < 0 {
 		t.Fatalf("应记录哈希耗时: %+v", meta)

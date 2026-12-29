@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -17,12 +18,72 @@ import (
 // 此时宁可隔离失败保留源文件并告警，也不使用存在覆盖风险的 os.Rename。
 var errNoAtomicMoveUnsupported = errors.New("文件系统不支持原子 no-replace 隔离移动")
 
-// 隔离能力不可用时的冷却：避免每轮对同一批文件做无意义的磁盘重试，同时通过独立计数持续告警。
-const quarantineUnsupportedCooldown = 5 * time.Minute
+// quarantineModeScale 按统一后台调度器的资源模式缩放隔离预算：NORMAL 全量，PRESSURE 减半数量/四分之一哈希，
+// CRITICAL 返回 (0,0) 表示暂停非紧急隔离（文件保留索引，恢复后继续）。
+func quarantineModeScale(baseFiles int, baseHash int64) (files int, hash int64) {
+	return defaultBackground.modeScale(baseFiles, baseHash)
+}
+
+// 隔离移动失败分类与冷却：按文件系统维度维护冷却截止时间，一个文件系统不支持/不可写
+// 不影响其他文件系统上的正常隔离；不同错误类型使用不同冷却时长（重试策略）。
+const (
+	moveErrUnsupported = "unsupported"  // 文件系统不支持原子 no-replace
+	moveErrPermission  = "permission"   // 权限不足
+	moveErrReadOnly    = "readonly"     // 只读文件系统
+	moveErrCrossDevice = "cross_device" // 跨设备
+	moveErrIO          = "io"           // 临时 I/O 错误
+	moveErrOther       = "other"
+)
+
+func moveErrCooldown(kind string) time.Duration {
+	switch kind {
+	case moveErrUnsupported:
+		return 5 * time.Minute
+	case moveErrPermission:
+		return 5 * time.Minute
+	case moveErrReadOnly:
+		return 10 * time.Minute
+	case moveErrCrossDevice:
+		return time.Minute
+	case moveErrIO:
+		return 30 * time.Second
+	default:
+		return time.Minute
+	}
+}
+
+// classifyMoveError 区分原子移动失败类型，用于不同重试策略与告警。
+func classifyMoveError(err error) string {
+	if err == nil {
+		return ""
+	}
+	if errors.Is(err, errNoAtomicMoveUnsupported) {
+		return moveErrUnsupported
+	}
+	if os.IsPermission(err) {
+		return moveErrPermission
+	}
+	if isReadOnlyFS(err) {
+		return moveErrReadOnly
+	}
+	if isCrossDevice(err) {
+		return moveErrCrossDevice
+	}
+	var pathErr *os.PathError
+	if errors.As(err, &pathErr) {
+		return moveErrIO
+	}
+	return moveErrOther
+}
 
 var (
-	quarantineUnsupportedCount int64 // 累计检测到"原子 no-replace 不可用"次数
-	quarantineUnsupportedUntil int64 // 冷却截止时间（unix nano）
+	// fsKeyFn 文件系统标识（测试可注入以模拟不同文件系统）。
+	fsKeyFn = fsKey
+	// quarantineCooldownMu 保护按文件系统维度的隔离冷却表：fsKey -> 冷却截止时间。
+	quarantineCooldownMu       sync.Mutex
+	quarantineCooldown         = map[string]time.Time{}
+	quarantineUnsupportedCount int64
+	quarantineMoveErrCounts    sync.Map // kind -> *int64
 )
 
 // QuarantineAtomicMoveUnsupported 返回检测到当前文件系统不支持原子 no-replace 隔离移动的累计次数。
@@ -30,13 +91,69 @@ func QuarantineAtomicMoveUnsupported() int64 {
 	return atomic.LoadInt64(&quarantineUnsupportedCount)
 }
 
-func quarantineUnsupportedActive() bool {
-	return time.Now().UnixNano() < atomic.LoadInt64(&quarantineUnsupportedUntil)
+// QuarantineMoveErrorCount 返回指定错误类型的累计次数（unsupported/permission/readonly/cross_device/io/other）。
+func QuarantineMoveErrorCount(kind string) int64 {
+	if v, ok := quarantineMoveErrCounts.Load(kind); ok {
+		if p, ok := v.(*int64); ok {
+			return atomic.LoadInt64(p)
+		}
+	}
+	return 0
 }
 
-func markQuarantineUnsupported() {
-	atomic.AddInt64(&quarantineUnsupportedCount, 1)
-	atomic.StoreInt64(&quarantineUnsupportedUntil, time.Now().Add(quarantineUnsupportedCooldown).UnixNano())
+// quarantineMoveErrorBreakdown 返回按文件系统冷却错误分类的累计次数快照。
+func quarantineMoveErrorBreakdown() map[string]int64 {
+	out := map[string]int64{}
+	for _, kind := range []string{moveErrUnsupported, moveErrPermission, moveErrReadOnly, moveErrCrossDevice, moveErrIO, moveErrOther} {
+		if n := QuarantineMoveErrorCount(kind); n > 0 {
+			out[kind] = n
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func quarantineCooldownActive(dir string) bool {
+	key := fsKeyFn(dir)
+	quarantineCooldownMu.Lock()
+	until, ok := quarantineCooldown[key]
+	quarantineCooldownMu.Unlock()
+	return ok && time.Now().Before(until)
+}
+
+func markQuarantineMoveError(dir, kind string) {
+	key := fsKeyFn(dir)
+	quarantineCooldownMu.Lock()
+	quarantineCooldown[key] = time.Now().Add(moveErrCooldown(kind))
+	quarantineCooldownMu.Unlock()
+	if kind == moveErrUnsupported {
+		atomic.AddInt64(&quarantineUnsupportedCount, 1)
+	}
+	v, _ := quarantineMoveErrCounts.LoadOrStore(kind, new(int64))
+	if p, ok := v.(*int64); ok {
+		atomic.AddInt64(p, 1)
+	}
+}
+
+// resetQuarantineCooldowns 仅供测试清理冷却表。
+func resetQuarantineCooldowns() {
+	quarantineCooldownMu.Lock()
+	quarantineCooldown = map[string]time.Time{}
+	quarantineCooldownMu.Unlock()
+}
+
+// 后台隔离 I/O 统计（供 ResourceManager 上报：哈希读取字节、耗时、移动次数）。
+var (
+	quarantineHashReadBytes  int64
+	quarantineHashDurationMS int64
+	quarantineMoveCount      int64
+)
+
+// QuarantineIOStats 返回隔离后台任务累计 I/O 统计。
+func QuarantineIOStats() (hashReadBytes, hashDurationMS, moves int64) {
+	return atomic.LoadInt64(&quarantineHashReadBytes), atomic.LoadInt64(&quarantineHashDurationMS), atomic.LoadInt64(&quarantineMoveCount)
 }
 
 // quarantineHashMaxBytes 隔离取证 SHA256 的单文件最大读取字节数：
@@ -48,21 +165,35 @@ var quarantineSeq uint64
 
 // quarantineBudget 单轮隔离预算：限制每轮隔离文件数量与 SHA256 读取总字节，
 // 启动扫描与运行期间隔离重试统一使用，避免一次建立索引/补发顺带处理几千个异常文件。
+// Paused=true 表示当前资源模式暂停非紧急隔离（CRITICAL）：文件保留索引，恢复后继续。
 type quarantineBudget struct {
 	MaxFiles     int
 	MaxHashBytes int64
+	Paused       bool
 	Files        int
 	HashBytes    int64
 }
 
 func newQuarantineBudget(maxFiles int, maxHashBytes int64) *quarantineBudget {
-	return &quarantineBudget{MaxFiles: maxFiles, MaxHashBytes: maxHashBytes}
+	files, hash := quarantineModeScale(maxFiles, maxHashBytes)
+	if files == 0 {
+		return newPausedQuarantineBudget()
+	}
+	return &quarantineBudget{MaxFiles: files, MaxHashBytes: hash}
+}
+
+// newPausedQuarantineBudget 返回暂停态预算（资源 CRITICAL）。
+func newPausedQuarantineBudget() *quarantineBudget {
+	return &quarantineBudget{Paused: true}
 }
 
 // allowFile 本轮是否还允许执行下一个隔离操作。
 func (b *quarantineBudget) allowFile() bool {
 	if b == nil {
 		return true
+	}
+	if b.Paused {
+		return false
 	}
 	return b.MaxFiles <= 0 || b.Files < b.MaxFiles
 }
@@ -72,6 +203,9 @@ func (b *quarantineBudget) allowFile() bool {
 func (b *quarantineBudget) hashLimit() int64 {
 	if b == nil || b.MaxHashBytes <= 0 {
 		return quarantineHashMaxBytes
+	}
+	if b.Paused {
+		return 0
 	}
 	rem := b.MaxHashBytes - b.HashBytes
 	if rem <= 0 {
@@ -83,20 +217,15 @@ func (b *quarantineBudget) hashLimit() int64 {
 	return rem
 }
 
-// spend 记录一次隔离操作的消耗（文件数 + 哈希读取字节，按单文件上限封顶）。
-func (b *quarantineBudget) spend(fileSize int64) {
+// spend 记录一次隔离操作的文件数与实际哈希读取字节（由调用方传入真实读取量）。
+func (b *quarantineBudget) spend(hashReadBytes int64) {
 	if b == nil {
 		return
 	}
 	b.Files++
-	cost := fileSize
-	if cost < 0 {
-		cost = 0
+	if hashReadBytes > 0 {
+		b.HashBytes += hashReadBytes
 	}
-	if quarantineHashMaxBytes > 0 && cost > quarantineHashMaxBytes {
-		cost = quarantineHashMaxBytes
-	}
-	b.HashBytes += cost
 }
 
 // quarantineMeta 隔离记录：记录来源、原始文件名、大小、SHA256、发现时间与原因，便于人工恢复与离线取证。
@@ -106,8 +235,9 @@ type quarantineMeta struct {
 	QuarantinedAs    string    `json:"quarantined_as"`
 	Size             int64     `json:"size"`
 	SHA256           string    `json:"sha256,omitempty"`
-	SHA256Incomplete bool      `json:"sha256_incomplete,omitempty"` // 超过单次哈希上限，仅计算了部分内容
-	SHA256Bytes      int64     `json:"sha256_bytes,omitempty"`
+	SHA256Incomplete bool      `json:"sha256_incomplete,omitempty"` // 超过单次哈希上限/非普通文件/预算耗尽
+	SHA256Bytes      int64     `json:"sha256_bytes,omitempty"`      // 有效哈希字节数（参与完整 SHA256 的字节；不完整时为 0）
+	SHA256ReadBytes  int64     `json:"sha256_read_bytes,omitempty"` // 实际读取字节数（用于核对哈希读取预算）
 	SHA256DurationMS int64     `json:"sha256_duration_ms,omitempty"`
 	FileType         string    `json:"file_type,omitempty"` // regular / symlink / other
 	DiscoveredAt     time.Time `json:"discovered_at"`
@@ -121,44 +251,55 @@ type quarantineMeta struct {
 //   - NotFound=true：原文件已不存在（外部删除/并发删除），调用方应从索引移除并记录外部缺失，
 //     不能算隔离成功，也不能当作正常 ACK。
 type QuarantineResult struct {
-	Moved    bool
-	NotFound bool
-	Path     string
-	Err      error
+	Moved         bool
+	NotFound      bool
+	Path          string
+	HashReadBytes int64 // 本次隔离实际读取用于哈希的字节数（用于精确扣减轮次预算）
+	Err           error
 }
 
-// hashFileLimited 流式计算文件 SHA256，最多读取 quarantineHashMaxBytes 字节。
-// 超过上限返回 incomplete=true（不阻塞隔离流程，不把整个文件读入内存）。
-func hashFileLimited(path string, maxBytes int64) (hash string, readBytes int64, incomplete bool, err error) {
-	// O_NOFOLLOW 打开并校验是普通文件：绝不通过符号链接读取目标内容，避免越权读取宿主机任意文件。
+// hashFileLimited 流式计算文件 SHA256，最多读取 maxBytes 字节（不再多读 1 字节，避免预算偏差）：
+//   - 通过 O_NOFOLLOW+O_NONBLOCK（Unix）/ OPEN_REPARSE_POINT（Windows）打开并校验 fstat 为普通文件；
+//   - 依据 fstat 的文件大小判断是否超过 maxBytes，超过时只读取 maxBytes 字节并标记 incomplete；
+//   - 返回实际读取字节数 readBytes 与有效哈希字节数 validBytes（不完整时有效哈希为 0）。
+func hashFileLimited(path string, maxBytes int64) (hash string, readBytes int64, validBytes int64, incomplete bool, err error) {
 	f, err := openNoFollow(path)
 	if err != nil {
-		return "", 0, false, err
+		return "", 0, 0, false, err
 	}
 	defer func() {
 		if cerr := f.Close(); cerr != nil && err == nil {
 			err = cerr
 		}
 	}()
-	if fi, serr := f.Stat(); serr != nil {
-		return "", 0, false, serr
-	} else if !fi.Mode().IsRegular() {
-		// 非普通文件（符号链接/设备/FIFO 等）：不读取内容，标记不完整。
-		return "", 0, true, nil
+	fi, serr := f.Stat()
+	if serr != nil {
+		return "", 0, 0, false, serr
+	}
+	if !fi.Mode().IsRegular() {
+		// 非普通文件（符号链接/设备/FIFO 等，或 Lstat 后被并发替换）：不读取内容，标记不完整。
+		return "", 0, 0, true, nil
 	}
 	if maxBytes <= 0 {
 		maxBytes = quarantineHashMaxBytes
 	}
+	if maxBytes <= 0 {
+		return "", 0, 0, true, nil
+	}
+	if fi.Size() > maxBytes {
+		incomplete = true
+	}
 	h := sha256.New()
-	// 多读 1 字节用于判断是否超过上限。
-	n, err := io.Copy(h, io.LimitReader(f, maxBytes+1))
+	// 最多读取 maxBytes 字节：读取量精确等于预算上限，不产生 +1 统计偏差。
+	n, err := io.Copy(h, io.LimitReader(f, maxBytes))
+	readBytes = n
 	if err != nil {
-		return "", n, false, err
+		return "", readBytes, 0, false, err
 	}
-	if n > maxBytes {
-		return "", maxBytes, true, nil
+	if incomplete {
+		return "", readBytes, 0, true, nil
 	}
-	return hex.EncodeToString(h.Sum(nil)), n, false, nil
+	return hex.EncodeToString(h.Sum(nil)), readBytes, readBytes, false, nil
 }
 
 // uniqueQuarantinePath 在隔离目录中生成不存在的目标文件名：
@@ -232,8 +373,9 @@ func moveIntoQuarantine(srcPath, qdir string) (string, error) {
 
 // quarantineFile 统一 WAL / spool 的损坏文件隔离流程（绝不直接删除原始证据）：
 //
-//	读取文件状态 → 创建 quarantine 目录 → 选择不冲突目标名 → rename 原文件 → fsync 原目录
-//	→ fsync quarantine 目录 → 流式计算 SHA256（限量、不阻塞隔离）→ 写 meta.json（临时文件 fsync + 原子 rename）→ fsync quarantine 目录
+//	Lstat 判断文件实际类型 → 创建 quarantine 目录 → 选择不冲突目标名 → 原子 no-replace rename
+//	→ fsync 原目录 → fsync quarantine 目录 → 流式限量 SHA256（O_NOFOLLOW，不阻塞）
+//	→ 写 meta.json（O_EXCL 临时文件 fsync + no-replace rename）→ fsync quarantine 目录
 //
 // 任何一步失败都尽量保持可恢复状态，返回 Moved 表示文件是否已移离原目录，NotFound 表示原文件已不存在，
 // Err 汇总失败步骤。
@@ -241,11 +383,24 @@ func quarantineFile(source, srcPath, qdir, reason string, syncFn func(string) er
 	return quarantineFileLimit(source, srcPath, qdir, reason, syncFn, quarantineHashMaxBytes)
 }
 
-// quarantineFileLimit 同 quarantineFile，但允许调用方限制本次哈希读取的最大字节数（如 WAL 重试的每轮哈希预算）。
+// quarantineFileLimit 同 quarantineFile，但允许调用方限制本次哈希读取的最大字节数（如每轮哈希预算）。
 func quarantineFileLimit(source, srcPath, qdir, reason string, syncFn func(string) error, maxHash int64) QuarantineResult {
 	if syncFn == nil {
 		syncFn = syncDirFn
 	}
+	// 统一后台调度：CRITICAL 暂停非紧急隔离（原文件保留索引，恢复后继续）；
+	// PRESSURE 下受每轮目录条目、读取字节与耗时预算约束。
+	if !defaultBackground.Allow(bgTaskQuarantine) || !defaultBackground.AllowEntry(1) {
+		return QuarantineResult{}
+	}
+	if !defaultBackground.AllowRead(maxHash, bgTaskQuarantine) {
+		return QuarantineResult{}
+	}
+	start := time.Now()
+	startHashBytes := atomic.LoadInt64(&quarantineHashReadBytes)
+	defer func() {
+		defaultBackground.RecordIO(1, atomic.LoadInt64(&quarantineHashReadBytes)-startHashBytes, time.Since(start))
+	}()
 	// 使用 Lstat 判断文件实际类型（不跟随符号链接）：符号链接只移动链接本身，
 	// 绝不读取链接指向的目标内容；非普通文件（目录/FIFO/设备等）拒绝隔离并保留原文件。
 	info, statErr := os.Lstat(srcPath)
@@ -266,18 +421,19 @@ func quarantineFileLimit(source, srcPath, qdir, reason string, syncFn func(strin
 		// 隔离目录不可用：原文件保留在原位置，Moved=false，由调用方保留索引后续重试。
 		return QuarantineResult{Err: fmt.Errorf("创建隔离目录失败: %w", err)}
 	}
-	// 文件系统不支持原子 no-replace 移动时进入冷却：不反复重试，源文件保留并持续告警。
-	if quarantineUnsupportedActive() {
+	// 该文件系统处于隔离冷却（不支持原子移动/权限/只读/IO 错误）：跳过本次尝试，源文件保留并持续告警。
+	if quarantineCooldownActive(qdir) {
 		return QuarantineResult{}
 	}
 	dst, err := moveIntoQuarantine(srcPath, qdir)
 	if err != nil {
-		if errors.Is(err, errNoAtomicMoveUnsupported) {
-			markQuarantineUnsupported()
+		if kind := classifyMoveError(err); kind != "" && !errors.Is(err, os.ErrExist) {
+			markQuarantineMoveError(qdir, kind)
 		}
 		// 移动失败：原文件仍在原位置（或目标冲突无法安全移动），不删除，Moved=false。
 		return QuarantineResult{Err: err}
 	}
+	atomic.AddInt64(&quarantineMoveCount, 1)
 	// rename 成功：原路径已不存在，后续无论 fsync/meta 是否失败都视为已移动（保留隔离文件并告警）。
 	res := QuarantineResult{Moved: true, Path: dst}
 	var errs []error
@@ -291,7 +447,7 @@ func quarantineFileLimit(source, srcPath, qdir, reason string, syncFn func(strin
 	// 符号链接只记录链接本身（不读取目标内容），统一标记哈希不完整。
 	hashStart := time.Now()
 	var hash string
-	var hashBytes int64
+	var hashReadBytes, hashValidBytes int64
 	var hashIncomplete bool
 	var hashErr error
 	if fileType != "regular" || maxHash == 0 {
@@ -301,9 +457,14 @@ func quarantineFileLimit(source, srcPath, qdir, reason string, syncFn func(strin
 		if maxHash < 0 {
 			maxHash = quarantineHashMaxBytes
 		}
-		hash, hashBytes, hashIncomplete, hashErr = hashFileLimited(dst, maxHash)
+		hash, hashReadBytes, hashValidBytes, hashIncomplete, hashErr = hashFileLimited(dst, maxHash)
 	}
 	hashDur := time.Since(hashStart).Milliseconds()
+	if hashReadBytes > 0 {
+		atomic.AddInt64(&quarantineHashReadBytes, hashReadBytes)
+	}
+	atomic.AddInt64(&quarantineHashDurationMS, hashDur)
+	res.HashReadBytes = hashReadBytes
 	if hashErr != nil {
 		errs = append(errs, fmt.Errorf("读取隔离文件计算 SHA256 失败: %w", hashErr))
 	}
@@ -314,7 +475,8 @@ func quarantineFileLimit(source, srcPath, qdir, reason string, syncFn func(strin
 		Size:             info.Size(),
 		SHA256:           hash,
 		SHA256Incomplete: hashIncomplete,
-		SHA256Bytes:      hashBytes,
+		SHA256Bytes:      hashValidBytes,
+		SHA256ReadBytes:  hashReadBytes,
 		SHA256DurationMS: hashDur,
 		FileType:         fileType,
 		DiscoveredAt:     time.Now().UTC(),
@@ -351,7 +513,7 @@ func quarantineFileLimit(source, srcPath, qdir, reason string, syncFn func(strin
 		// 元数据同样使用 no-replace 语义：已存在的 .meta.json 绝不覆盖；冲突时改用唯一名称。
 		target := metaPath
 		for attempt := 0; attempt < 8; attempt++ {
-			if err := renameNoReplace(tmp, target); err != nil {
+			if err := renameNoReplaceFn(tmp, target); err != nil {
 				if os.IsExist(err) {
 					seq := atomic.AddUint64(&quarantineSeq, 1)
 					target = fmt.Sprintf("%s.%d.meta.json", dst, seq)

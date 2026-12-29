@@ -161,6 +161,10 @@ type SampleProfile struct {
 	HighAcked           int64
 	HighLost            int64
 	LowLost             int64
+	// 统一后台任务调度统计（延迟任务数、后台读取字节与耗时）。
+	BackgroundDeferredTasks int64
+	BackgroundReadBytes     int64
+	BackgroundDurationMS    int64
 }
 
 // Sample 采集一次自身指标并更新三态模式（带滞回）。
@@ -227,6 +231,10 @@ func (rm *ResourceManager) SampleWithProfile(now time.Time, queueLen, queueCap i
 		SpoolMissing:                    SpoolMissing(),
 		SpoolOversized:                  SpoolOversized(),
 		QuarantineAtomicMoveUnsupported: QuarantineAtomicMoveUnsupported(),
+		QuarantineMoveErrors:            quarantineMoveErrorBreakdown(),
+		BackgroundDeferredTasks:         profile.BackgroundDeferredTasks,
+		BackgroundReadBytes:             profile.BackgroundReadBytes,
+		BackgroundDurationMS:            profile.BackgroundDurationMS,
 		WALPending:                      profile.WALPending,
 		WALMaxPending:                   profile.WALMaxPending,
 		WALBytes:                        profile.WALBytes,

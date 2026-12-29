@@ -77,7 +77,7 @@ func TestDrainSpoolBudgetCoversUnmarshalFailure(t *testing.T) {
 	for _, e := range qEntries {
 		if strings.HasSuffix(e.Name(), ".meta.json") {
 			meta := readQuarantineMeta(t, filepath.Join(spool, "quarantine", e.Name()))
-			hashBytes += meta.SHA256Bytes
+			hashBytes += meta.SHA256ReadBytes
 		}
 	}
 	if hashBytes > 60 {
@@ -170,10 +170,10 @@ func TestQuarantineMetaNotOverwritten(t *testing.T) {
 // 隔离失败保留源文件、计数告警并进入冷却，避免每轮无意义重试。
 func TestQuarantineUnsupportedCooldownAndHealth(t *testing.T) {
 	oldCount := atomic.SwapInt64(&quarantineUnsupportedCount, 0)
-	oldUntil := atomic.SwapInt64(&quarantineUnsupportedUntil, 0)
+	resetQuarantineCooldowns()
 	defer func() {
 		atomic.StoreInt64(&quarantineUnsupportedCount, oldCount)
-		atomic.StoreInt64(&quarantineUnsupportedUntil, oldUntil)
+		resetQuarantineCooldowns()
 	}()
 	dir := t.TempDir()
 	src := filepath.Join(dir, "wal-x.json")

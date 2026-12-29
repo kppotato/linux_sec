@@ -347,7 +347,8 @@ func (w *eventWAL) quarantineWithBudgetLocked(path, reason string, size int64, b
 	}
 	res := w.quarantineLockedLimit(path, reason, maxHash)
 	if budget != nil {
-		budget.spend(size)
+		// 按实际读取用于 SHA256 的字节扣减预算，而非文件标称大小（避免 +1/超限统计偏差）。
+		budget.spend(res.HashReadBytes)
 	}
 	return res
 }

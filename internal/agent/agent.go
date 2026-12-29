@@ -218,6 +218,8 @@ func Execute(args []string) int {
 		limits.MaxWorkers = scanCfg.Performance.MaxWorkers
 	}
 	rm := NewResourceManager(root, limits, opt.Performance)
+	// 统一后台任务调度与隔离预算跟随 ResourceManager 三态模式。
+	defaultBackground.SetMode(rm.Mode())
 	if opt.Performance {
 		effPressure, effCritical, effMax := rm.EffectiveRSSLimits()
 		fmt.Printf("[agent] 性能保护: 开启（扫描预算 %s，RSS 压力 %.0fMB / 严重 %.0fMB（配置 %dMB / %dMB），有效内存上限 %.0fMB（max_memory_mb=%d，max_memory_percent=%.1f%%），宿主机压力阈值 CPU %.0f%%/%.0f%% I/O等待 %.0f%%/%.0f%% 可用内存 %.0f%%/%.0f%%）\n",
@@ -306,6 +308,8 @@ func Execute(args []string) int {
 	trigger := "startup"
 	var lastDeepSkipped int64
 	for {
+		// 新一轮后台 I/O 预算：限制单轮目录扫描条目、哈希/读取字节与耗时。
+		defaultBackground.BeginRound()
 		// 先尝试补发历史失败上报（异常事件/全量报告/入侵节点），单轮限量避免积压恢复冲击。
 		if n, acked := drainSpoolWithAck(ctx, opt, scanCfg.Performance.MaxSpoolPerRound); n > 0 {
 			fmt.Printf("[agent] 已补发历史暂存上报 %d 份\n", n)
@@ -357,7 +361,7 @@ func Execute(args []string) int {
 				status.AuditCompleteRatio = 1
 			}
 		}
-		if opt.ProcState && root.IsLive() && now.Sub(lastProcStateAt) >= procStateInterval {
+		if opt.ProcState && root.IsLive() && defaultBackground.Allow(bgTaskDeepScan) && now.Sub(lastProcStateAt) >= procStateInterval {
 			lastProcStateAt = now
 			procWatcher.SetMaxProcs(rm.DeepMaxProcs())
 			procWatcher.SetMaxWorkers(rm.MaxWorkers())
@@ -405,32 +409,38 @@ func Execute(args []string) int {
 				coverage.FailReasons = append(coverage.FailReasons, r)
 			}
 		}
+		bgDeferred, bgReadBytes, bgDurMS := defaultBackground.Stats()
 		perf := rm.SampleWithProfile(now, queueLen, queueCap, queueDropped, 0, auditLost,
 			scanDur, scanCount, deepSkipped, SampleProfile{
-				Coverage:            coverage,
-				MaxScanMS:           scanDur.Milliseconds(),
-				WALPending:          rel.WALPending,
-				WALMaxPending:       rel.WALMaxPending,
-				WALBytes:            rel.WALBytes,
-				WALOldestWaitSec:    rel.WALOldestWaitSec,
-				WALFailed:           rel.HighPersistFailed,
-				WALWriteFailed:      rel.WALWriteFailed,
-				WALReadFailed:       rel.WALReadFailed,
-				WALCorrupted:        rel.WALCorrupted,
-				WALQuarantined:      rel.WALQuarantined,
-				WALQuarantineFailed: rel.WALQuarantineFailed,
-				WALIndexFailed:      rel.WALIndexFailed,
-				WALSyncFailed:       rel.WALSyncFailed,
-				WALRetry:            rel.WALRetry,
-				WALCapacityPct:      rel.WALCapacityPercent,
-				WALNearFull:         rel.WALNearFull,
-				HighEnqueued:        rel.HighEnqueued,
-				HighPersisted:       rel.HighPersisted,
-				HighReported:        rel.HighReported,
-				HighAcked:           rel.HighAcked,
-				HighLost:            rel.HighLost,
-				LowLost:             rel.LowLost,
+				BackgroundDeferredTasks: bgDeferred,
+				BackgroundReadBytes:     bgReadBytes,
+				BackgroundDurationMS:    bgDurMS,
+				Coverage:                coverage,
+				MaxScanMS:               scanDur.Milliseconds(),
+				WALPending:              rel.WALPending,
+				WALMaxPending:           rel.WALMaxPending,
+				WALBytes:                rel.WALBytes,
+				WALOldestWaitSec:        rel.WALOldestWaitSec,
+				WALFailed:               rel.HighPersistFailed,
+				WALWriteFailed:          rel.WALWriteFailed,
+				WALReadFailed:           rel.WALReadFailed,
+				WALCorrupted:            rel.WALCorrupted,
+				WALQuarantined:          rel.WALQuarantined,
+				WALQuarantineFailed:     rel.WALQuarantineFailed,
+				WALIndexFailed:          rel.WALIndexFailed,
+				WALSyncFailed:           rel.WALSyncFailed,
+				WALRetry:                rel.WALRetry,
+				WALCapacityPct:          rel.WALCapacityPercent,
+				WALNearFull:             rel.WALNearFull,
+				HighEnqueued:            rel.HighEnqueued,
+				HighPersisted:           rel.HighPersisted,
+				HighReported:            rel.HighReported,
+				HighAcked:               rel.HighAcked,
+				HighLost:                rel.HighLost,
+				LowLost:                 rel.LowLost,
 			})
+		// 采样后同步最新资源模式到统一后台调度器（下一轮生效：CRITICAL 暂停非关键任务）。
+		defaultBackground.SetMode(rm.Mode())
 		status.Perf = perf
 		status.AgentHealth = buildAgentHealth(now, opt, tailer, pump, procRes, rm)
 		EvaluateCollectHealth(&status, perf, scanTruncated,

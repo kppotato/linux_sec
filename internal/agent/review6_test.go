@@ -38,8 +38,8 @@ func TestWALOversizedFileNotFullyRead(t *testing.T) {
 	if meta.Size != int64(walMaxFileBytes)+4096 || !strings.Contains(meta.Reason, "oversized") {
 		t.Fatalf("隔离元数据应记录 oversized 与真实大小: %+v", meta)
 	}
-	// 哈希读取受单次上限约束：只读 1024 字节并标记不完整，证明没有把 260KB 全部读入计算。
-	if !meta.SHA256Incomplete || meta.SHA256Bytes != 1024 || meta.SHA256 != "" {
+	// 哈希读取受单次上限约束：只读 1024 字节并标记不完整，有效哈希字节为 0，证明没有把 260KB 全部读入计算。
+	if !meta.SHA256Incomplete || meta.SHA256Bytes != 0 || meta.SHA256ReadBytes != 1024 || meta.SHA256 != "" {
 		t.Fatalf("超大文件哈希应限量读取并标记不完整: %+v", meta)
 	}
 }
