@@ -227,6 +227,15 @@ func (s *backgroundScheduler) Allow(task backgroundTask) bool {
 	return ok
 }
 
+// AllowMore 判断当前是否还剩时间预算继续执行非关键后台任务（长任务分批停止条件）。
+// 核心高危持久化任务不受此限制。
+func (s *backgroundScheduler) AllowMore() bool {
+	if s == nil {
+		return true
+	}
+	return s.RemainingMS() > 0
+}
+
 // RemainingMS 返回本轮剩余时间预算（毫秒），供长任务分批执行决策。
 func (s *backgroundScheduler) RemainingMS() int64 {
 	if s == nil {

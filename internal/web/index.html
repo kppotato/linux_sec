@@ -424,7 +424,7 @@ function renderDetail(){
       <div><div class="k">Spool 高危持久化失败</div><div class="v">${ah.spool_high_dropped_total||0}</div></div>
       <div><div class="k">Spool 隔离 / 失败 / 删除同步失败</div><div class="v">${ah.spool_quarantined_total||0} / ${ah.spool_quarantine_failed_total||0} / ${ah.spool_delete_sync_failed_total||0}</div></div>
       <div><div class="k">外部缺失 / 超大异常文件</div><div class="v">WAL ${ah.wal_missing_total||0}/${ah.wal_oversized_total||0} · Spool ${ah.spool_missing_total||0}/${ah.spool_oversized_total||0}</div></div>
-      <div><div class="k">隔离原子移动能力</div><div class="v">${ah.quarantine_atomic_move_unsupported_total?`不可用（${ah.quarantine_atomic_move_unsupported_total} 次，按文件系统冷却重试中）`:"可用"}</div></div>
+      <div><div class="k">隔离原子移动能力</div><div class="v">${ah.quarantine_atomic_move_unsupported_total?`不可用（${ah.quarantine_atomic_move_unsupported_total} 次，按文件系统冷却重试中）`:"可用"}${cs.perf?.quarantine_cooldown_fs?` · 冷却文件系统 ${cs.perf.quarantine_cooldown_fs} 个`:""}</div></div>
       ${(()=>{const e=cs.perf?.quarantine_move_errors; if(!e||!Object.keys(e).length) return "";
         const names={unsupported:"不支持",permission:"权限",readonly:"只读",cross_device:"跨设备",io:"I/O",other:"其他"};
         return `<div><div class="k">隔离移动错误分类</div><div class="v">${Object.entries(e).map(([k,v])=>`${names[k]||k} ${v}`).join(" · ")}</div></div>`;})()}

@@ -603,6 +603,10 @@ func spoolQuarantineBudget(dir, path, reason string, budget *quarantineBudget) b
 	if budget != nil && !budget.allowFile() {
 		return false
 	}
+	// 单轮时间预算耗尽时停止非紧急隔离，保留文件待下轮继续（不影响高危持久化）。
+	if !defaultBackground.AllowMore() {
+		return false
+	}
 	size := int64(0)
 	if info, err := os.Stat(path); err == nil {
 		size = info.Size()

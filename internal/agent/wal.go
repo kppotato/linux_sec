@@ -607,7 +607,7 @@ func (w *eventWAL) retryQuarantineLocked() {
 	}
 	budget := newQuarantineBudget(walQuarantineRetryPerRound, walQuarantineHashBudgetPerRound)
 	done := 0
-	for i := 0; i < len(ids) && budget.allowFile(); i++ {
+	for i := 0; i < len(ids) && budget.allowFile() && defaultBackground.AllowMore(); i++ {
 		id := ids[(start+i)%len(ids)]
 		e, ok := w.entries[id]
 		if !ok || e.pendingQuarantine == "" {

@@ -96,13 +96,21 @@ func TestBackgroundDurationBudgetStrict(t *testing.T) {
 	if !ok || s.RemainingMS() != 40 {
 		t.Fatalf("首个任务应预留 60ms，剩余 40ms，实际 remaining=%d", s.RemainingMS())
 	}
-	if _, ok := s.Reserve(bgTaskQuarantine, 1, 0, 50); ok {
+	if _, ok := s.Reserve(bgTaskQuarantine, 1, 0, 100); ok {
 		t.Fatal("剩余时间不足时应拒绝新任务")
+	}
+	if s.AllowMore() != true {
+		t.Fatal("仍有 40ms 剩余时间预算时应允许继续")
+	}
+	l2, ok := s.Reserve(bgTaskQuarantine, 1, 0, 40)
+	if !ok || s.AllowMore() {
+		t.Fatal("用尽剩余时间后应继续允许当前任务但阻止后续任务")
 	}
 	_, timeouts, _, _ := s.Stats()
 	if timeouts == 0 {
 		t.Fatal("时间预算不足应计入超时次数")
 	}
+	l2.Release()
 	l1.Settle(0, 20*time.Millisecond) // 实际仅用 20ms，释放 40ms 未用预留
 	if s.RemainingMS() != 80 {
 		t.Fatalf("结算后剩余时间预算应为 80ms，实际 %d", s.RemainingMS())

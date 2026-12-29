@@ -410,8 +410,11 @@ func Execute(args []string) int {
 			}
 		}
 		bgDeferred, bgTimeouts, bgReadBytes, bgDurMS := defaultBackground.Stats()
+		// 周期触发冷却表过期项清理并统计当前冷却文件系统数量（不常驻额外 goroutine）。
+		cooldownFS := QuarantineCooldownFSCount()
 		perf := rm.SampleWithProfile(now, queueLen, queueCap, queueDropped, 0, auditLost,
 			scanDur, scanCount, deepSkipped, SampleProfile{
+				QuarantineCooldownFS:    cooldownFS,
 				BackgroundDeferredTasks: bgDeferred,
 				BackgroundTimeoutTasks:  bgTimeouts,
 				BackgroundReadBytes:     bgReadBytes,

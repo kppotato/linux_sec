@@ -211,6 +211,7 @@ type PerfStatus struct {
 	WALOversized                    int64            `json:"wal_oversized_total,omitempty"`
 	QuarantineAtomicMoveUnsupported int64            `json:"quarantine_atomic_move_unsupported_total,omitempty"`
 	QuarantineMoveErrors            map[string]int64 `json:"quarantine_move_errors,omitempty"`
+	QuarantineCooldownFS            int              `json:"quarantine_cooldown_fs,omitempty"`
 	BackgroundDeferredTasks         int64            `json:"background_deferred_tasks_total,omitempty"`
 	BackgroundTimeoutTasks          int64            `json:"background_timeout_tasks_total,omitempty"`
 	BackgroundReadBytes             int64            `json:"background_read_bytes_total,omitempty"`
