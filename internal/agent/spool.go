@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -47,6 +48,8 @@ var (
 	spoolDeleteSyncFailed int64
 	// spoolMissing 发现 spool 文件已不存在（外部删除/并发删除）的次数。
 	spoolMissing int64
+	// spoolOversized 发现超过单文件上限的异常 spool 文件次数（不读取内容，直接隔离）。
+	spoolOversized int64
 )
 
 var (
@@ -72,6 +75,9 @@ func SpoolDeleteSyncFailed() int64 { return atomic.LoadInt64(&spoolDeleteSyncFai
 
 // SpoolMissing 返回发现 spool 文件已不存在（外部删除/并发删除）的次数。
 func SpoolMissing() int64 { return atomic.LoadInt64(&spoolMissing) }
+
+// SpoolOversized 返回发现超过单文件上限的异常 spool 文件次数。
+func SpoolOversized() int64 { return atomic.LoadInt64(&spoolOversized) }
 
 // spoolCleanupStatus 返回当前 spool 清理状态是否不确定（最近一次删除目录同步失败后尚无成功同步）
 // 以及最近一次失败/成功时间。
@@ -118,6 +124,7 @@ type SpoolStats struct {
 	QuarantineFailed int64
 	DeleteSyncFailed int64
 	Missing          int64
+	Oversized        int64
 }
 
 // spoolIndex 单个 spool 目录的增量容量索引。
@@ -391,6 +398,28 @@ func (idx *spoolIndex) scanLocked(now time.Time) error {
 		if err != nil {
 			continue
 		}
+		if DefaultSpoolMaxFileBytes > 0 && info.Size() > DefaultSpoolMaxFileBytes {
+			// 超过单文件上限的异常文件：不读取内容，直接隔离（避免把超大文件读入内存）。
+			atomic.AddInt64(&spoolDropped, 1)
+			atomic.AddInt64(&spoolOversized, 1)
+			res := quarantineFile("spool", p, filepath.Join(idx.dir, "quarantine"),
+				"spool 文件超过单文件上限（oversized）", syncDirFn)
+			if res.Err != nil {
+				atomic.AddInt64(&spoolQuarantineFailed, 1)
+			}
+			if res.NotFound {
+				atomic.AddInt64(&spoolMissing, 1)
+				continue
+			}
+			if res.Moved {
+				atomic.AddInt64(&spoolQuarantined, 1)
+				continue
+			}
+			sf := spoolFile{path: p, size: info.Size(), modTime: info.ModTime(), highRisk: true}
+			files[p] = sf
+			highBytes += sf.size
+			continue
+		}
 		meta, _, ok := spoolRead(p)
 		if !ok {
 			// 完整性校验失败或元数据损坏：移入 quarantine 保留证据（不直接删除），
@@ -476,6 +505,15 @@ func (idx *spoolIndex) evictNormalLocked(target int64) {
 		// 批量淘汰后统一同步目录一次，避免逐文件 fsync。
 		syncSpoolDir(idx.dir)
 	}
+}
+
+// spoolFileOversized 判断 spool 文件是否超过单文件上限（不读取内容）。
+func spoolFileOversized(path string) bool {
+	if DefaultSpoolMaxFileBytes <= 0 {
+		return false
+	}
+	info, err := os.Stat(path)
+	return err == nil && info.Size() > DefaultSpoolMaxFileBytes
 }
 
 // spoolDelete 删除单个 spool 文件并增量更新容量索引；返回是否实际删除。
@@ -566,6 +604,7 @@ func spoolSnapshot(dir string) SpoolStats {
 		QuarantineFailed: SpoolQuarantineFailed(),
 		DeleteSyncFailed: SpoolDeleteSyncFailed(),
 		Missing:          SpoolMissing(),
+		Oversized:        SpoolOversized(),
 	}
 	for _, f := range idx.files {
 		st.Pending++
@@ -578,10 +617,32 @@ func spoolSnapshot(dir string) SpoolStats {
 	return st
 }
 
-// spoolRead 读取并校验 spool 文件，返回结构化元数据与原始 payload。
+// spoolRead 读取并校验 spool 文件（默认按单文件上限限量读取），返回结构化元数据与原始 payload。
 // 兼容旧版裸 JSON；payload_hash 不匹配时判定为损坏。
 func spoolRead(path string) (spoolMetadata, []byte, bool) {
-	data, err := os.ReadFile(path)
+	return spoolReadLimit(path, DefaultSpoolMaxFileBytes)
+}
+
+// spoolReadLimit 读取并校验 spool 文件，先检查文件大小，超过 maxBytes 直接判定不可用（不读取完整内容）；
+// 读取时使用 LimitReader(maxBytes+1) 防止文件在校验期间增长导致内存峰值。
+func spoolReadLimit(path string, maxBytes int64) (spoolMetadata, []byte, bool) {
+	f, err := os.Open(path)
+	if err != nil {
+		return spoolMetadata{}, nil, false
+	}
+	defer f.Close()
+	if fi, err := f.Stat(); err == nil && maxBytes > 0 && fi.Size() > maxBytes {
+		return spoolMetadata{}, nil, false
+	}
+	var data []byte
+	if maxBytes > 0 {
+		data, err = io.ReadAll(io.LimitReader(f, maxBytes+1))
+		if err == nil && int64(len(data)) > maxBytes {
+			return spoolMetadata{}, nil, false
+		}
+	} else {
+		data, err = io.ReadAll(f)
+	}
 	if err != nil {
 		return spoolMetadata{}, nil, false
 	}

@@ -206,7 +206,9 @@ type PerfStatus struct {
 	SpoolQuarantineFailed    int64         `json:"spool_quarantine_failed_total,omitempty"`
 	SpoolDeleteSyncFailed    int64         `json:"spool_delete_sync_failed_total,omitempty"`
 	SpoolMissing             int64         `json:"spool_missing_total,omitempty"`
+	SpoolOversized           int64         `json:"spool_oversized_total,omitempty"`
 	WALMissing               int64         `json:"wal_missing_total,omitempty"`
+	WALOversized             int64         `json:"wal_oversized_total,omitempty"`
 	DeliveryCleanupUncertain bool          `json:"delivery_cleanup_uncertain,omitempty"`
 	LastCleanupSyncFailedAt  time.Time     `json:"last_cleanup_sync_failed_at,omitempty"`
 	LastCleanupSyncSuccessAt time.Time     `json:"last_cleanup_sync_success_at,omitempty"`
@@ -319,7 +321,9 @@ type AgentHealth struct {
 	SpoolQuarantineFailed    int64     `json:"spool_quarantine_failed_total,omitempty"`
 	SpoolDeleteSyncFailed    int64     `json:"spool_delete_sync_failed_total,omitempty"`
 	SpoolMissing             int64     `json:"spool_missing_total,omitempty"`
+	SpoolOversized           int64     `json:"spool_oversized_total,omitempty"`
 	WALMissing               int64     `json:"wal_missing_total,omitempty"`
+	WALOversized             int64     `json:"wal_oversized_total,omitempty"`
 	LastProcSnapshotAt       time.Time `json:"last_proc_snapshot_at,omitempty"`
 	LastProcSnapshotComplete bool      `json:"last_proc_snapshot_complete,omitempty"`
 	LastMapsCheckAt          time.Time `json:"last_maps_check_at,omitempty"`

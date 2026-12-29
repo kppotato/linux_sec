@@ -50,6 +50,7 @@ type ReliabilityStats struct {
 	WALSyncFailed       int64     `json:"wal_sync_failed_total"` // 写入阶段目录 fsync 失败
 	WALAckSyncFailed    int64     `json:"wal_ack_sync_failed_total"`
 	WALMissing          int64     `json:"wal_missing_total"`
+	WALOversized        int64     `json:"wal_oversized_total"`
 	WALCleanupUncertain bool      `json:"wal_cleanup_uncertain"`
 	WALCleanupFailedAt  time.Time `json:"wal_cleanup_failed_at,omitempty"`
 	WALCleanupSuccessAt time.Time `json:"wal_cleanup_success_at,omitempty"`
@@ -167,6 +168,7 @@ func (p *auditPump) syncWALStatsLocked() {
 	p.reliability.WALSyncFailed = b.SyncFailed
 	p.reliability.WALAckSyncFailed = b.AckSyncFailed
 	p.reliability.WALMissing = b.Missing
+	p.reliability.WALOversized = b.Oversized
 	p.reliability.WALCleanupUncertain = b.CleanupUncertain
 	p.reliability.WALCleanupFailedAt = b.LastCleanupFailedAt
 	p.reliability.WALCleanupSuccessAt = b.LastCleanupSuccessAt

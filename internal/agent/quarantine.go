@@ -75,27 +75,52 @@ func hashFileLimited(path string, maxBytes int64) (hash string, readBytes int64,
 }
 
 // uniqueQuarantinePath 在隔离目录中生成不存在的目标文件名：
-// 优先使用原名；冲突时使用纳秒时间戳 + 原子序号并逐个检查，绝不覆盖已有隔离证据。
+// 使用 Lstat 检查（断开的符号链接也视为已存在，不会被当作空位覆盖）；
+// 冲突时使用纳秒时间戳 + 原子序号并逐个检查；Stat 返回非 NotExist 错误时禁止继续移动。
 func uniqueQuarantinePath(qdir, base string) (string, error) {
 	dst := filepath.Join(qdir, base)
-	_, err := os.Stat(dst)
+	_, err := os.Lstat(dst)
 	if os.IsNotExist(err) {
 		return dst, nil
 	}
 	if err != nil {
-		// Stat 返回非 NotExist 错误（权限/IO）：禁止继续 rename，避免覆盖或误判。
+		// Lstat 返回非 NotExist 错误（权限/IO）：禁止继续 rename，避免覆盖或误判。
 		return "", fmt.Errorf("检查隔离目标失败: %w", err)
 	}
 	for i := 0; i < 16; i++ {
 		seq := atomic.AddUint64(&quarantineSeq, 1)
 		cand := filepath.Join(qdir, fmt.Sprintf("%s.%d.%d", base, time.Now().UnixNano(), seq))
-		if _, err := os.Stat(cand); os.IsNotExist(err) {
+		if _, err := os.Lstat(cand); os.IsNotExist(err) {
 			return cand, nil
 		} else if err != nil {
 			return "", fmt.Errorf("检查隔离目标失败: %w", err)
 		}
 	}
 	return "", errors.New("无法生成唯一隔离文件名")
+}
+
+// moveIntoQuarantine 以原子 no-replace 方式把源文件移入隔离目录：
+// 目标在检查后被并发创建（EEXIST）时重新选择唯一名称重试，任何情况下都不覆盖已有隔离证据。
+func moveIntoQuarantine(srcPath, qdir string) (string, error) {
+	base := filepath.Base(srcPath)
+	dst, err := uniqueQuarantinePath(qdir, base)
+	if err != nil {
+		return "", err
+	}
+	for i := 0; i < 8; i++ {
+		if err := renameNoReplace(srcPath, dst); err != nil {
+			if os.IsExist(err) {
+				dst, err = uniqueQuarantinePath(qdir, base)
+				if err != nil {
+					return "", err
+				}
+				continue
+			}
+			return "", fmt.Errorf("移入隔离目录失败: %w", err)
+		}
+		return dst, nil
+	}
+	return "", errors.New("无法生成唯一隔离文件名（多次目标冲突）")
 }
 
 // quarantineFile 统一 WAL / spool 的损坏文件隔离流程（绝不直接删除原始证据）：
@@ -106,6 +131,11 @@ func uniqueQuarantinePath(qdir, base string) (string, error) {
 // 任何一步失败都尽量保持可恢复状态，返回 Moved 表示文件是否已移离原目录，NotFound 表示原文件已不存在，
 // Err 汇总失败步骤。
 func quarantineFile(source, srcPath, qdir, reason string, syncFn func(string) error) QuarantineResult {
+	return quarantineFileLimit(source, srcPath, qdir, reason, syncFn, quarantineHashMaxBytes)
+}
+
+// quarantineFileLimit 同 quarantineFile，但允许调用方限制本次哈希读取的最大字节数（如 WAL 重试的每轮哈希预算）。
+func quarantineFileLimit(source, srcPath, qdir, reason string, syncFn func(string) error, maxHash int64) QuarantineResult {
 	if syncFn == nil {
 		syncFn = syncDirFn
 	}
@@ -120,13 +150,10 @@ func quarantineFile(source, srcPath, qdir, reason string, syncFn func(string) er
 		// 隔离目录不可用：原文件保留在原位置，Moved=false，由调用方保留索引后续重试。
 		return QuarantineResult{Err: fmt.Errorf("创建隔离目录失败: %w", err)}
 	}
-	dst, err := uniqueQuarantinePath(qdir, filepath.Base(srcPath))
+	dst, err := moveIntoQuarantine(srcPath, qdir)
 	if err != nil {
+		// 移动失败：原文件仍在原位置（或目标冲突无法安全移动），不删除，Moved=false。
 		return QuarantineResult{Err: err}
-	}
-	if err := os.Rename(srcPath, dst); err != nil {
-		// rename 失败：原文件仍在原位置，不删除，Moved=false。
-		return QuarantineResult{Err: fmt.Errorf("移入隔离目录失败: %w", err)}
 	}
 	// rename 成功：原路径已不存在，后续无论 fsync/meta 是否失败都视为已移动（保留隔离文件并告警）。
 	res := QuarantineResult{Moved: true, Path: dst}
@@ -139,7 +166,7 @@ func quarantineFile(source, srcPath, qdir, reason string, syncFn func(string) er
 	}
 	// 仅隔离时流式计算一次 SHA256（限量读取）；哈希失败/超限不影响隔离结果，也不重新移动证据。
 	hashStart := time.Now()
-	hash, hashBytes, hashIncomplete, hashErr := hashFileLimited(dst, quarantineHashMaxBytes)
+	hash, hashBytes, hashIncomplete, hashErr := hashFileLimited(dst, maxHash)
 	hashDur := time.Since(hashStart).Milliseconds()
 	if hashErr != nil {
 		errs = append(errs, fmt.Errorf("读取隔离文件计算 SHA256 失败: %w", hashErr))

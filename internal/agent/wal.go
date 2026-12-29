@@ -18,7 +18,13 @@ import (
 const (
 	defaultWALMaxBytes int64 = 64 << 20
 	walMaxFileBytes    int64 = 256 << 10
+	// walQuarantineRetryPerRound 单轮 Pending 最多重试隔离的异常文件数：
+	// 正常事件分页（limit）与异常隔离重试分开，避免一次补发顺带处理几千个异常文件造成磁盘 I/O 峰值。
+	walQuarantineRetryPerRound = 8
 )
+
+// walQuarantineHashBudgetPerRound 单轮隔离重试的 SHA256 读取总字节预算（测试可调）。
+var walQuarantineHashBudgetPerRound int64 = 8 << 20
 
 var errWALFull = errors.New("高危事件 WAL 已达独立容量上限")
 
@@ -61,6 +67,8 @@ type WALBacklog struct {
 	QuarantineFailed int64
 	// Missing 发现 WAL 文件已不存在（外部删除/并发删除）的次数：从索引移除并记录外部缺失。
 	Missing int64
+	// Oversized 发现超过单文件上限的异常 WAL 文件次数（不读取内容，直接隔离）。
+	Oversized int64
 	// AckSyncFailed ACK 删除后目录 fsync 失败累计次数（本地清理不确定，可能导致重启后重复上报）。
 	AckSyncFailed int64
 	// LastCleanupFailedAt / LastCleanupSuccessAt 最近一次清理目录同步失败/成功时间；
@@ -97,11 +105,14 @@ type eventWAL struct {
 	quarantined          int64
 	quarantineFailed     int64
 	missing              int64
+	oversized            int64
 	syncFailed           int64
 	ackSyncFailed        int64
 	lastCleanupFailedAt  time.Time
 	lastCleanupSuccessAt time.Time
 	lastWriteAt          time.Time
+	// qCursor 隔离重试独立游标：每轮从不同位置开始，避免异常文件长期集中在队列前面导致处理不均。
+	qCursor int
 	// dirty 表示存在已 rename 但尚未成功目录 fsync 的文件：下次写批次必须重试目录同步。
 	dirty bool
 	seq   uint64
@@ -137,10 +148,15 @@ func walEventID(ev model.BehaviorEvent) string {
 // 返回值区分"文件是否已移走"：Moved=false 时原文件仍在 WAL 目录，调用方必须保留索引后续重试；
 // Moved=true 时原路径已不存在，调用方从索引移除并保留隔离文件；任一步失败均计入 quarantineFailed。
 func (w *eventWAL) quarantineLocked(path, reason string) QuarantineResult {
+	return w.quarantineLockedLimit(path, reason, quarantineHashMaxBytes)
+}
+
+// quarantineLockedLimit 同 quarantineLocked，但限制本次隔离哈希读取的最大字节数（供每轮哈希预算控制）。
+func (w *eventWAL) quarantineLockedLimit(path, reason string, maxHash int64) QuarantineResult {
 	if w.dir == "" {
 		return QuarantineResult{Err: errors.New("WAL 目录为空")}
 	}
-	res := quarantineFile("wal", path, filepath.Join(w.dir, "quarantine"), reason, syncDirFn)
+	res := quarantineFileLimit("wal", path, filepath.Join(w.dir, "quarantine"), reason, syncDirFn, maxHash)
 	if res.NotFound {
 		// 文件已不存在（外部删除/并发删除）：从索引移除并记录外部缺失，不算隔离成功也不算正常 ACK。
 		w.missing++
@@ -218,7 +234,17 @@ func (w *eventWAL) ensureIndexLocked() error {
 		if err != nil {
 			continue
 		}
-		meta, payload, ok := spoolRead(p)
+		if info.Size() > walMaxFileBytes {
+			// 超过单文件上限的异常文件：不读取内容（避免内存峰值），直接标记 oversized 并隔离。
+			w.failed++
+			w.oversized++
+			res := w.quarantineLocked(p, "WAL 文件超过单文件上限（oversized）")
+			if !res.Moved && !res.NotFound {
+				w.trackUnquarantinedLocked("corrupt", name, p, info.Size(), info.ModTime())
+			}
+			continue
+		}
+		meta, payload, ok := spoolReadLimit(p, walMaxFileBytes)
 		if !ok {
 			w.failed++
 			w.readFailed++
@@ -522,6 +548,68 @@ func (w *eventWAL) Replay() []model.BehaviorEvent {
 	return w.Pending(0, nil)
 }
 
+// retryQuarantineLocked 重试隔离失败遗留的异常文件（损坏/重复）：
+//   - 与正常事件分页（limit）分开，单轮最多重试 walQuarantineRetryPerRound 个文件；
+//   - 单轮 SHA256 读取总字节受 walQuarantineHashBudgetPerRound 约束；
+//   - 使用独立游标 qCursor 轮转，避免异常文件长期集中在队列前面；
+//   - 只重试隔离，绝不把异常文件作为正常事件输出。
+func (w *eventWAL) retryQuarantineLocked() {
+	if w.dir == "" {
+		return
+	}
+	var ids []string
+	for _, id := range w.order {
+		if e, ok := w.entries[id]; ok && e.pendingQuarantine != "" {
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) == 0 {
+		w.qCursor = 0
+		return
+	}
+	start := w.qCursor % len(ids)
+	if start < 0 {
+		start = 0
+	}
+	done := 0
+	var hashSpent int64
+	for i := 0; i < len(ids) && done < walQuarantineRetryPerRound; i++ {
+		id := ids[(start+i)%len(ids)]
+		e, ok := w.entries[id]
+		if !ok || e.pendingQuarantine == "" {
+			continue
+		}
+		cost := e.size
+		if quarantineHashMaxBytes > 0 && cost > quarantineHashMaxBytes {
+			cost = quarantineHashMaxBytes
+		}
+		if done > 0 && walQuarantineHashBudgetPerRound > 0 && hashSpent+cost > walQuarantineHashBudgetPerRound {
+			break
+		}
+		reason := "读取 WAL 文件失败或校验不通过"
+		if e.pendingQuarantine == "duplicate" {
+			reason = "重复事件 ID（隔离重试）"
+		}
+		maxHash := quarantineHashMaxBytes
+		if walQuarantineHashBudgetPerRound > 0 && done > 0 {
+			if rem := walQuarantineHashBudgetPerRound - hashSpent; rem > 0 && (maxHash <= 0 || rem < maxHash) {
+				maxHash = rem
+			}
+		}
+		res := w.quarantineLockedLimit(e.path, reason, maxHash)
+		hashSpent += cost
+		done++
+		if res.Moved || res.NotFound {
+			w.bytes -= e.size
+			if w.bytes < 0 {
+				w.bytes = 0
+			}
+			delete(w.entries, id)
+		}
+	}
+	w.qCursor = (start + done) % len(ids)
+}
+
 // Pending 按写入顺序分页读取未 ACK 事件；skip 中的 EventID 跳过（已入内存队列或在途）。
 // limit<=0 表示不限制；每次只把本页 payload 读入内存，避免 WAL 积压时一次性占满内存。
 func (w *eventWAL) Pending(limit int, skip map[string]struct{}) []model.BehaviorEvent {
@@ -533,6 +621,8 @@ func (w *eventWAL) Pending(limit int, skip map[string]struct{}) []model.Behavior
 	if err := w.ensureIndexLocked(); err != nil {
 		return nil
 	}
+	// 异常隔离重试独立于正常事件分页（limit）与游标，受单轮数量与哈希字节预算约束。
+	w.retryQuarantineLocked()
 	var out []model.BehaviorEvent
 	for _, id := range w.order {
 		if limit > 0 && len(out) >= limit {
@@ -543,20 +633,7 @@ func (w *eventWAL) Pending(limit int, skip map[string]struct{}) []model.Behavior
 			continue
 		}
 		if e.pendingQuarantine != "" {
-			// 隔离失败遗留的异常文件（损坏/重复）：只重试隔离，绝不作为正常事件输出。
-			reason := "读取 WAL 文件失败或校验不通过"
-			if e.pendingQuarantine == "duplicate" {
-				reason = "重复事件 ID（隔离重试）"
-			}
-			res := w.quarantineLocked(e.path, reason)
-			if !res.Moved && !res.NotFound {
-				continue // 文件仍在原目录：保留索引与容量占用，下轮继续重试
-			}
-			w.bytes -= e.size
-			if w.bytes < 0 {
-				w.bytes = 0
-			}
-			delete(w.entries, id)
+			// 隔离失败遗留的异常文件已由 retryQuarantineLocked 按预算处理：绝不作为正常事件输出。
 			continue
 		}
 		if skip != nil {
@@ -564,7 +641,7 @@ func (w *eventWAL) Pending(limit int, skip map[string]struct{}) []model.Behavior
 				continue
 			}
 		}
-		meta, payload, ok := spoolRead(e.path)
+		meta, payload, ok := spoolReadLimit(e.path, walMaxFileBytes)
 		if !ok {
 			// 损坏/读取失败文件：移入隔离目录并显式计数，不删除证据、不重复上报损坏内容。
 			if e.pendingQuarantine == "" {
@@ -678,6 +755,7 @@ func (w *eventWAL) Backlog() WALBacklog {
 		SyncFailed:           w.syncFailed,
 		QuarantineFailed:     w.quarantineFailed,
 		Missing:              w.missing,
+		Oversized:            w.oversized,
 		AckSyncFailed:        w.ackSyncFailed,
 		LastCleanupFailedAt:  w.lastCleanupFailedAt,
 		LastCleanupSuccessAt: w.lastCleanupSuccessAt,

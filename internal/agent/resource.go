@@ -148,6 +148,7 @@ type SampleProfile struct {
 	WALSyncFailed       int64
 	WALAckSyncFailed    int64
 	WALMissing          int64
+	WALOversized        int64
 	WALCleanupUncertain bool
 	WALCleanupFailedAt  time.Time
 	WALCleanupSuccessAt time.Time
@@ -224,6 +225,7 @@ func (rm *ResourceManager) SampleWithProfile(now time.Time, queueLen, queueCap i
 		SpoolQuarantineFailed:     SpoolQuarantineFailed(),
 		SpoolDeleteSyncFailed:     SpoolDeleteSyncFailed(),
 		SpoolMissing:              SpoolMissing(),
+		SpoolOversized:            SpoolOversized(),
 		WALPending:                profile.WALPending,
 		WALMaxPending:             profile.WALMaxPending,
 		WALBytes:                  profile.WALBytes,
@@ -237,6 +239,7 @@ func (rm *ResourceManager) SampleWithProfile(now time.Time, queueLen, queueCap i
 		WALIndexFailed:            profile.WALIndexFailed,
 		WALSyncFailed:             profile.WALSyncFailed,
 		WALMissing:                profile.WALMissing,
+		WALOversized:              profile.WALOversized,
 		WALRetry:                  profile.WALRetry,
 		WALCapacityPercent:        profile.WALCapacityPct,
 		WALNearFull:               profile.WALNearFull,
@@ -703,6 +706,9 @@ func EvaluateCollectHealth(cs *model.CollectStatus, perf *model.PerfStatus, scan
 		}
 		if perf.SpoolMissing > 0 || perf.WALMissing > 0 {
 			reasons = append(reasons, "发现 WAL/spool 文件已不存在（外部删除/并发删除），已从索引移除并记录外部缺失")
+		}
+		if perf.SpoolOversized > 0 || perf.WALOversized > 0 {
+			reasons = append(reasons, "发现超过单文件上限的异常 WAL/spool 文件（未读取内容，已直接隔离）")
 		}
 		if perf.DeliveryCleanupUncertain {
 			reasons = append(reasons, "本地清理状态不确定（服务端已确认但删除后目录同步尚未成功，重启后可能重复上报，服务端需幂等）")

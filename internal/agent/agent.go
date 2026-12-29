@@ -760,6 +760,11 @@ func drainSpoolWithAck(ctx context.Context, opt Options, maxFiles int) (int, []s
 			break
 		}
 		path := filepath.Join(opt.SpoolDir, name)
+		if spoolFileOversized(path) {
+			// 超过单文件上限的异常文件：不读取内容，直接隔离。
+			spoolQuarantine(opt.SpoolDir, path, "spool 文件超过单文件上限（oversized）")
+			continue
+		}
 		_, data, ok := spoolRead(path)
 		if !ok {
 			// payload_hash 校验失败 / 文件损坏：移入 quarantine 保留证据，不直接删除也不无限重试。
@@ -846,6 +851,7 @@ func buildAgentHealth(now time.Time, opt Options, tailer *behavior.AuditTailer, 
 		ah.WALQuarantined = rel.WALQuarantined
 		ah.WALQuarantineFailed = rel.WALQuarantineFailed
 		ah.WALMissing = rel.WALMissing
+		ah.WALOversized = rel.WALOversized
 		walCleanupUncertain = rel.WALCleanupUncertain
 		walCleanupFailAt = rel.WALCleanupFailedAt
 		walCleanupSuccAt = rel.WALCleanupSuccessAt
@@ -866,6 +872,8 @@ func buildAgentHealth(now time.Time, opt Options, tailer *behavior.AuditTailer, 
 	ah.SpoolQuarantineFailed = st.QuarantineFailed
 	ah.SpoolDeleteSyncFailed = st.DeleteSyncFailed
 	ah.SpoolMissing = st.Missing
+	ah.SpoolOversized = st.Oversized
+	ah.SpoolOversized = st.Oversized
 	// 清理不确定是"当前状态"：最近一次删除目录同步失败后尚无成功同步才为 true，后续成功即恢复；
 	// 累计失败次数仅作历史指标，不代表当前仍未清理完成。
 	spUncertain, spFailAt, spSuccAt := spoolCleanupStatus()
