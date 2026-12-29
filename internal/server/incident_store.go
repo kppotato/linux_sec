@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"log"
 	"os"
 	"path/filepath"
 	"sort"
@@ -12,24 +13,103 @@ import (
 	"mtime.com/linux_Sentinel_Sec/internal/model"
 )
 
-const incidentMaxPerAgent = 200
+const (
+	incidentMaxPerAgent = 200
+	// incidentFlushInterval 入侵节点持久化批量刷盘间隔：Apply 只标记脏主机，
+	// 后台按该间隔合并写盘，避免每收到一次上报就整文件序列化 + 重写。
+	incidentFlushInterval = 500 * time.Millisecond
+)
 
 // incidentStore 入侵节点存储：每主机一个文件 data/incidents/<agent>.json。
 // 按 IncidentID 幂等合并、按 EventID 去重信号；已人工关闭的节点不会被旧数据重新打开，
 // 只有出现新的行为信号（新 EventID/Count 增长）才会重新进入 ongoing。
+// 写入采用脏标记 + 后台定时批量刷盘；人工关闭（Close）同步落盘，退出时 Close() 兜底刷盘。
 type incidentStore struct {
-	mu    sync.RWMutex
-	dir   string
-	nodes map[string][]*model.IntrusionNode // agentID -> nodes
+	mu            sync.RWMutex
+	dir           string
+	nodes         map[string][]*model.IntrusionNode // agentID -> nodes
+	dirty         map[string]bool                   // 待刷盘的主机
+	flushInterval time.Duration
+	stopCh        chan struct{}
+	doneCh        chan struct{}
+	closeOnce     sync.Once
 }
 
 func newIncidentStore(dir string) (*incidentStore, error) {
+	return newIncidentStoreWithInterval(dir, incidentFlushInterval)
+}
+
+// newIncidentStoreWithInterval interval<=0 表示关闭后台刷盘（每次 Apply 同步落盘，便于测试/调试）。
+func newIncidentStoreWithInterval(dir string, interval time.Duration) (*incidentStore, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
-	s := &incidentStore{dir: dir, nodes: map[string][]*model.IntrusionNode{}}
+	s := &incidentStore{
+		dir:           dir,
+		nodes:         map[string][]*model.IntrusionNode{},
+		dirty:         map[string]bool{},
+		flushInterval: interval,
+		stopCh:        make(chan struct{}),
+		doneCh:        make(chan struct{}),
+	}
 	s.load()
+	if interval > 0 {
+		go s.flushLoop()
+	} else {
+		close(s.doneCh)
+	}
 	return s, nil
+}
+
+func (s *incidentStore) flushLoop() {
+	t := time.NewTicker(s.flushInterval)
+	defer t.Stop()
+	defer close(s.doneCh)
+	for {
+		select {
+		case <-s.stopCh:
+			return
+		case <-t.C:
+			s.mu.Lock()
+			if err := s.flushDirtyLocked(); err != nil {
+				log.Printf("[server] 入侵节点刷盘失败: %v", err)
+			}
+			s.mu.Unlock()
+		}
+	}
+}
+
+// Flush 立即把所有脏主机的入侵节点写入磁盘（测试、退出前调用）。
+func (s *incidentStore) Flush() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.flushDirtyLocked()
+}
+
+// Shutdown 停止后台刷盘并把剩余脏数据落盘，可重复调用。
+func (s *incidentStore) Shutdown() {
+	s.closeOnce.Do(func() {
+		if s.flushInterval > 0 {
+			close(s.stopCh)
+			<-s.doneCh
+		}
+		_ = s.Flush()
+	})
+}
+
+// flushDirtyLocked 写入所有标记为脏的主机；失败的主机保留脏标记，下个周期重试。
+func (s *incidentStore) flushDirtyLocked() error {
+	var firstErr error
+	for agentID := range s.dirty {
+		if err := s.flushLocked(agentID); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		delete(s.dirty, agentID)
+	}
+	return firstErr
 }
 
 func (s *incidentStore) path(agentID string) string {
@@ -66,6 +146,7 @@ func (s *incidentStore) load() {
 				if n.AgentID == "" {
 					n.AgentID = agentID
 				}
+				sanitizeIncident(n)
 				valid = append(valid, n)
 			}
 		}
@@ -104,11 +185,16 @@ func (s *incidentStore) Apply(rep *model.IncidentReport) (accepted int, err erro
 	for _, n := range list {
 		byID[n.IncidentID] = n
 	}
-	for i := range rep.Nodes {
-		in := rep.Nodes[i]
+	nodes := rep.Nodes
+	if len(nodes) > incidentMaxNodesPerReport {
+		nodes = nodes[len(nodes)-incidentMaxNodesPerReport:]
+	}
+	for i := range nodes {
+		in := nodes[i]
 		if in.IncidentID == "" {
 			continue
 		}
+		sanitizeIncident(&in)
 		if in.AgentID == "" {
 			in.AgentID = rep.AgentID
 		}
@@ -135,7 +221,11 @@ func (s *incidentStore) Apply(rep *model.IncidentReport) (accepted int, err erro
 	}
 	list = pruneIncidents(list, now)
 	s.nodes[rep.AgentID] = list
-	return accepted, s.flushLocked(rep.AgentID)
+	if s.flushInterval <= 0 {
+		return accepted, s.flushLocked(rep.AgentID)
+	}
+	s.dirty[rep.AgentID] = true
+	return accepted, nil
 }
 
 // mergeIncident 合并增量：信号按 EventID 去重追加；状态以 incoming 为准，但已 closed 的节点
@@ -418,7 +508,12 @@ func (s *incidentStore) Close(agentID, id, by, reason string, now time.Time) (mo
 				n.ClosedAt = now
 				n.StateReason = reason
 				n.StateHistory = append(n.StateHistory, model.StateChange{State: model.StateClosed, Reason: reason, At: now})
-				_ = s.flushLocked(aid)
+				// 人工关闭属于用户操作，同步落盘，避免进程退出时丢失关闭状态。
+				if err := s.flushLocked(aid); err == nil {
+					delete(s.dirty, aid)
+				} else {
+					s.dirty[aid] = true
+				}
 			}
 			return *n, true
 		}

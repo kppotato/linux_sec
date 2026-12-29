@@ -124,7 +124,19 @@ Linux 主机安全巡检平台：**Agent（虚机 / 容器 / 数据库服务器�
 - **业务影响监控与有效内存限制**（`internal/agent/resource.go`）：心跳新增用户态/系统态 CPU、procfs 读取字节/读取调用/readlink/maps/FD 遍历工作量、单轮最长耗时、扫描覆盖率与失败原因。`max_memory_mb` 与 `max_memory_percent` 同时配置时取更严格者，并考虑主机可用内存（不超过当前可用内存的 1/4）；`normal` 全量预算、`pressure` 缩小预算与深检进程数并优先检查新进程、`critical` 暂停非必要深检但保留轻量监控与高危事件采集/持久化，并明确上报 `overloaded`。
 - **新增配置**（`config.yaml`）：`max_memory_mb`、`max_memory_percent`、`max_proc_state_procs`、`max_proc_maps_bytes`、`max_proc_fds`、`audit_max_pending`、`audit_max_emitted`、`audit_pending_ttl_sec`、`audit_max_bytes_per_poll`、`spool_max_bytes`、`spool_max_file_bytes`、`spool_max_age_days`。
 
-> 尚未实现：Agent 原生 HTTPS / mTLS / Token 轮换（需前置 TLS 代理）、Incident 持久化批量化与高危独立可靠暂存、maps 与 fd 独立周期调度、真实 worker 池、eBPF 采集、真实 Linux 生产业务压测。
+### 第二轮任务书补齐（快照/深检分离、事件完整性、游标可靠性与批量持久化）
+
+- **进程快照完整性与深检完整性分离**（`internal/behavior/procstate.go`）：`ProcScanResult` 新增 `SnapshotComplete`（/proc 枚举 + 轻量识别是否完整）与 `DeepScanComplete`（本轮枚举到的服务进程深检是否全部完成），`Complete = SnapshotComplete && DeepScanComplete` 保持兼容；新增 `Enumerated` 记录全部枚举到的服务进程 key。**只有 `SnapshotComplete=true` 才清理“枚举中已不存在”的历史进程基线**；已枚举但因预算/超时/失败未深检的服务进程保留旧基线，不误判为退出；枚举截断/读取失败时整体保留基线。
+- **调度公平性修正**（`scheduleCandidates`）：先覆盖全部“从未深检”的新进程（高危保底名额 + 普通名额 + 其余新进程），再让历史高危服务插队（每轮受名额约束），最后是长期未检查的普通服务；修复历史高危进程每轮固定占用名额、反复深检同一批而拖慢新进程与轮转覆盖的问题（10000 进程/200 服务进程规模下 7 轮全部覆盖）。
+- **audit 事件完整性标记**（`internal/model/behavior.go`、`audit.go`）：`ExecEvent` / `FileEvent` / `NetEvent` 与 `BehaviorEvent` 新增 `Completeness` 字段：`complete`（收到 EOE）/ `unverified`（日志未启用 EOE，无法确认）/ `expired`（等待 EOE 超时，按不完整证据输出并计入 `ExpiredPending`）。不完整事件不再伪装成完整事件；`CollectStatus` 新增 `audit_complete_ratio`、`audit_incomplete_events`、`audit_evicted_events` 并写入健康原因。
+- **audit 游标持久化可靠性**（`audit.go`）：`saveCursor` 改为「临时文件 → fsync → 原子 rename → 父目录 fsync」并返回错误；`CommitUpTo(off) error` / `Commit() error` 先落盘成功才推进内存偏移，失败返回错误且不推进；`Poll` 初始游标落盘失败返回错误；`auditpump` 感知提交失败后计入 `audit_cursor_save_failed_total` 并写入采集健康原因（下轮重读、幂等去重）。
+- **Agent 入侵节点可靠暂存**（`incident.go`、`agent.go`）：待确认入侵节点 ID 随 `incidents.json` 持久化（`pending` 字段，fsync + 原子 rename + 目录 fsync）；每轮把本轮新增/变化节点与上次未确认节点一起上报，**只有上报成功或成功写入本地 spool 才 ACK 清除**，都失败则保留待确认状态下轮重试，进程崩溃/重启后自动补发；ACK 只清标记不删除节点证据。
+- **服务端入侵节点证据体积上限**（`internal/server/incident_sanitize.go`）：单次上报最多处理 100 个节点；单节点信号 ≤200、进程链 ≤16、网络 ≤50、文件 ≤100、证据 ≤100、状态历史 ≤100；标题 ≤512B、目标 ≤1024B、命令行/路径 ≤2048B、详情/建议/证据值 ≤4096B；单节点证据序列化总量 ≤64KB（超限优先保留最新信号与证据，从最旧裁剪）。所有裁剪保证 UTF-8 字符完整。
+- **服务端入侵节点持久化批量化**（`internal/server/incident_store.go`）：`Apply` 改为脏标记 + 后台每 500ms 合并刷盘（同一主机多次上报合并为一次整文件写入），人工关闭（`Close`）同步落盘；`Flush()` / `Close()` 在测试与服务端优雅退出时兜底刷盘。
+- **采集状态字段补充**：`ProcCoverage` 新增 `snapshot_complete`、`deep_scan_complete`、`deep_coverage`（深检覆盖率 = deep_scanned / service_processes，口径仍仅指服务进程深度检查）。
+- **测试**：新增 `internal/behavior/taskbook_test.go`（游标提交失败与重试、超时事件完整性、快照/深检分离与基线清理、枚举截断保留基线、入侵节点 pending 持久化与 ACK）、`scale_taskbook_test.go`（10000 进程内存调度规模测试 + `SENTINEL_SCALE_TEST=1` 开启的 1000 进程真实文件系统测试）、`internal/server/incident_sanitize_test.go`（字段/体积裁剪、单次节点上限、批量刷盘与同步关闭）。
+
+> 尚未实现：Agent 原生 HTTPS / mTLS / Token 轮换（需前置 TLS 代理）、maps 与 fd 独立周期调度、真实 worker 池、eBPF 采集、真实 Linux 生产业务压测（MySQL/Redis/Java/Nginx 业务指标对比）。
 
 ## 快速开始
 

@@ -297,6 +297,17 @@ func Execute(args []string) int {
 				status.NetworkSource = model.SourceStatus{State: "unavailable", Reason: reason}
 			}
 			status.LostEvents += pump.LostBytes()
+			// audit 事件完整率：超时未完整 / 缓存淘汰事件不得当作完整事件，单独统计上报。
+			if as := tailer.AssemblyStats(); as.ExpiredPending > 0 || as.EvictedPending > 0 {
+				status.AuditIncompleteEvents = as.ExpiredPending
+				status.AuditEvictedEvents = as.EvictedPending
+				evs := status.AuditSource.Events
+				if total := evs + as.ExpiredPending + as.EvictedPending; total > 0 {
+					status.AuditCompleteRatio = float64(evs) / float64(total)
+				}
+			} else {
+				status.AuditCompleteRatio = 1
+			}
 		}
 		if opt.ProcState && root.IsLive() && now.Sub(lastProcStateAt) >= procStateInterval {
 			lastProcStateAt = now
@@ -311,6 +322,13 @@ func Execute(args []string) int {
 		deepSkipped := procWatcher.Skipped()
 		procRes := procWatcher.ScanResult()
 		rel := pump.ReliabilityStats()
+		deepCov := 0.0
+		if procRes.ServiceTotal > 0 {
+			deepCov = float64(procRes.Scanned) / float64(procRes.ServiceTotal)
+			if deepCov > 1 {
+				deepCov = 1
+			}
+		}
 		coverage := &model.ProcCoverage{
 			TotalProcesses:   procRes.Total,
 			ServiceProcesses: procRes.ServiceTotal,
@@ -320,6 +338,9 @@ func Execute(args []string) int {
 			Truncated:        procRes.Truncated,
 			Partial:          procRes.Partial,
 			Complete:         procRes.Complete,
+			SnapshotComplete: procRes.SnapshotComplete,
+			DeepScanComplete: procRes.DeepScanComplete,
+			DeepCoverage:     deepCov,
 			MaxUncheckedSec:  int64(procRes.MaxUnchecked / time.Second),
 			Scope:            "服务进程 maps/fd/fdinfo 深度检查覆盖率（不代表整体安全覆盖率）",
 		}
@@ -349,7 +370,8 @@ func Execute(args []string) int {
 		complete := !status.DegradedNow()
 
 		// 1) 入侵节点聚合与状态机（行为事件 → 入侵节点，含状态推进）。
-		incNodes := incTracker.Feed(rep.Events, now, complete)
+		// Feed 会把本轮新增/变化的节点记入持久化 pending，下面与上次未确认的节点一起上报。
+		incTracker.Feed(rep.Events, now, complete)
 		rep.ActiveIncidents, rep.UnknownIncidents = incTracker.Stats()
 		status.IncidentOverflow = incTracker.Overflow()
 		if status.IncidentOverflow > 0 {
@@ -396,20 +418,28 @@ func Execute(args []string) int {
 			pump.AckReported(highEventIDs(rep.Events))
 		}
 
-		// 6) 入侵节点：新建/追加信号/状态变化才上报。
+		// 6) 入侵节点：本轮新增/变化 + 上次未确认（上报失败或崩溃遗留）的节点一起上报。
+		// 只有上报成功或成功写入本地 spool 才 ACK 清除 pending；都失败则保留，下轮重试。
+		incNodes := incTracker.PendingNodes()
 		if len(incNodes) > 0 {
 			ir := &model.IncidentReport{AgentID: agentID, SentAt: now, Nodes: incNodes}
+			delivered := false
 			if err := pushIncidents(ctx, opt, ir); err != nil {
 				path, serr := spoolIncidents(opt.SpoolDir, ir)
 				if serr != nil {
-					fmt.Fprintf(os.Stderr, "[agent] 入侵节点上报失败(%v)，暂存也失败: %v\n", err, serr)
+					fmt.Fprintf(os.Stderr, "[agent] 入侵节点上报失败(%v)，暂存也失败(%v)，保留待确认状态下轮重试\n", err, serr)
 				} else {
+					delivered = true
 					fmt.Fprintf(os.Stderr, "[agent] 入侵节点上报失败(%v)，已暂存到 %s，下个周期重试\n", err, path)
 				}
 			} else {
+				delivered = true
 				fmt.Printf("[agent] 入侵节点上报成功 nodes=%d 活动入侵=%d 未知=%d\n", len(incNodes), rep.ActiveIncidents, rep.UnknownIncidents)
 			}
-			pump.AckReported(highSignalIDs(incNodes))
+			if delivered {
+				incTracker.Ack(incidentIDs(incNodes))
+				pump.AckReported(highSignalIDs(incNodes))
+			}
 		}
 
 		// 7) 调试模式：额外上报完整巡检报告到旧接口。
@@ -612,6 +642,16 @@ func highEventIDs(events []model.BehaviorEvent) []string {
 	for _, ev := range events {
 		if isHighPriority(ev) && ev.EventID != "" {
 			out = append(out, ev.EventID)
+		}
+	}
+	return out
+}
+
+func incidentIDs(nodes []model.IntrusionNode) []string {
+	out := make([]string, 0, len(nodes))
+	for _, n := range nodes {
+		if n.IncidentID != "" {
+			out = append(out, n.IncidentID)
 		}
 	}
 	return out

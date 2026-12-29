@@ -60,6 +60,8 @@ func Execute(args []string) int {
 		fmt.Fprintf(os.Stderr, "[server] 初始化异常存储失败: %v\n", err)
 		return 1
 	}
+	// 退出前停止后台刷盘并落盘剩余入侵节点数据。
+	defer astore.Close()
 	if opt.Token == "" {
 		log.Printf("[server] 警告: 未设置 --token，上报接口不做鉴权")
 	}

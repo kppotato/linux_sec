@@ -165,19 +165,20 @@ func EvaluateFileEvent(ev model.FileEvent, hostID string) []model.BehaviorEvent 
 		target = fmt.Sprintf("%s → %s (%s)", ev.OldPath, ev.Path, opText)
 	}
 	e := model.BehaviorEvent{
-		Time:      now,
-		Rule:      rule,
-		Severity:  sev,
-		Title:     title,
-		Target:    target,
-		Detail:    fmt.Sprintf("进程 %s(pid=%d, uid=%d) 对 %s 执行 %s（成功）", comm, ev.Proc.PID, ev.UID, ev.Path, opText),
-		Advice:    "核对该写入是否为合法变更；非预期时立即保留文件副本/日志，排查来源进程与登录记录",
-		MITRE:     RuleMetaOf(rule).MITRE,
-		Container: ev.Container,
-		Proc:      &ev.Proc,
-		Comm:      comm,
-		Files:     []model.FileEvent{ev},
-		Source:    ev.Source,
+		Time:         now,
+		Rule:         rule,
+		Severity:     sev,
+		Title:        title,
+		Target:       target,
+		Detail:       fmt.Sprintf("进程 %s(pid=%d, uid=%d) 对 %s 执行 %s（成功）", comm, ev.Proc.PID, ev.UID, ev.Path, opText),
+		Advice:       "核对该写入是否为合法变更；非预期时立即保留文件副本/日志，排查来源进程与登录记录",
+		MITRE:        RuleMetaOf(rule).MITRE,
+		Container:    ev.Container,
+		Proc:         &ev.Proc,
+		Comm:         comm,
+		Files:        []model.FileEvent{ev},
+		Source:       ev.Source,
+		Completeness: ev.Completeness,
 	}
 	if ev.EventID != "" {
 		e.EventID = ev.EventID

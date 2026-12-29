@@ -1,0 +1,173 @@
+package server
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"mtime.com/linux_Sentinel_Sec/internal/model"
+)
+
+// 任务书：每 Signal 字段与每 Incident 证据体积必须有上限，防止异常/恶意上报撑爆存储与页面。
+func TestIncidentSanitizeCapsPayload(t *testing.T) {
+	_, astore, _ := newTestServer(t, "")
+	now := time.Now().Truncate(time.Second)
+	node := sampleIncident("inc-big", model.StateOpen, now)
+	node.EntryTitle = strings.Repeat("标", 5000) // 多字节字符，验证不截断 UTF-8
+	node.Signals = nil
+	for i := 0; i < 300; i++ {
+		node.Signals = append(node.Signals, model.BehaviorEvent{
+			EventID:  fmt.Sprintf("ev-%d", i),
+			Time:     now,
+			Rule:     "BEH-001",
+			Kind:     "entry",
+			Severity: model.Critical,
+			Title:    strings.Repeat("T", 4000),
+			Target:   strings.Repeat("G", 5000),
+			Detail:   strings.Repeat("A", 200000),
+			Advice:   strings.Repeat("D", 10000),
+		})
+	}
+	node.Files = make([]model.FileEvent, 200)
+	for i := range node.Files {
+		node.Files[i] = model.FileEvent{EventID: fmt.Sprintf("f-%d", i), Time: now, Path: "/tmp/" + strings.Repeat("x", 5000), Operation: "write", Success: true, Source: "auditd"}
+	}
+	node.Evidence = make([]model.Evidence, 200)
+	for i := range node.Evidence {
+		node.Evidence[i] = model.Evidence{Kind: "cmdline", Value: strings.Repeat("E", 10000)}
+	}
+	rep := model.IncidentReport{AgentID: "web-01", SentAt: now, Nodes: []model.IntrusionNode{node}}
+	accepted, err := astore.ApplyIncidents(&rep)
+	if err != nil || accepted != 1 {
+		t.Fatalf("超限上报仍应被裁剪后接受: accepted=%d err=%v", accepted, err)
+	}
+	got, ok := astore.GetIncident("web-01", "inc-big")
+	if !ok {
+		t.Fatalf("应能查询到裁剪后的节点")
+	}
+	if len(got.EntryTitle) > incidentMaxTitleBytes {
+		t.Fatalf("EntryTitle 应截断到 %d 字节以内，实际 %d", incidentMaxTitleBytes, len(got.EntryTitle))
+	}
+	if !strings.HasSuffix(got.EntryTitle, "...") {
+		t.Fatalf("截断应带省略标记: %q", got.EntryTitle)
+	}
+	if len(got.Signals) > incidentMaxSignals {
+		t.Fatalf("Signals 应限制在 %d 条以内，实际 %d", incidentMaxSignals, len(got.Signals))
+	}
+	if len(got.Signals) == 0 || got.Signals[len(got.Signals)-1].EventID != "ev-299" {
+		t.Fatalf("应优先保留最新信号: %+v", got.Signals)
+	}
+	for _, s := range got.Signals {
+		if len(s.Detail) > incidentMaxDetailBytes || len(s.Target) > incidentMaxTargetBytes || len(s.Title) > incidentMaxTitleBytes || len(s.Advice) > incidentMaxDetailBytes {
+			t.Fatalf("信号字段超限未裁剪: detail=%d target=%d title=%d advice=%d", len(s.Detail), len(s.Target), len(s.Title), len(s.Advice))
+		}
+	}
+	if len(got.Files) > incidentMaxFiles {
+		t.Fatalf("Files 应限制在 %d 条以内，实际 %d", incidentMaxFiles, len(got.Files))
+	}
+	for _, f := range got.Files {
+		if len(f.Path) > incidentMaxCmdlineBytes {
+			t.Fatalf("文件路径超限未裁剪: %d", len(f.Path))
+		}
+	}
+	if len(got.Evidence) > incidentMaxEvidence {
+		t.Fatalf("Evidence 应限制在 %d 条以内，实际 %d", incidentMaxEvidence, len(got.Evidence))
+	}
+	for _, e := range got.Evidence {
+		if len(e.Value) > incidentMaxDetailBytes {
+			t.Fatalf("证据值超限未裁剪: %d", len(e.Value))
+		}
+	}
+	data, err := json.Marshal(got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data) > incidentMaxNodeEvidenceSize {
+		t.Fatalf("单节点证据总体积应受 %d 字节上限约束，实际 %d", incidentMaxNodeEvidenceSize, len(data))
+	}
+}
+
+// 单次上报节点数超过上限时保留最新节点。
+func TestIncidentMaxNodesPerReport(t *testing.T) {
+	_, astore, _ := newTestServer(t, "")
+	now := time.Now().Truncate(time.Second)
+	var nodes []model.IntrusionNode
+	for i := 0; i < incidentMaxNodesPerReport+20; i++ {
+		n := sampleIncident(fmt.Sprintf("inc-%03d", i), model.StateOpen, now)
+		nodes = append(nodes, n)
+	}
+	accepted, err := astore.ApplyIncidents(&model.IncidentReport{AgentID: "web-01", SentAt: now, Nodes: nodes})
+	if err != nil || accepted != incidentMaxNodesPerReport {
+		t.Fatalf("单次上报应只处理 %d 个节点: accepted=%d err=%v", incidentMaxNodesPerReport, accepted, err)
+	}
+	if _, ok := astore.GetIncident("web-01", "inc-000"); ok {
+		t.Fatalf("超过上限的最旧节点不应入库")
+	}
+	if _, ok := astore.GetIncident("web-01", fmt.Sprintf("inc-%03d", incidentMaxNodesPerReport+19)); !ok {
+		t.Fatalf("最新节点应保留")
+	}
+}
+
+// 任务书：Incident 持久化批量化（脏标记 + 后台定时刷盘），人工关闭同步落盘，退出时兜底刷盘。
+func TestIncidentStoreBatchFlushAndShutdown(t *testing.T) {
+	dir := t.TempDir()
+	st, err := newIncidentStoreWithInterval(dir, 20*time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Truncate(time.Second)
+	rep := &model.IncidentReport{AgentID: "web-01", SentAt: now, Nodes: []model.IntrusionNode{sampleIncident("inc-b1", model.StateOpen, now)}}
+	if accepted, err := st.Apply(rep); err != nil || accepted != 1 {
+		t.Fatalf("Apply 失败: accepted=%d err=%v", accepted, err)
+	}
+	// 不显式 Flush，等待后台刷盘把文件写出。
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if _, err := os.Stat(st.path("web-01")); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("后台批量刷盘未在期限内落盘")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	st.Shutdown()
+	st2, err := newIncidentStoreWithInterval(dir, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st2.Shutdown()
+	if n, ok := st2.Get("web-01", "inc-b1"); !ok || n.IncidentID != "inc-b1" {
+		t.Fatalf("重载后应保留后台刷盘的节点: ok=%v", ok)
+	}
+}
+
+func TestIncidentCloseFlushesSynchronously(t *testing.T) {
+	dir := t.TempDir()
+	// 后台刷盘间隔设得很大，验证人工关闭不依赖后台 tick 也能立即落盘。
+	st, err := newIncidentStoreWithInterval(dir, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Shutdown()
+	now := time.Now().Truncate(time.Second)
+	rep := &model.IncidentReport{AgentID: "web-01", SentAt: now, Nodes: []model.IntrusionNode{sampleIncident("inc-c1", model.StateOpen, now)}}
+	if _, err := st.Apply(rep); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := st.Close("web-01", "inc-c1", "admin", "已处置", now.Add(time.Second)); !ok {
+		t.Fatalf("关闭节点失败")
+	}
+	st2, err := newIncidentStoreWithInterval(dir, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st2.Shutdown()
+	n, ok := st2.Get("web-01", "inc-c1")
+	if !ok || n.State != model.StateClosed || n.ClosedBy != "admin" {
+		t.Fatalf("人工关闭应同步落盘: ok=%v state=%s by=%s", ok, n.State, n.ClosedBy)
+	}
+}

@@ -140,11 +140,15 @@ func TestIncidentFlow(t *testing.T) {
 		t.Fatalf("主机状态应同步活动入侵数: ok=%v active=%d", ok, h.ActiveIncidents)
 	}
 
-	// 持久化：重新打开存储仍可读到。
+	// 持久化：入侵节点写入采用批量刷盘，重载前先 Flush（服务端退出时 Close 也会兜底刷盘）。
+	if err := astore.Flush(); err != nil {
+		t.Fatal(err)
+	}
 	astore2, err := NewAnomalyStore(astore.dir, 10*time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer astore2.Close()
 	if n, ok := astore2.GetIncident("web-01", "inc-1"); !ok || n.IncidentID != "inc-1" {
 		t.Fatalf("重载后应保留入侵节点: ok=%v", ok)
 	}

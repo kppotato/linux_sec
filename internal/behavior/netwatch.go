@@ -63,19 +63,20 @@ func EvaluateNetEvent(ev model.NetEvent, hostID string) []model.BehaviorEvent {
 
 	target := fmt.Sprintf("%s(%s) → %s", comm, ev.Proto, remote)
 	e := model.BehaviorEvent{
-		Time:      ev.Time,
-		Rule:      rule,
-		Severity:  sev,
-		Title:     title,
-		Target:    target,
-		Detail:    fmt.Sprintf("进程 %s(pid=%d, exe=%s) 发起 %s 连接到 %s", comm, ev.Proc.PID, ev.Exe, ev.Proto, remote),
-		Advice:    "确认该外联是否业务需要；非预期时立即阻断目标地址，排查进程来源、父进程与登录记录",
-		MITRE:     RuleMetaOf(rule).MITRE,
-		Container: ev.Container,
-		Proc:      &ev.Proc,
-		Comm:      comm,
-		Network:   []model.NetEvent{ev},
-		Source:    ev.Source,
+		Time:         ev.Time,
+		Rule:         rule,
+		Severity:     sev,
+		Title:        title,
+		Target:       target,
+		Detail:       fmt.Sprintf("进程 %s(pid=%d, exe=%s) 发起 %s 连接到 %s", comm, ev.Proc.PID, ev.Exe, ev.Proto, remote),
+		Advice:       "确认该外联是否业务需要；非预期时立即阻断目标地址，排查进程来源、父进程与登录记录",
+		MITRE:        RuleMetaOf(rule).MITRE,
+		Container:    ev.Container,
+		Proc:         &ev.Proc,
+		Comm:         comm,
+		Network:      []model.NetEvent{ev},
+		Source:       ev.Source,
+		Completeness: ev.Completeness,
 	}
 	if ev.EventID != "" {
 		e.EventID = ev.EventID

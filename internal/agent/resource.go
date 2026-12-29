@@ -498,6 +498,9 @@ func EvaluateCollectHealth(cs *model.CollectStatus, perf *model.PerfStatus, scan
 	if cs.LostEvents > 0 {
 		reasons = append(reasons, "audit 日志轮转存在缺口")
 	}
+	if cs.AuditIncompleteEvents > 0 || cs.AuditEvictedEvents > 0 {
+		reasons = append(reasons, "audit 存在未完整组装事件（超时/缓存淘汰），已按不完整证据标记")
+	}
 	if perf != nil {
 		if perf.QueueDropped > 0 {
 			reasons = append(reasons, "Agent 有界队列丢弃普通事件（高危事件优先保留）")

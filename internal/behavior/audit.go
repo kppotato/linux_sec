@@ -46,6 +46,21 @@ type auditEntry struct {
 	eoe       bool      // 已收到 EOE（end of event）结束标记
 	firstSeen time.Time // 首次进入组装缓存的时间（离线回放旧日志时避免按 ts 立即超时）
 	endOffset int64     // 该事件最后一条记录结束处的日志偏移量，用于按事件提交游标
+	status    string    // 输出时标记的完整性：complete / unverified / expired（空=旧解析路径按 complete 处理）
+}
+
+// 事件完整性状态（task: 不完整事件不得伪装成完整事件）。
+const (
+	CompletenessComplete   = "complete"   // 收到 EOE 结束标记，事件记录完整
+	CompletenessUnverified = "unverified" // 日志未启用 EOE，无法确认记录是否完整（沿用旧行为输出）
+	CompletenessExpired    = "expired"    // 等待 EOE 超时，按不完整事件输出并计数
+)
+
+func (e *auditEntry) completeness() string {
+	if e.status != "" {
+		return e.status
+	}
+	return CompletenessComplete
 }
 
 // 跨读取批次的 audit 事件组装缓存上限与 TTL 默认值（可配置）。
@@ -410,6 +425,14 @@ func parseAuditEntriesIncremental(content string, offsets []int64, pending map[s
 			stats.ExpiredPending++
 		}
 		if !*seenEOE || e.eoe || expired {
+			switch {
+			case expired:
+				e.status = CompletenessExpired
+			case e.eoe:
+				e.status = CompletenessComplete
+			default:
+				e.status = CompletenessUnverified
+			}
 			out = append(out, e)
 			delete(pending, k)
 			emitted[k] = now
@@ -616,18 +639,19 @@ func (e *auditEntry) toExecEvent(sys string) (model.ExecEvent, bool) {
 		cmd = e.exe
 	}
 	ev := model.ExecEvent{
-		EventID:  auditEventID("exec", e, sys, cmd),
-		Time:     e.ts,
-		Proc:     e.procKey(),
-		PPID:     e.ppid,
-		UID:      e.uid,
-		EUID:     e.euid,
-		Comm:     e.comm(),
-		Exe:      e.exe,
-		Cmdline:  Redact(cmd),
-		Cwd:      e.cwd,
-		Source:   "auditd",
-		ExitCode: -1,
+		EventID:      auditEventID("exec", e, sys, cmd),
+		Time:         e.ts,
+		Proc:         e.procKey(),
+		PPID:         e.ppid,
+		UID:          e.uid,
+		EUID:         e.euid,
+		Comm:         e.comm(),
+		Exe:          e.exe,
+		Cmdline:      Redact(cmd),
+		Cwd:          e.cwd,
+		Source:       "auditd",
+		Completeness: e.completeness(),
+		ExitCode:     -1,
 	}
 	if e.success {
 		ev.ExitCode = e.exit
@@ -697,17 +721,18 @@ func (e *auditEntry) fileEvent(path, oldPath, op, sys string) model.FileEvent {
 		oldPath = strings.TrimRight(e.cwd, "/") + "/" + oldPath
 	}
 	ev := model.FileEvent{
-		Time:      e.ts,
-		Proc:      e.procKey(),
-		PPID:      e.ppid,
-		UID:       e.uid,
-		Exe:       e.exe,
-		Comm:      e.comm(),
-		Path:      path,
-		Operation: op,
-		Success:   e.success,
-		OldPath:   oldPath,
-		Source:    "auditd",
+		Time:         e.ts,
+		Proc:         e.procKey(),
+		PPID:         e.ppid,
+		UID:          e.uid,
+		Exe:          e.exe,
+		Comm:         e.comm(),
+		Path:         path,
+		Operation:    op,
+		Success:      e.success,
+		OldPath:      oldPath,
+		Source:       "auditd",
+		Completeness: e.completeness(),
 	}
 	ev.EventID = auditEventID("file", e, sys, op+"|"+oldPath+"|"+path)
 	return ev
@@ -723,14 +748,15 @@ func (e *auditEntry) toNetEvent(sys string) (model.NetEvent, bool) {
 		return model.NetEvent{}, false
 	}
 	ev := model.NetEvent{
-		Time:    e.ts,
-		Proc:    e.procKey(),
-		PPID:    e.ppid,
-		Exe:     e.exe,
-		Comm:    e.comm(),
-		Proto:   "tcp",
-		Success: e.success,
-		Source:  "auditd",
+		Time:         e.ts,
+		Proc:         e.procKey(),
+		PPID:         e.ppid,
+		Exe:          e.exe,
+		Comm:         e.comm(),
+		Proto:        "tcp",
+		Success:      e.success,
+		Source:       "auditd",
+		Completeness: e.completeness(),
 	}
 	if family == 10 {
 		ev.Proto = "tcp6"
@@ -875,18 +901,22 @@ func (t *AuditTailer) ReadOffset() int64 {
 }
 
 // CommitUpTo 仅确认到指定偏移（用于部分事件持久化成功时，不提前提交失败事件之后的游标）。
-func (t *AuditTailer) CommitUpTo(off int64) {
+// 游标先原子落盘成功后才推进内存偏移；落盘失败返回错误且不推进，调用方不得视为提交成功。
+func (t *AuditTailer) CommitUpTo(off int64) error {
 	if t == nil {
-		return
+		return nil
 	}
 	if off < t.offset {
-		return
+		return nil
 	}
 	if off > t.readPos {
 		off = t.readPos
 	}
+	if err := t.saveCursor(off, t.dev, t.ino); err != nil {
+		return err
+	}
 	t.offset = off
-	t.saveCursor(t.offset, t.dev, t.ino)
+	return nil
 }
 
 // EventOffsets 返回本轮输出事件对应的日志结束偏移（EventID -> offset）。
@@ -957,32 +987,56 @@ func (t *AuditTailer) loadCursor() (auditCursor, bool) {
 	return c, true
 }
 
-func (t *AuditTailer) saveCursor(off int64, dev, ino uint64) {
+// saveCursor 原子持久化游标：临时文件写入 → fsync → rename → 父目录 fsync；
+// 任何一步失败都返回错误，绝不静默吞掉（游标丢失会导致重启后重复/遗漏采集）。
+func (t *AuditTailer) saveCursor(off int64, dev, ino uint64) error {
 	if t.StatePath == "" {
-		return
+		return nil
 	}
 	c := auditCursor{Path: t.Path, Dev: dev, Ino: ino, Offset: off, UpdatedAt: time.Now().UnixNano()}
 	data, err := json.Marshal(c)
 	if err != nil {
-		return
+		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(t.StatePath), 0o755); err != nil {
-		return
+	dir := filepath.Dir(t.StatePath)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
 	}
 	tmp := t.StatePath + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return
+	fh, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
 	}
-	_ = os.Rename(tmp, t.StatePath)
+	if _, err := fh.Write(data); err != nil {
+		_ = fh.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := fh.Sync(); err != nil {
+		_ = fh.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := fh.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, t.StatePath); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	syncDirPath(dir)
+	return nil
 }
 
 // Commit 确认本轮已解析事件已进入持久化队列/状态后推进并落盘游标。
 // 崩溃时未 Commit 的日志会在下次启动被重读，由 EventID（含 audit seq）幂等去重。
-func (t *AuditTailer) Commit() {
+// 游标持久化失败返回错误，调用方必须感知（不得把未落盘当作成功）。
+func (t *AuditTailer) Commit() error {
 	if t == nil {
-		return
+		return nil
 	}
-	t.CommitUpTo(t.readPos)
+	return t.CommitUpTo(t.readPos)
 }
 
 // findRotated 在日志目录中按旧 inode 查找被轮转的文件（如 audit.log.1）。
@@ -1099,10 +1153,12 @@ func (t *AuditTailer) Poll() (execs []model.ExecEvent, files []model.FileEvent, 
 				t.offset, t.readPos = 0, 0
 			}
 		} else {
-			// 首次安装：从末尾开始，只建立初始游标。
+			// 首次安装：从末尾开始，只建立初始游标；游标落盘失败必须返回错误。
 			t.dev, t.ino = dev, ino
 			t.offset, t.readPos = size, size
-			t.saveCursor(t.offset, t.dev, t.ino)
+			if cerr := t.saveCursor(t.offset, t.dev, t.ino); cerr != nil {
+				return nil, nil, nil, fmt.Errorf("保存初始 audit 游标失败: %w", cerr)
+			}
 			return nil, nil, nil, nil
 		}
 	} else if dev != t.dev || ino != t.ino {
@@ -1254,6 +1310,7 @@ func EvaluateExecEvent(ev model.ExecEvent, root *fsutil.Root, hostID string) []m
 		return nil
 	}
 	out.Source = "auditd"
+	out.Completeness = ev.Completeness
 	if ev.EventID != "" {
 		out.EventID = ev.EventID
 	}

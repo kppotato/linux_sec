@@ -91,6 +91,9 @@ type BehaviorEvent struct {
 	Files     []FileEvent   `json:"files,omitempty"`
 	Evidence  []Evidence    `json:"evidence,omitempty"`
 	Source    string        `json:"source,omitempty"`
+	// Completeness 证据完整性（来自 auditd 组装状态）：complete / unverified / expired；
+	// 非 complete 表示事件可能缺少部分记录，需按低置信度/部分证据看待。
+	Completeness string `json:"completeness,omitempty"`
 }
 
 // MountInfo 容器挂载点信息（宿主机侧视角）。

@@ -86,19 +86,29 @@ func (o ProcStateOptions) normalized() ProcStateOptions {
 // ProcScanResult 单轮深度扫描结果与完整性标记。
 // Complete=true 仅当本轮范围内所有必要读取均完成；只有 Complete=true 时才允许清理历史基线。
 type ProcScanResult struct {
-	States       map[string]*model.ProcState
-	Complete     bool
-	Truncated    bool // 因预算/数量限制提前停止
-	Partial      bool // 部分必要数据读取失败（非进程正常退出）
-	Scanned      int
-	Total        int // /proc 发现的进程总数
-	ServiceTotal int // 识别出的服务进程数
-	Attempted    int // 进入深度检查的候选数
-	Skipped      int // 因预算/上限未深检的进程数
-	TimedOut     int // 单进程深检超时数
-	Failed       int // 读取失败数
-	MaxUnchecked time.Duration
-	FailReasons  map[string]string
+	States map[string]*model.ProcState
+	// Complete = SnapshotComplete && DeepScanComplete（兼容旧口径）。
+	Complete bool
+	// SnapshotComplete 表示进程枚举（/proc 全量 PID + 轻量识别服务角色）完整：
+	// 没有目录截断、没有枚举预算提前退出、没有影响进程存在性判断的读取错误。
+	// 只有 SnapshotComplete=true 才允许清理“未再出现”的历史进程基线；
+	// 深度检查不完整不代表进程不存在，不得用于清理基线。
+	SnapshotComplete bool
+	// DeepScanComplete 表示本轮枚举到的服务进程深度检查（maps/fd/fdinfo）全部完成。
+	DeepScanComplete bool
+	Truncated        bool // 因预算/数量限制提前停止
+	Partial          bool // 部分必要数据读取失败（非进程正常退出）
+	Scanned          int
+	Total            int // /proc 发现的进程总数
+	ServiceTotal     int // 识别出的服务进程数
+	Attempted        int // 进入深度检查的候选数
+	Skipped          int // 因预算/上限未深检的进程数
+	TimedOut         int // 单进程深检超时数
+	Failed           int // 读取失败数
+	MaxUnchecked     time.Duration
+	FailReasons      map[string]string
+	// Enumerated 本轮枚举到的全部服务进程 key（含因预算未深检的），用于安全清理退出基线。
+	Enumerated map[string]bool
 }
 
 // ProcStateWatcher 维护服务进程自身状态快照，diff 产生行为事件。
@@ -156,13 +166,13 @@ func (w *ProcStateWatcher) ObserveWithBudget(root *fsutil.Root, hostID string, n
 	}
 	if !deep {
 		w.skipped += int64(len(w.prev))
-		w.lastRes = ProcScanResult{Complete: false, Truncated: true, Skipped: len(w.prev)}
+		w.lastRes = ProcScanResult{Complete: false, SnapshotComplete: false, DeepScanComplete: false, Truncated: true, Skipped: len(w.prev)}
 		return nil
 	}
 	result := collectProcStates(root, now, budget, w.cursor, w.opt, w.lastChecked)
 	w.lastRes = result
 	w.cursor = nextCursor(w.cursor, result.Attempted)
-	if !result.Complete {
+	if !result.DeepScanComplete {
 		w.skipped += int64(result.Skipped + result.TimedOut + result.Failed)
 	}
 	for k, reason := range result.FailReasons {
@@ -191,17 +201,20 @@ func (w *ProcStateWatcher) ObserveWithBudget(root *fsutil.Root, hostID string, n
 		}
 		out = append(out, evaluateProcState(st, oldState, !had, !st.MapsIncomplete, !st.FDIncomplete, hostID, now)...)
 	}
-	// 只有本轮完整扫描成功，才允许清理未出现的进程基线；
-	// 预算/数量截断或读取失败时保留未检查进程的旧基线，避免误判为退出后下轮重新“首次观察”。
-	if result.Complete {
+	// 只有进程枚举完整（SnapshotComplete）时才允许清理“本轮枚举中已不存在”的进程基线：
+	// 深度检查不完整（预算/数量截断、单进程超时、读取失败）不等于进程退出——
+	// 已枚举但未深检的服务进程保留旧基线（seen 仅含深检成功的进程，Enumerated 含全部枚举到的服务进程）；
+	// 枚举不完整（/proc 截断/读取失败）时整体保留基线，不生成错误的退出判断。
+	if result.SnapshotComplete {
 		for key := range w.prev {
-			if !seen[key] {
+			if !result.Enumerated[key] {
 				delete(w.prev, key)
 				delete(w.lastChecked, key)
 				delete(w.failures, key)
 			}
 		}
 	}
+	_ = seen
 	// 统计 longest unchecked（以当前 prev 中服务进程为口径，不含已清理的退出进程）。
 	var maxUnchecked time.Duration
 	for key := range w.prev {
@@ -410,12 +423,16 @@ func severityForRule(rule string) model.Severity {
 func collectProcStates(root *fsutil.Root, now time.Time, budget *ScanBudget, cursor int, opt ProcStateOptions, lastChecked map[string]time.Time) ProcScanResult {
 	opt = opt.normalized()
 	res := ProcScanResult{
-		States:      map[string]*model.ProcState{},
-		Complete:    true,
-		FailReasons: map[string]string{},
+		States:           map[string]*model.ProcState{},
+		SnapshotComplete: true,
+		DeepScanComplete: true,
+		Enumerated:       map[string]bool{},
+		FailReasons:      map[string]string{},
 	}
 	names, dirTrunc, err := root.ReadDirNamesLimit("/proc", opt.LightMaxProcs)
 	if err != nil {
+		res.SnapshotComplete = false
+		res.DeepScanComplete = false
 		res.Complete = false
 		res.Partial = true
 		res.Failed++
@@ -424,6 +441,8 @@ func collectProcStates(root *fsutil.Root, now time.Time, budget *ScanBudget, cur
 	}
 	res.Total = len(names)
 	if dirTrunc {
+		res.SnapshotComplete = false
+		res.DeepScanComplete = false
 		res.Complete = false
 		res.Truncated = true
 		res.Skipped += 1
@@ -435,7 +454,8 @@ func collectProcStates(root *fsutil.Root, now time.Time, budget *ScanBudget, cur
 	var services []procCandidate
 	for _, name := range names {
 		if !lightBudget.Allow() {
-			res.Complete = false
+			res.SnapshotComplete = false
+			res.DeepScanComplete = false
 			res.Truncated = true
 			res.Skipped += len(names) - len(services)
 			break
@@ -446,8 +466,10 @@ func collectProcStates(root *fsutil.Root, now time.Time, budget *ScanBudget, cur
 		}
 		comm, start, ok, readErr := readProcIdentityBrief(root, pid, opt)
 		if readErr != nil && !os.IsNotExist(readErr) {
+			// 进程存在但无法读取身份（权限/IO 错误）：无法确认它是否为服务进程，
+			// 属于枚举不完整，不得据此清理任何基线。
 			res.Partial = true
-			res.Complete = false
+			res.SnapshotComplete = false
 			res.Failed++
 			res.FailReasons["pid="+strconv.Itoa(pid)] = readErr.Error()
 			continue
@@ -461,9 +483,11 @@ func collectProcStates(root *fsutil.Root, now time.Time, budget *ScanBudget, cur
 			start: start,
 			key:   model.ProcessKey{PID: pid, StartTime: start}.Key(),
 		})
+		res.Enumerated[model.ProcessKey{PID: pid, StartTime: start}.Key()] = true
 	}
 	res.ServiceTotal = len(services)
 	if len(services) == 0 {
+		res.Complete = res.SnapshotComplete && res.DeepScanComplete
 		return res
 	}
 	sort.Slice(services, func(i, j int) bool { return services[i].pid < services[j].pid })
@@ -473,7 +497,7 @@ func collectProcStates(root *fsutil.Root, now time.Time, budget *ScanBudget, cur
 	checked := 0
 	for i, c := range ordered {
 		if !budget.Allow() || len(res.States) >= opt.MaxProcs {
-			res.Complete = false
+			res.DeepScanComplete = false
 			res.Truncated = true
 			res.Skipped += len(ordered) - i
 			break
@@ -488,7 +512,7 @@ func collectProcStates(root *fsutil.Root, now time.Time, budget *ScanBudget, cur
 		st, ok, timedOut, failReason := collectProcState(root, c.pid, c.comm, c.start, now, perProc, opt)
 		if timedOut {
 			res.TimedOut++
-			res.Complete = false
+			res.DeepScanComplete = false
 			res.Truncated = true
 			res.FailReasons[c.key] = "单进程深度检查超时"
 		}
@@ -496,7 +520,7 @@ func collectProcStates(root *fsutil.Root, now time.Time, budget *ScanBudget, cur
 			if failReason != "" {
 				res.Failed++
 				res.Partial = true
-				res.Complete = false
+				res.DeepScanComplete = false
 				res.FailReasons[c.key] = failReason
 			}
 			continue
@@ -504,12 +528,13 @@ func collectProcStates(root *fsutil.Root, now time.Time, budget *ScanBudget, cur
 		res.States[st.Proc.Key()] = st
 		if st.MapsIncomplete || st.FDIncomplete {
 			res.Partial = true
-			res.Complete = false
+			res.DeepScanComplete = false
 			res.FailReasons[c.key] = "maps/FD 快照超限，部分数据不完整（已保留旧基线）"
 		}
 		checked++
 	}
 	res.Scanned = checked
+	res.Complete = res.SnapshotComplete && res.DeepScanComplete
 	return res
 }
 
@@ -595,12 +620,15 @@ func scheduleCandidates(services []procCandidate, cursor, maxProcs int, lastChec
 			}
 		}
 	}
+	// 先覆盖所有“从未深检”的新进程（高危保底名额 + 普通名额 + 剩余新进程），
+	// 再让历史高危服务插队，最后是长期未检查的普通服务：
+	// 避免历史高危进程每轮固定占用名额、反复深检同一批进程而拖慢新进程与轮转覆盖。
 	take(freshHigh, highQuota)    // 新启动的高危服务优先
-	take(highKnown, highQuota)    // 历史高危服务插队，受名额与总预算约束
 	take(freshNormal, freshQuota) // 新启动的普通服务优先，受名额限制
+	take(freshHigh, 0)            // 其余新启动高危服务
+	take(freshNormal, 0)          // 其余新启动普通服务
+	take(highKnown, highQuota)    // 历史高危服务插队，受名额与总预算约束
 	take(normalKnown, 0)          // 长期未检查的普通服务优先
-	take(freshHigh, 0)
-	take(freshNormal, 0)
 	take(highKnown, 0)
 	return out
 }

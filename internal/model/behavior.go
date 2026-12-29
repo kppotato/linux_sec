@@ -113,45 +113,50 @@ type ExecEvent struct {
 	Cwd       string        `json:"cwd,omitempty"`
 	Container *ContainerRef `json:"container,omitempty"`
 	Source    string        `json:"source"` // proc-host / proc-container / auditd / ebpf
-	ExitCode  int           `json:"exit_code,omitempty"`
+	// Completeness 事件完整性：complete（收到 EOE）/ unverified（日志未启用 EOE，无法确认）/
+	// expired（等待 EOE 超时，按不完整事件输出，不得当作完整事件）。仅 auditd 来源填写。
+	Completeness string `json:"completeness,omitempty"`
+	ExitCode     int    `json:"exit_code,omitempty"`
 }
 
 // FileEvent 文件操作事件（独立采集，不依赖命令行与 /proc/fd 轮询）。
 type FileEvent struct {
-	EventID   string        `json:"event_id"`
-	Time      time.Time     `json:"time"`
-	Proc      ProcessKey    `json:"proc"`
-	PPID      int           `json:"ppid,omitempty"`
-	UID       int           `json:"uid"`
-	Exe       string        `json:"exe,omitempty"`
-	Comm      string        `json:"comm,omitempty"`
-	Path      string        `json:"path"`
-	Operation string        `json:"operation"` // create / write / open_write / unlink / rename / chmod / truncate
-	Success   bool          `json:"success"`
-	OldPath   string        `json:"old_path,omitempty"`
-	Container *ContainerRef `json:"container,omitempty"`
-	Source    string        `json:"source"` // auditd / ebpf
+	EventID      string        `json:"event_id"`
+	Time         time.Time     `json:"time"`
+	Proc         ProcessKey    `json:"proc"`
+	PPID         int           `json:"ppid,omitempty"`
+	UID          int           `json:"uid"`
+	Exe          string        `json:"exe,omitempty"`
+	Comm         string        `json:"comm,omitempty"`
+	Path         string        `json:"path"`
+	Operation    string        `json:"operation"` // create / write / open_write / unlink / rename / chmod / truncate
+	Success      bool          `json:"success"`
+	OldPath      string        `json:"old_path,omitempty"`
+	Container    *ContainerRef `json:"container,omitempty"`
+	Source       string        `json:"source"` // auditd / ebpf
+	Completeness string        `json:"completeness,omitempty"`
 }
 
 // NetEvent 网络连接事件。
 type NetEvent struct {
-	EventID    string        `json:"event_id"`
-	Time       time.Time     `json:"time"`
-	Proc       ProcessKey    `json:"proc"`
-	PPID       int           `json:"ppid,omitempty"`
-	Exe        string        `json:"exe,omitempty"`
-	Comm       string        `json:"comm,omitempty"`
-	Proto      string        `json:"proto"` // tcp / tcp6 / udp / udp6
-	LocalIP    string        `json:"local_ip"`
-	LocalPort  int           `json:"local_port"`
-	RemoteIP   string        `json:"remote_ip,omitempty"`
-	RemotePort int           `json:"remote_port,omitempty"`
-	Direction  string        `json:"direction"` // outbound / inbound / listen
-	State      string        `json:"state"`     // established / syn_sent / closed
-	Success    bool          `json:"success"`
-	FD         int           `json:"fd,omitempty"` // 进程 fd（用于反查 socket 类型 tcp/udp）
-	Container  *ContainerRef `json:"container,omitempty"`
-	Source     string        `json:"source"` // auditd / ebpf / proc-snapshot
+	EventID      string        `json:"event_id"`
+	Time         time.Time     `json:"time"`
+	Proc         ProcessKey    `json:"proc"`
+	PPID         int           `json:"ppid,omitempty"`
+	Exe          string        `json:"exe,omitempty"`
+	Comm         string        `json:"comm,omitempty"`
+	Proto        string        `json:"proto"` // tcp / tcp6 / udp / udp6
+	LocalIP      string        `json:"local_ip"`
+	LocalPort    int           `json:"local_port"`
+	RemoteIP     string        `json:"remote_ip,omitempty"`
+	RemotePort   int           `json:"remote_port,omitempty"`
+	Direction    string        `json:"direction"` // outbound / inbound / listen
+	State        string        `json:"state"`     // established / syn_sent / closed
+	Success      bool          `json:"success"`
+	FD           int           `json:"fd,omitempty"` // 进程 fd（用于反查 socket 类型 tcp/udp）
+	Container    *ContainerRef `json:"container,omitempty"`
+	Source       string        `json:"source"` // auditd / ebpf / proc-snapshot
+	Completeness string        `json:"completeness,omitempty"`
 }
 
 // ProcState 服务进程自身状态快照（仅服务角色进程采集）。
@@ -231,6 +236,9 @@ type ProcCoverage struct {
 	Truncated        bool     `json:"truncated"`
 	Partial          bool     `json:"partial"`
 	Complete         bool     `json:"complete"`
+	SnapshotComplete bool     `json:"snapshot_complete"`  // 进程枚举是否完整（只有完整才允许清理退出进程基线）
+	DeepScanComplete bool     `json:"deep_scan_complete"` // 本轮枚举到的服务进程深度检查是否全部完成
+	DeepCoverage     float64  `json:"deep_coverage"`      // 深检覆盖率 = deep_scanned / service_processes
 	MaxUncheckedSec  int64    `json:"max_unchecked_sec,omitempty"`
 	Scope            string   `json:"scope"`
 	FailReasons      []string `json:"fail_reasons,omitempty"`
@@ -247,18 +255,22 @@ const (
 
 // CollectStatus 统一采集健康状态（随心跳上报）。
 type CollectStatus struct {
-	ProcessSource    SourceStatus `json:"process_source"`
-	FileSource       SourceStatus `json:"file_source"`
-	NetworkSource    SourceStatus `json:"network_source"`
-	AuditSource      SourceStatus `json:"audit_source"`
-	EBPFSource       SourceStatus `json:"ebpf_source"`
-	Degraded         bool         `json:"collect_degraded"`
-	Health           string       `json:"health,omitempty"`         // healthy / partial / degraded / overloaded / unavailable
-	HealthReasons    []string     `json:"health_reasons,omitempty"` // 具体降级/不可信原因
-	LostEvents       int64        `json:"lost_events"`
-	IncidentOverflow int          `json:"incident_overflow,omitempty"` // 超过本地节点上限的未关闭入侵节点数（不静默删除）
-	Perf             *PerfStatus  `json:"perf,omitempty"`              // Agent 自身性能与资源预算状态
-	LastSuccess      time.Time    `json:"last_success_time"`
+	ProcessSource SourceStatus `json:"process_source"`
+	FileSource    SourceStatus `json:"file_source"`
+	NetworkSource SourceStatus `json:"network_source"`
+	AuditSource   SourceStatus `json:"audit_source"`
+	EBPFSource    SourceStatus `json:"ebpf_source"`
+	Degraded      bool         `json:"collect_degraded"`
+	Health        string       `json:"health,omitempty"`         // healthy / partial / degraded / overloaded / unavailable
+	HealthReasons []string     `json:"health_reasons,omitempty"` // 具体降级/不可信原因
+	LostEvents    int64        `json:"lost_events"`
+	// AuditCompleteRatio 本轮 audit 事件完整率估算（已组装事件 / (已组装事件 + 超时未完整 + 容量淘汰)），1 表示全部完整。
+	AuditCompleteRatio    float64     `json:"audit_complete_ratio,omitempty"`
+	AuditIncompleteEvents int64       `json:"audit_incomplete_events,omitempty"` // 等待 EOE 超时后按不完整输出的事件数
+	AuditEvictedEvents    int64       `json:"audit_evicted_events,omitempty"`    // 组装缓存满被淘汰的未完成事件数
+	IncidentOverflow      int         `json:"incident_overflow,omitempty"`       // 超过本地节点上限的未关闭入侵节点数（不静默删除）
+	Perf                  *PerfStatus `json:"perf,omitempty"`                    // Agent 自身性能与资源预算状态
+	LastSuccess           time.Time   `json:"last_success_time"`
 }
 
 // DegradedNow 判断当前是否处于"采集不完整、无法判断"状态。

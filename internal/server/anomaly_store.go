@@ -224,6 +224,21 @@ func (s *AnomalyStore) ApplyIncidents(rep *model.IncidentReport) (accepted int, 
 	return accepted, nil
 }
 
+// Flush 立即把所有待落盘的入侵节点写入磁盘。
+func (s *AnomalyStore) Flush() error {
+	if s.inc == nil {
+		return nil
+	}
+	return s.inc.Flush()
+}
+
+// Close 停止后台刷盘并落盘剩余数据；服务端退出与测试清理时调用。
+func (s *AnomalyStore) Close() {
+	if s.inc != nil {
+		s.inc.Shutdown()
+	}
+}
+
 // ListIncidents 跨主机查询入侵节点。
 func (s *AnomalyStore) ListIncidents(agentID, state, severity, query string, limit int) []model.IntrusionNode {
 	if s.inc == nil {

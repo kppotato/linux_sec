@@ -51,6 +51,7 @@ func newTestServer(t *testing.T, token string) (*Store, *AnomalyStore, *httptest
 	}
 	srv := httptest.NewServer(NewHandler(store, astore, token))
 	t.Cleanup(srv.Close)
+	t.Cleanup(astore.Close)
 	return store, astore, srv
 }
 

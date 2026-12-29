@@ -79,6 +79,9 @@ type IncidentTracker struct {
 	seenEvents   map[string]seenSignal // EventID -> 已入库信号（精确去重）
 	seenIdentity map[string]seenSignal // rule|完整 ProcessKey -> 已入库信号（跨源时间窗口去重）
 	dirty        map[string]bool
+	// pending 记录尚未得到服务端确认（或尚未成功写入本地 spool）的入侵节点 ID，
+	// 随 incidents.json 一起落盘；进程崩溃/重启后据此补发，避免高危入侵节点丢失。
+	pending map[string]bool
 	// closed 记录服务端已人工关闭的 Incident（同步后不再被自动状态覆盖）。
 	closed map[string]bool
 }
@@ -95,6 +98,7 @@ func NewIncidentTracker(path, hostID, hostname string, opts IncidentOptions) *In
 		seenEvents:   map[string]seenSignal{},
 		seenIdentity: map[string]seenSignal{},
 		dirty:        map[string]bool{},
+		pending:      map[string]bool{},
 		closed:       map[string]bool{},
 	}
 	t.load()
@@ -184,6 +188,9 @@ func (t *IncidentTracker) Feed(events []model.BehaviorEvent, now time.Time, comp
 	}
 	if t.dirty == nil {
 		t.dirty = map[string]bool{}
+	}
+	if t.pending == nil {
+		t.pending = map[string]bool{}
 	}
 
 	t.pruneSeenLocked(now)
@@ -296,6 +303,13 @@ func (t *IncidentTracker) Feed(events []model.BehaviorEvent, now time.Time, comp
 	}
 
 	t.pruneLocked()
+	// 本轮需要上报的节点先记入 pending 并随状态一起落盘：只有调用方 Ack（服务端确认或
+	// 成功写入 spool）后才清除；若上报失败且未落 spool、或进程此时崩溃，重启后仍会补发。
+	for id := range t.dirty {
+		if t.nodes[id] != nil {
+			t.pending[id] = true
+		}
+	}
 	t.saveLocked()
 
 	out := make([]model.IntrusionNode, 0, len(t.dirty))
@@ -544,6 +558,10 @@ func (t *IncidentTracker) MarkClosed(incidentID, by, reason string, now time.Tim
 	addState(n, model.StateClosed, reason, now)
 	t.closed[incidentID] = true
 	t.dirty[incidentID] = true
+	if t.pending == nil {
+		t.pending = map[string]bool{}
+	}
+	t.pending[incidentID] = true
 	t.saveLocked()
 }
 
@@ -604,6 +622,58 @@ func (t *IncidentTracker) MarkDirty(incidentID string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.dirty[incidentID] = true
+	if t.pending == nil {
+		t.pending = map[string]bool{}
+	}
+	if t.nodes[incidentID] != nil {
+		t.pending[incidentID] = true
+	}
+	t.saveLocked()
+}
+
+// PendingNodes 返回尚未被确认（未 Ack）的入侵节点副本，用于上报失败重试与重启后补发。
+// 调用方成功上报（或成功写入本地 spool）后必须调用 Ack 清除；服务端按 EventID 幂等，重复投递安全。
+func (t *IncidentTracker) PendingNodes() []model.IntrusionNode {
+	if t == nil {
+		return nil
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if len(t.pending) == 0 {
+		return nil
+	}
+	out := make([]model.IntrusionNode, 0, len(t.pending))
+	for id := range t.pending {
+		if n := t.nodes[id]; n != nil {
+			out = append(out, cloneNode(n))
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].FirstSeen.Equal(out[j].FirstSeen) {
+			return out[i].FirstSeen.Before(out[j].FirstSeen)
+		}
+		return out[i].IncidentID < out[j].IncidentID
+	})
+	return out
+}
+
+// Ack 标记指定入侵节点已成功上报（服务端确认或已写入本地 spool），从待确认集合移除并落盘。
+func (t *IncidentTracker) Ack(incidentIDs []string) {
+	if t == nil || len(incidentIDs) == 0 {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	changed := false
+	for _, id := range incidentIDs {
+		if t.pending[id] {
+			delete(t.pending, id)
+			changed = true
+		}
+	}
+	if changed {
+		t.saveLocked()
+	}
 }
 
 // pruneLocked 只淘汰已关闭（closed）的节点，并把被淘汰节点归档到独立追加文件。
@@ -623,6 +693,7 @@ func (t *IncidentTracker) pruneLocked() {
 	for i := 0; i < len(closed) && excess > 0; i++ {
 		t.archiveNodeLocked(closed[i])
 		delete(t.nodes, closed[i].IncidentID)
+		delete(t.pending, closed[i].IncidentID)
 		excess--
 	}
 }
@@ -666,6 +737,7 @@ func (t *IncidentTracker) archiveNodeLocked(n *model.IntrusionNode) {
 type incidentFile struct {
 	Nodes    []*model.IntrusionNode `json:"nodes"`
 	LastSeen map[string]int64       `json:"last_seen,omitempty"` // eventFP -> unix
+	Pending  []string               `json:"pending,omitempty"`   // 尚未被服务端确认的入侵节点 ID（重启后补发）
 }
 
 func (t *IncidentTracker) load() {
@@ -691,6 +763,14 @@ func (t *IncidentTracker) load() {
 	for k, v := range f.LastSeen {
 		t.lastSeen[k] = time.Unix(0, v)
 	}
+	if t.pending == nil {
+		t.pending = map[string]bool{}
+	}
+	for _, id := range f.Pending {
+		if t.nodes[id] != nil {
+			t.pending[id] = true
+		}
+	}
 }
 
 func (t *IncidentTracker) saveLocked() {
@@ -705,18 +785,53 @@ func (t *IncidentTracker) saveLocked() {
 	for k, v := range t.lastSeen {
 		f.LastSeen[k] = v.UnixNano()
 	}
+	for id := range t.pending {
+		if t.nodes[id] != nil {
+			f.Pending = append(f.Pending, id)
+		}
+	}
+	sort.Strings(f.Pending)
 	data, err := json.MarshalIndent(f, "", "  ")
 	if err != nil {
 		return
 	}
-	if err := os.MkdirAll(filepath.Dir(t.path), 0o755); err != nil {
+	dir := filepath.Dir(t.path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return
 	}
+	// 临时文件 → fsync → 原子 rename → 目录 fsync：确保崩溃/掉电时 pending 与节点状态不丢失。
 	tmp := t.path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	fh, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
 		return
 	}
-	_ = os.Rename(tmp, t.path)
+	if _, err := fh.Write(data); err != nil {
+		_ = fh.Close()
+		_ = os.Remove(tmp)
+		return
+	}
+	if err := fh.Sync(); err != nil {
+		_ = fh.Close()
+		_ = os.Remove(tmp)
+		return
+	}
+	if err := fh.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return
+	}
+	if err := os.Rename(tmp, t.path); err != nil {
+		_ = os.Remove(tmp)
+		return
+	}
+	syncDirPath(dir)
+}
+
+// syncDirPath 对目录 fsync（best-effort），保证 rename 结果持久化。
+func syncDirPath(dir string) {
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
 }
 
 func cloneNode(n *model.IntrusionNode) model.IntrusionNode {

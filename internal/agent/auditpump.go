@@ -28,6 +28,7 @@ type ReliabilityStats struct {
 	LowLost           int64 `json:"low_event_lost_total"`
 	QueueBacklog      int   `json:"event_queue_backlog"`
 	WALPending        int   `json:"wal_pending"`
+	CursorSaveFailed  int64 `json:"audit_cursor_save_failed_total"`
 }
 
 // auditPump 后台增量消费 auditd 日志：
@@ -142,7 +143,13 @@ func (p *auditPump) pollOnce() {
 	p.reliability.WALPending, _, _, _, _ = p.wal.Stats()
 	p.mu.Unlock()
 	// 游标仅在对应高危事件成功落盘后提交；部分失败时只提交安全前缀。
-	p.tailer.CommitUpTo(safe)
+	// 游标持久化失败时内存偏移不推进（下轮重读并幂等去重），同时计入可靠性统计与健康原因。
+	if cerr := p.tailer.CommitUpTo(safe); cerr != nil {
+		p.mu.Lock()
+		p.reliability.CursorSaveFailed++
+		p.lastErr = "audit 游标持久化失败: " + cerr.Error()
+		p.mu.Unlock()
+	}
 }
 
 // processEventsLocked 高危事件先写 WAL；任何持久化失败都限制游标只提交到安全前缀。
