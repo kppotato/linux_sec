@@ -843,12 +843,34 @@ func parseSockaddr(saddr string) (family int, ip string, port int, ok bool) {
 // ---------------- 增量读取 audit.log（Agent 用，持久化游标 + 轮转处理） ----------------
 
 // auditCursor 持久化读取游标（文件身份 + 偏移），用于 Agent 重启后续读、避免监控空窗。
+// Rotations 保存尚未补读完的轮转旧文件队列（按从旧到新顺序），支持多轮补读与崩溃续读。
 type auditCursor struct {
-	Path      string `json:"path"`
-	Dev       uint64 `json:"dev"`
-	Ino       uint64 `json:"ino"`
-	Offset    int64  `json:"offset"`
-	UpdatedAt int64  `json:"updated_at"`
+	Path      string           `json:"path"`
+	Dev       uint64           `json:"dev"`
+	Ino       uint64           `json:"ino"`
+	Offset    int64            `json:"offset"`
+	Size      int64            `json:"size,omitempty"`
+	UpdatedAt int64            `json:"updated_at"`
+	Rotations []auditRotCursor `json:"rotations,omitempty"`
+}
+
+// auditRotCursor 轮转旧文件的持久化补读进度。
+type auditRotCursor struct {
+	Path   string `json:"path"`
+	Dev    uint64 `json:"dev"`
+	Ino    uint64 `json:"ino"`
+	Offset int64  `json:"offset"`
+	Size   int64  `json:"size,omitempty"`
+}
+
+// auditRotFile 轮转旧文件的内存补读状态；路径可因后续轮转变化而按 dev/ino 重新解析。
+type auditRotFile struct {
+	Path    string
+	Dev     uint64
+	Ino     uint64
+	Offset  int64 // 已确认读取偏移
+	ReadPos int64 // 本轮读取位置
+	Size    int64 // 最近已知文件大小
 }
 
 const auditDefaultMaxBytesPerPoll = 1 << 20 // 单轮读取上限 1MB，避免日志积压时一次性分配大量内存
@@ -874,6 +896,10 @@ type AuditTailer struct {
 	eventOffsets  map[string]int64       // EventID -> 事件结束偏移，支持按事件部分提交游标
 	eventStarts   map[string]int64       // EventID -> 事件起始偏移，WAL 失败时游标不得越过该事件
 	assemblyStats AuditAssemblyStats
+	lastSize      int64           // 活动文件最近已知大小（轮转缺失时估算缺口）
+	rot           []*auditRotFile // 轮转旧文件待补读队列（从旧到新，全部读完后才读新文件）
+	batchRot      *auditRotFile   // 本轮 Poll 读取的轮转旧文件（CommitUpTo 作用于该文件）
+	gapEvents     int64           // 轮转旧文件缺失导致的缺口事件数
 }
 
 // NewAuditTailer 创建仅内存游标的增量读取器（测试/临时用）。
@@ -899,10 +925,13 @@ func NewPersistentAuditTailerWithConfig(path, statePath string, cfg AuditAssembl
 	return t
 }
 
-// CommittedOffset 返回当前已确认的日志偏移。
+// CommittedOffset 返回当前已确认的日志偏移（读取轮转旧文件时为该旧文件的已确认偏移）。
 func (t *AuditTailer) CommittedOffset() int64 {
 	if t == nil {
 		return 0
+	}
+	if t.batchRot != nil {
+		return t.batchRot.Offset
 	}
 	return t.offset
 }
@@ -912,13 +941,41 @@ func (t *AuditTailer) ReadOffset() int64 {
 	if t == nil {
 		return 0
 	}
+	if t.batchRot != nil {
+		return t.batchRot.ReadPos
+	}
 	return t.readPos
 }
 
 // CommitUpTo 仅确认到指定偏移（用于部分事件持久化成功时，不提前提交失败事件之后的游标）。
 // 游标先原子落盘成功后才推进内存偏移；落盘失败返回错误且不推进，调用方不得视为提交成功。
+// 若本轮读取的是轮转旧文件，则推进该旧文件的偏移并持久化到游标的 rotations 队列。
 func (t *AuditTailer) CommitUpTo(off int64) error {
 	if t == nil {
+		return nil
+	}
+	if r := t.batchRot; r != nil {
+		if off < r.Offset {
+			return nil
+		}
+		if off > r.ReadPos {
+			off = r.ReadPos
+		}
+		old := r.Offset
+		r.Offset = off
+		if err := t.saveCursor(t.offset, t.dev, t.ino); err != nil {
+			r.Offset = old
+			return err
+		}
+		if r.Size >= 0 && r.Offset >= r.Size {
+			// 旧文件已读完并提交：从队列移除（batchRot 保留到下一轮 Poll 供偏移查询）。
+			for i, x := range t.rot {
+				if x == r {
+					t.rot = append(t.rot[:i], t.rot[i+1:]...)
+					break
+				}
+			}
+		}
 		return nil
 	}
 	if off < t.offset {
@@ -1000,6 +1057,14 @@ func (t *AuditTailer) LostBytes() int64 {
 	return t.lostBytes
 }
 
+// GapEvents 返回轮转旧文件缺失导致的缺口事件数（旧文件已不存在时显式计数）。
+func (t *AuditTailer) GapEvents() int64 {
+	if t == nil {
+		return 0
+	}
+	return t.gapEvents
+}
+
 func (t *AuditTailer) loadCursor() (auditCursor, bool) {
 	if t.StatePath == "" {
 		return auditCursor{}, false
@@ -1021,7 +1086,13 @@ func (t *AuditTailer) saveCursor(off int64, dev, ino uint64) error {
 	if t.StatePath == "" {
 		return nil
 	}
-	c := auditCursor{Path: t.Path, Dev: dev, Ino: ino, Offset: off, UpdatedAt: time.Now().UnixNano()}
+	c := auditCursor{Path: t.Path, Dev: dev, Ino: ino, Offset: off, Size: t.lastSize, UpdatedAt: time.Now().UnixNano()}
+	for _, r := range t.rot {
+		if r.Size >= 0 && r.Offset >= r.Size {
+			continue // 已读完并提交的旧文件无需持久化
+		}
+		c.Rotations = append(c.Rotations, auditRotCursor{Path: r.Path, Dev: r.Dev, Ino: r.Ino, Offset: r.Offset, Size: r.Size})
+	}
 	data, err := json.Marshal(c)
 	if err != nil {
 		return err
@@ -1064,11 +1135,52 @@ func (t *AuditTailer) Commit() error {
 	if t == nil {
 		return nil
 	}
-	return t.CommitUpTo(t.readPos)
+	return t.CommitUpTo(t.ReadOffset())
 }
 
-// findRotated 在日志目录中按旧 inode 查找被轮转的文件（如 audit.log.1）。
-func (t *AuditTailer) findRotated() (string, int64, bool) {
+// enqueueRot 将轮转旧文件加入补读队列（去重；已读完的不入队）。
+func (t *AuditTailer) enqueueRot(path string, dev, ino uint64, offset, size int64) {
+	if offset < 0 {
+		offset = 0
+	}
+	if size >= 0 && offset >= size {
+		return
+	}
+	for _, r := range t.rot {
+		if (dev != 0 || ino != 0) && r.Dev == dev && r.Ino == ino {
+			return
+		}
+		if path != "" && r.Path == path {
+			return
+		}
+	}
+	t.rot = append(t.rot, &auditRotFile{Path: path, Dev: dev, Ino: ino, Offset: offset, ReadPos: offset, Size: size})
+}
+
+// resolveRotFile 解析轮转旧文件当前路径与大小：优先使用记录的路径，若因后续轮转改名则按 dev/ino 扫描目录重新定位。
+func (t *AuditTailer) resolveRotFile(r *auditRotFile) (string, int64, bool) {
+	try := func(p string) (int64, bool) {
+		fi, err := os.Stat(p)
+		if err != nil || fi.IsDir() {
+			return 0, false
+		}
+		if r.Dev == 0 && r.Ino == 0 {
+			return fi.Size(), true
+		}
+		d, ino := fileIdentity(fi)
+		if d == r.Dev && ino == r.Ino {
+			return fi.Size(), true
+		}
+		return 0, false
+	}
+	if r.Path != "" {
+		if sz, ok := try(r.Path); ok {
+			return r.Path, sz, true
+		}
+	}
+	if r.Dev == 0 && r.Ino == 0 {
+		return "", 0, false
+	}
 	dir := filepath.Dir(t.Path)
 	base := filepath.Base(t.Path)
 	entries, err := os.ReadDir(dir)
@@ -1081,53 +1193,206 @@ func (t *AuditTailer) findRotated() (string, int64, bool) {
 			continue
 		}
 		p := filepath.Join(dir, name)
-		fi, err := os.Stat(p)
-		if err != nil {
-			continue
-		}
-		dev, ino := fileIdentity(fi)
-		if dev == t.dev && ino == t.ino {
-			return p, fi.Size(), true
+		if sz, ok := try(p); ok {
+			r.Path = p
+			return p, sz, true
 		}
 	}
 	return "", 0, false
 }
 
-// readRotatedTail 读取轮转前旧文件从 offset 到末尾的剩余内容（带上限）。
-func (t *AuditTailer) readRotatedTail() ([]byte, bool) {
-	p, size, ok := t.findRotated()
-	if !ok {
-		return nil, false
+// handleActiveRotation 处理活动日志 inode 变化：把旧活动文件（以及期间连续轮转产生的中间文件）
+// 按从旧到新顺序加入补读队列，并把活动文件切换到新 inode 从头读取。
+func (t *AuditTailer) handleActiveRotation(newDev, newIno uint64, newSize int64) {
+	oldDev, oldIno, oldOffset, oldSize := t.dev, t.ino, t.offset, t.lastSize
+	if oldDev != 0 || oldIno != 0 {
+		type cand struct {
+			path string
+			dev  uint64
+			ino  uint64
+			size int64
+			mod  time.Time
+		}
+		dir := filepath.Dir(t.Path)
+		base := filepath.Base(t.Path)
+		var list []cand
+		if entries, err := os.ReadDir(dir); err == nil {
+			for _, e := range entries {
+				name := e.Name()
+				if e.IsDir() || name == base || !strings.HasPrefix(name, base) {
+					continue
+				}
+				p := filepath.Join(dir, name)
+				fi, err := os.Stat(p)
+				if err != nil || fi.IsDir() {
+					continue
+				}
+				d, ino := fileIdentity(fi)
+				if d == newDev && ino == newIno {
+					continue
+				}
+				list = append(list, cand{path: p, dev: d, ino: ino, size: fi.Size(), mod: fi.ModTime()})
+			}
+		}
+		sort.Slice(list, func(i, j int) bool {
+			if !list[i].mod.Equal(list[j].mod) {
+				return list[i].mod.Before(list[j].mod)
+			}
+			return list[i].path < list[j].path
+		})
+		idx := -1
+		for i, c := range list {
+			if c.dev == oldDev && c.ino == oldIno {
+				idx = i
+				break
+			}
+		}
+		if idx >= 0 {
+			for i := idx; i < len(list); i++ {
+				c := list[i]
+				off := int64(0)
+				if i == idx {
+					off = oldOffset
+				}
+				t.enqueueRot(c.path, c.dev, c.ino, off, c.size)
+			}
+		} else {
+			// 旧文件已不存在（被删除/压缩）：明确记录缺口与丢失字节，不把未读完当作正常完成。
+			rem := oldSize - oldOffset
+			if rem <= 0 {
+				rem = 1
+			}
+			t.lostBytes += rem
+			t.gapEvents++
+			t.lastGap = true
+		}
 	}
-	if size <= t.offset {
-		return nil, true
+	t.dev, t.ino = newDev, newIno
+	t.offset, t.readPos = 0, 0
+	t.lastSize = newSize
+}
+
+// pollRotatedChunk 从轮转旧文件队列头部读取一块（受 MaxBytesPerPoll 限制）。
+// 旧文件未全部读完前不读取新活动文件；每次 Poll 只推进一个旧文件的一块，支持多轮补读。
+func (t *AuditTailer) pollRotatedChunk() (execs []model.ExecEvent, files []model.FileEvent, nets []model.NetEvent, err error) {
+	for len(t.rot) > 0 {
+		r := t.rot[0]
+		path, size, ok := t.resolveRotFile(r)
+		if !ok {
+			rem := r.Size - r.Offset
+			if rem <= 0 {
+				rem = 1
+			}
+			t.lostBytes += rem
+			t.gapEvents++
+			t.lastGap = true
+			t.rot = t.rot[1:]
+			if t.batchRot == r {
+				t.batchRot = nil
+			}
+			continue
+		}
+		r.Path, r.Size = path, size
+		if r.Offset < 0 {
+			r.Offset = 0
+		}
+		if r.ReadPos < r.Offset || r.ReadPos > size {
+			r.ReadPos = r.Offset
+		}
+		if r.Offset >= size {
+			t.batchRot = r
+			return nil, nil, nil, nil
+		}
+		n := size - r.ReadPos
+		if n > t.MaxBytesPerPoll {
+			n = t.MaxBytesPerPoll
+		}
+		f, oerr := os.Open(path)
+		if oerr != nil {
+			// 文件仍存在但无法打开（权限/IO 错误）：记录缺口并跳过，避免同一轮内无限重试。
+			rem := r.Size - r.Offset
+			if rem <= 0 {
+				rem = 1
+			}
+			t.lostBytes += rem
+			t.gapEvents++
+			t.lastGap = true
+			t.rot = t.rot[1:]
+			if t.batchRot == r {
+				t.batchRot = nil
+			}
+			continue
+		}
+		buf := make([]byte, n)
+		m, rerr := f.ReadAt(buf, r.ReadPos)
+		_ = f.Close()
+		if rerr != nil && rerr != io.EOF {
+			return nil, nil, nil, rerr
+		}
+		buf = buf[:m]
+		if m == 0 {
+			t.batchRot = r
+			return nil, nil, nil, nil
+		}
+		lastNL := bytes.LastIndexByte(buf, '\n')
+		var consumed []byte
+		if lastNL < 0 {
+			if r.ReadPos+int64(m) < size {
+				// 单行超过读取上限：跳到下一个换行并统计丢失字节/行数。
+				r.ReadPos += int64(m)
+				skipped := t.skipRotToNewline(path, r.ReadPos, size)
+				r.ReadPos += skipped
+				t.lostBytes += skipped
+				t.assemblyStats.SkippedLines++
+				t.assemblyStats.SkippedBytes += skipped
+				t.batchRot = r
+				return nil, nil, nil, nil
+			}
+			// 轮转文件已关闭且剩余内容无换行：按尾行消费，避免永久停滞。
+			consumed = buf[:m]
+		} else {
+			consumed = buf[:lastNL+1]
+		}
+		baseOffset := r.ReadPos
+		r.ReadPos += int64(len(consumed))
+		t.batchRot = r
+		ex, fi2, ne, _ := t.parseAndCount(consumed, baseOffset)
+		return ex, fi2, ne, nil
 	}
-	n := size - t.offset
-	if n > t.MaxBytesPerPoll {
-		n = t.MaxBytesPerPoll
-	}
-	f, err := os.Open(p)
+	return nil, nil, nil, nil
+}
+
+// skipRotToNewline 在轮转旧文件中从 pos 跳过超长行到下一个换行之后，返回跳过的字节数。
+func (t *AuditTailer) skipRotToNewline(path string, pos, size int64) int64 {
+	f, err := os.Open(path)
 	if err != nil {
-		return nil, false
+		return 0
 	}
 	defer f.Close()
-	if _, err := f.Seek(t.offset, 0); err != nil {
-		return nil, false
+	var skipped int64
+	buf := make([]byte, 4096)
+	for pos < size {
+		n := size - pos
+		if n > int64(len(buf)) {
+			n = int64(len(buf))
+		}
+		m, _ := f.ReadAt(buf[:n], pos)
+		if m <= 0 {
+			return skipped
+		}
+		if i := bytes.IndexByte(buf[:m], '\n'); i >= 0 {
+			return skipped + int64(i) + 1
+		}
+		pos += int64(m)
+		skipped += int64(m)
 	}
-	buf := make([]byte, n)
-	m, _ := io.ReadFull(f, buf)
-	buf = buf[:m]
-	// 只消费到最后一个换行。
-	if i := bytes.LastIndexByte(buf, '\n'); i >= 0 {
-		return buf[:i+1], true
-	}
-	return nil, true
+	return skipped
 }
 
 // Poll 读取自上次以来的新增完整行并解析事件。
 // 首次运行（无持久化游标）：从当前末尾开始，不回放历史日志（避免首次安装告警风暴），并记录初始游标；
 // 之后的重启：从持久化游标续读，Agent 停机期间产生的事件会被补采；
-// 检测到 inode 变化（日志轮转）：先补读旧文件剩余部分，再从新文件开头读。
+// 检测到 inode 变化（日志轮转）：旧文件剩余尾部按块多轮补读，全部读完后才切换到新文件。
 func (t *AuditTailer) Poll() (execs []model.ExecEvent, files []model.FileEvent, nets []model.NetEvent, err error) {
 	if t == nil || t.Path == "" {
 		return nil, nil, nil, errors.New("audit tailer not configured")
@@ -1135,9 +1400,30 @@ func (t *AuditTailer) Poll() (execs []model.ExecEvent, files []model.FileEvent, 
 	if t.MaxBytesPerPoll <= 0 {
 		t.MaxBytesPerPoll = DefaultAuditAssemblyConfig().MaxBytesPerPoll
 	}
-	// 上一轮存在部分事件未持久化成功、游标只提交到安全前缀时，从已确认偏移重新读取未确认尾部。
-	if t.seen && t.offset < t.readPos {
-		t.readPos = t.offset
+	if t.seen {
+		// 上一轮存在未提交读取：活动文件或轮转旧文件都从已确认偏移重新读取未确认尾部。
+		if t.batchRot != nil {
+			found := false
+			for _, r := range t.rot {
+				if r == t.batchRot {
+					found = true
+					break
+				}
+			}
+			if !found {
+				t.batchRot = nil
+			}
+		}
+		if t.batchRot != nil {
+			if t.batchRot.Offset < t.batchRot.ReadPos {
+				t.batchRot.ReadPos = t.batchRot.Offset
+			}
+		} else if t.offset < t.readPos {
+			t.readPos = t.offset
+		}
+	}
+	for len(t.rot) > 0 && t.rot[0].Size >= 0 && t.rot[0].Offset >= t.rot[0].Size {
+		t.rot = t.rot[1:]
 	}
 	// 每轮重建事件偏移索引，避免跨轮无界增长。
 	t.eventOffsets = map[string]int64{}
@@ -1154,63 +1440,55 @@ func (t *AuditTailer) Poll() (execs []model.ExecEvent, files []model.FileEvent, 
 	dev, ino := fileIdentity(fi)
 	size := fi.Size()
 
-	var preExecs []model.ExecEvent
-	var preFiles []model.FileEvent
-	var preNets []model.NetEvent
-
 	if !t.seen {
 		t.seen = true
 		if cur, ok := t.loadCursor(); ok {
+			for _, rc := range cur.Rotations {
+				t.enqueueRot(rc.Path, rc.Dev, rc.Ino, rc.Offset, rc.Size)
+			}
 			if cur.Dev == dev && cur.Ino == ino && cur.Offset <= size {
 				// 同一文件：从持久化游标续读（补采停机期间事件）。
-				t.offset, t.readPos = cur.Offset, cur.Offset
 				t.dev, t.ino = dev, ino
+				t.offset, t.readPos = cur.Offset, cur.Offset
+				t.lastSize = size
 			} else {
-				// 停机期间发生轮转：先尝试补读旧文件剩余部分。
+				// 停机期间发生轮转：先恢复未读完的旧文件队列，再把原活动文件按 dev/ino 补入队列。
 				t.dev, t.ino = cur.Dev, cur.Ino
 				t.offset, t.readPos = cur.Offset, cur.Offset
-				if data, found := t.readRotatedTail(); found {
-					if len(data) > 0 {
-						preExecs, preFiles, preNets, _ = t.parseAndCount(data, cur.Offset)
-					}
-				} else {
-					t.lostBytes += cur.Offset
-					t.lastGap = true
-				}
-				// 新文件从头开始读。
-				t.dev, t.ino = dev, ino
-				t.offset, t.readPos = 0, 0
+				t.lastSize = cur.Size
+				t.handleActiveRotation(dev, ino, size)
 			}
 		} else {
 			// 首次安装：从末尾开始，只建立初始游标；游标落盘失败必须返回错误。
 			t.dev, t.ino = dev, ino
 			t.offset, t.readPos = size, size
+			t.lastSize = size
 			if cerr := t.saveCursor(t.offset, t.dev, t.ino); cerr != nil {
 				return nil, nil, nil, fmt.Errorf("保存初始 audit 游标失败: %w", cerr)
 			}
 			return nil, nil, nil, nil
 		}
 	} else if dev != t.dev || ino != t.ino {
-		// 运行期间日志轮转：先补读旧文件剩余部分，再从新文件 0 偏移读取。
-		if data, found := t.readRotatedTail(); found {
-			if len(data) > 0 {
-				preExecs, preFiles, preNets, _ = t.parseAndCount(data, t.offset)
-			}
-		} else {
-			t.lostBytes += t.offset
-			t.lastGap = true
-		}
-		t.dev, t.ino = dev, ino
-		t.offset, t.readPos = 0, 0
+		// 运行期间日志轮转：旧活动文件（及中间轮转文件）进入补读队列，新文件从头读取。
+		t.handleActiveRotation(dev, ino, size)
+	} else {
+		t.lastSize = size
 	}
 
+	// 旧文件未读完之前不读取新活动文件（多轮 Poll 逐块补读）。
+	if len(t.rot) > 0 {
+		return t.pollRotatedChunk()
+	}
+	if t.batchRot != nil {
+		t.batchRot = nil
+	}
 	if t.readPos > size {
 		// 文件被截断但 inode 未变：从头读取。
 		t.readPos = 0
 		t.offset = 0
 	}
 	if size == t.readPos {
-		return preExecs, preFiles, preNets, nil
+		return nil, nil, nil, nil
 	}
 	n := size - t.readPos
 	if n > t.MaxBytesPerPoll {
@@ -1218,11 +1496,11 @@ func (t *AuditTailer) Poll() (execs []model.ExecEvent, files []model.FileEvent, 
 	}
 	buf := make([]byte, n)
 	if _, err := f.Seek(t.readPos, io.SeekStart); err != nil {
-		return preExecs, preFiles, preNets, err
+		return nil, nil, nil, err
 	}
 	m, rerr := io.ReadFull(f, buf)
 	if rerr != nil && rerr != io.ErrUnexpectedEOF {
-		return preExecs, preFiles, preNets, rerr
+		return nil, nil, nil, rerr
 	}
 	buf = buf[:m]
 	lastNL := bytes.LastIndexByte(buf, '\n')
@@ -1234,19 +1512,16 @@ func (t *AuditTailer) Poll() (execs []model.ExecEvent, files []model.FileEvent, 
 			t.lostBytes += skipped
 			t.assemblyStats.SkippedLines++
 			t.assemblyStats.SkippedBytes += skipped
-			return preExecs, preFiles, preNets, nil
+			return nil, nil, nil, nil
 		}
 		// 末尾半行尚未写完，留待下次。
-		return preExecs, preFiles, preNets, nil
+		return nil, nil, nil, nil
 	}
 	consumed := buf[:lastNL+1]
 	baseOffset := t.readPos
 	t.readPos += int64(len(consumed))
 	ex, fi2, ne, _ := t.parseAndCount(consumed, baseOffset)
-	execs = append(preExecs, ex...)
-	files = append(preFiles, fi2...)
-	nets = append(preNets, ne...)
-	return execs, files, nets, nil
+	return ex, fi2, ne, nil
 }
 
 func (t *AuditTailer) parseAndCount(data []byte, baseOffset int64) (execs []model.ExecEvent, files []model.FileEvent, nets []model.NetEvent, stats AuditStats) {
