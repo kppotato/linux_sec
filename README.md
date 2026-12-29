@@ -53,7 +53,7 @@ Linux 主机安全巡检平台：**Agent（虚机 / 容器 / 数据库服务器�
 - **规则体系**（固定规则 ID，`internal/behavior/rules.go`）：BEH-001~031，区分入口信号/行为信号/文件/网络/服务自身/采集健康；新增容器内异常派生（BEH-012）、容器逃逸（BEH-018）、隧道代理（BEH-019）、服务进程敏感文件写入（BEH-021）、服务进程异常外联（BEH-022）、Web 目录脚本落地（BEH-027）、持久化文件异常修改（BEH-028）、敏感路径异常写入（BEH-030）等。
 - **入侵节点聚合与状态机**（`incident.go`）：`EventID`（一次具体行为）/ `CorrelationKey`（主机+容器逻辑身份+服务）/ `IncidentID`（一次具体入侵）三层分离——同一容器不同时间的两次攻击是**两个独立 Incident**，通过 CorrelationKey 关联历史；容器重建（实例 ID 变、逻辑身份不变）仍可关联。状态 `open → ongoing → quiet（暂未发现后续行为，未确认解决）→ closed（人工/明确处置）`；进程退出、容器消失、采集不完整、Agent 离线只能转 `unknown`，**不得自动 closed**；高危事件不因限流丢弃，重复发生保留每次 EventID/时间/证据。
 - **采集健康**：心跳携带 `collect_status`（进程/文件/网络/audit/ebpf 源状态、`collect_degraded`、`lost_events`、`last_success_time`），服务端在主机卡片与详情展示"监测降级"。
-- **Agent 参数**：`--audit-log`（auditd 日志路径，默认取 `config.yaml` 的 `behavior.audit_log`）、`--audit`（默认开启，日志不可用自动降级）、`--proc-state`（默认开启服务进程自身状态监测）。
+- **Agent 参数**：`--audit-log`（auditd 日志路径，默认取 `config.yaml` 的 `behavior.audit_log`）、`--audit`（默认开启，日志不可用自动降级）、`--proc-state`（默认开启服务进程自身状态监测）、`--maps-interval` / `--fd-interval`（maps 与 FD/fdinfo 独立检查周期，默认跟随深检周期）。
 - **auditd 规则模板**：`deploy/sentinel-audit.rules`（`install -m 640 ... /etc/audit/rules.d/sentinel.rules && augenrules --load`）。
 - **新增接口**：`POST /api/v1/agent/incident`（入侵节点增量上报，按 `incident_id` 幂等、按 `event_id` 去重信号）、`GET /api/v1/incidents?agent=&state=&severity=&q=`、`GET /api/v1/incidents/{id}?agent=`、`POST /api/v1/incidents/{id}/close?agent=`；Web 页面新增"入侵节点"面板（入口服务、进程链、文件/网络/证据、状态与人工关闭）。
 - **配置**（`config.yaml`）：`dedup_window_min`、`quiet_after_min`、`incident_window_sec`、`audit_log`、`audit_enabled`、`proc_state_enabled`、`max_events_per_container_per_min`。
@@ -93,13 +93,13 @@ Linux 主机安全巡检平台：**Agent（虚机 / 容器 / 数据库服务器�
 ### 性能优先 P0 保护（资源预算与自适应降级）
 
 - **统一 ResourceManager**（`internal/agent/resource.go`）：周期性采集 Agent 自身 CPU（`/proc/self/stat`）、RSS（`/proc/self/status`）、Goroutine 数、队列长度/丢弃数、扫描耗时、内核 `audit_backlog` / `audit_lost`，按 `normal / pressure / critical` 三态管理；进入降级需连续 3 次超限、恢复需连续 6 次正常（滞回，且 `critical → pressure → normal` 逐级恢复）。
-- **按需深检**：`maps/fd/fdinfo` 只在 `NORMAL/PRESSURE` 下按预算执行，`CRITICAL` 暂停并保留已有基线（恢复后不会误报为新增映射）；`--proc-state-interval` 可独立降低深检频率。
+- **按需深检**：`maps/fd/fdinfo` 只在 `NORMAL/PRESSURE` 下按预算执行，`CRITICAL` 暂停并保留已有基线（恢复后不会误报为新增映射）；`--proc-state-interval` 可独立降低深检频率，`--maps-interval` / `--fd-interval` 可分别控制 maps 与 FD/fdinfo 的检查周期（未到期部分沿用旧基线、不读取、不误判消失）。
 - **有界扫描预算**（`internal/behavior/budget.go`）：`/proc` 快照与容器归属解析受时间 + 条目双上限约束；同 cgroup 进程的 `ContainerRef` 按 cgroup 内容缓存，避免逐进程重复读 `root/etc/hostname`；巡检目录遍历 `WalkOptions.MaxEntries` 默认 20000。
 - **服务进程自身状态两阶段深检**（`internal/behavior/procstate.go`）：阶段一只读 `comm/stat` 轻量筛选服务角色，普通进程不消耗深检预算；阶段二仅对服务角色做 `maps/fd/fdinfo/status` 深检，使用 `budget.Deadline()` 逐阶段检查截止时间、单进程最多 100ms、maps 上限 1MB、FD 上限 512、单轮最多深检 64 个服务进程；调度按「新启动高危服务 → 历史高危服务插队 → 新启动普通服务 → 长期未检查服务」分层并受名额与总预算约束，轮转起点持续推进，避免高 PID 服务进程长期饿死。Go 普通文件读取无法强制中断，因此以“分阶段截止时间 + 读取大小/条目上限”控制实际耗时，并记录 `TimedOut` 与 `Truncated`。**只有 `Complete=true` 的完整扫描才清理历史基线**；被预算/数量截断时保留未检查进程的旧基线，避免误判退出后下轮重新“首次观察”造成重复告警。
 - **本地 spool 磁盘容量保护**（`internal/agent/spool.go`）：总容量 100MB、单文件 256KB、普通事件保留 7 天；容量不足时“普通优先、最旧优先”淘汰，高危事件（`incident-*` 与 Critical/High 异常）优先保留，仍不足时记录 `spool_dropped_total` 并在 `collect_status.perf` / `health_reasons` 中显式上报，绝不静默占满业务磁盘。
 - **优先级有界队列**（`internal/agent/auditpump.go`）：Critical/High 队列 4096、普通队列 2048；队列接近 90% 时暂停消费且不提交 audit 游标；溢出优先淘汰普通事件，记录 `event_queue_dropped_total`，与内核 `audit_lost_total` 严格区分。
 - **可观察性**：心跳 `collect_status.perf` 上报全部指标与降级原因，Web 主机卡片显示 `Agent 正常/资源压力/严重压力 · RSS · CPU`；`--perf=false` 或 `performance_enabled: false` 可关闭自适应降级（仅保留静态上限）。
-- **新增参数/配置**：`--perf`、`--proc-state-interval`；`config.yaml` 的 `performance_enabled`、`max_proc_scan_ms`、`max_proc_scan`、`pressure_rss_mb`、`critical_rss_mb`、`max_spool_per_round`。
+- **新增参数/配置**：`--perf`、`--proc-state-interval`、`--maps-interval`、`--fd-interval`；`config.yaml` 的 `performance_enabled`、`max_proc_scan_ms`、`max_proc_scan`、`pressure_rss_mb`、`critical_rss_mb`、`max_spool_per_round`。
 
 **合成负载基准对比**（`go test -run=^$ -bench=. ./internal/behavior`，Windows / i5-6300U / 合成 `/proc` 目录，仅用于验证相对开销，**不代表真实 Linux 生产环境的 CPU/RSS/QPS 数据，生产压测尚未验证**）：
 
@@ -154,7 +154,14 @@ Linux 主机安全巡检平台：**Agent（虚机 / 容器 / 数据库服务器�
   ```
 - 环境变量：`SENTINEL_TLS_CERT`、`SENTINEL_TLS_KEY`、`SENTINEL_CLIENT_CA`、`SENTINEL_TOKEN_FILE`（服务端）；`SENTINEL_TLS_CA`、`SENTINEL_TLS_CERT`、`SENTINEL_TLS_KEY`、`SENTINEL_TOKEN_FILE`（Agent）。
 
-> 尚未实现：maps 与 fd 独立周期调度、真实 worker 池、eBPF 采集、真实 Linux 生产业务压测（MySQL/Redis/Java/Nginx 业务指标对比）。
+### maps 与 FD/fdinfo 独立周期调度
+
+- **独立周期**：`ProcStateOptions` 新增 `MapsInterval` / `FDInterval`，Agent 对应 `--maps-interval` / `--fd-interval`（默认 0，表示跟随 `--proc-state-interval`/`--interval` 每轮深检都读取，兼容旧行为）。例如 `--maps-interval 10m --fd-interval 30m` 可在业务高峰单独降低 maps（内存马/异常模块）或 FD（写模式敏感文件）的读取频率。
+- **按进程到期判断**：Watcher 为每个服务进程分别记录最近一次成功读取 maps 与 FD 的时间；每轮深检对每个候选进程只读取到期的部分，未到期部分沿用旧基线、不读取对应 procfs 文件、不跑对应规则 diff，也不计入 `Partial`/`Failed`。`status/exe/cwd` 身份检查仍按主深检周期执行，身份/权限变化（BEH-025）不受延后影响。
+- **不误判与可观测**：maps 或 FD 延后时保留原有 `MappedFiles/AnonExec/OpenWrite` 与周期记录，不会把旧映射/FD 当作“消失”或在下轮重复告警；进程退出且枚举完整时同步清理基线与周期记录。`ProcScanResult` 新增 `MapsScanned`/`FDScanned`/`MapsDeferred`/`FDDeferred`，并透出到心跳 `proc_scan` 覆盖率字段，便于确认延后属于正常调度而非采集失败。
+- **调用周期**：Agent 以 `min(--proc-state-interval, --maps-interval, --fd-interval)`（未配置项按 `--proc-state-interval` 或 `--interval`）调用监测器，确保更短的独立周期能及时执行；实际是否读取仍由每进程到期时间决定。
+
+> 尚未实现：真实 worker 池、eBPF 采集、真实 Linux 生产业务压测（MySQL/Redis/Java/Nginx 业务指标对比）。
 
 ## 快速开始
 

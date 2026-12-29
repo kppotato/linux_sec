@@ -236,9 +236,13 @@ type ProcCoverage struct {
 	Truncated        bool     `json:"truncated"`
 	Partial          bool     `json:"partial"`
 	Complete         bool     `json:"complete"`
-	SnapshotComplete bool     `json:"snapshot_complete"`  // 进程枚举是否完整（只有完整才允许清理退出进程基线）
-	DeepScanComplete bool     `json:"deep_scan_complete"` // 本轮枚举到的服务进程深度检查是否全部完成
-	DeepCoverage     float64  `json:"deep_coverage"`      // 深检覆盖率 = deep_scanned / service_processes
+	SnapshotComplete bool     `json:"snapshot_complete"`       // 进程枚举是否完整（只有完整才允许清理退出进程基线）
+	DeepScanComplete bool     `json:"deep_scan_complete"`      // 本轮枚举到的服务进程深度检查是否全部完成
+	DeepCoverage     float64  `json:"deep_coverage"`           // 深检覆盖率 = deep_scanned / service_processes
+	MapsScanned      int      `json:"maps_scanned,omitempty"`  // 本轮实际读取 maps 的服务进程数
+	FDScanned        int      `json:"fd_scanned,omitempty"`    // 本轮实际读取 fd/fdinfo 的服务进程数
+	MapsDeferred     int      `json:"maps_deferred,omitempty"` // 本轮未到 maps 独立周期而延后的服务进程数
+	FDDeferred       int      `json:"fd_deferred,omitempty"`   // 本轮未到 FD 独立周期而延后的服务进程数
 	MaxUncheckedSec  int64    `json:"max_unchecked_sec,omitempty"`
 	Scope            string   `json:"scope"`
 	FailReasons      []string `json:"fail_reasons,omitempty"`

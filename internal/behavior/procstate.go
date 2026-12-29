@@ -46,6 +46,11 @@ type ProcStateOptions struct {
 	MaxProcs      int
 	PerProcMax    time.Duration
 	LightMaxProcs int
+	// MapsInterval maps 深度检查的独立周期；<=0 表示每轮深检都读取 maps（默认，兼容旧行为）。
+	// 与 FDInterval 分开后可按业务压力独立降低 maps（内存马/异常模块）或 FD（写模式敏感文件）的检查频率。
+	MapsInterval time.Duration
+	// FDInterval FD/fdinfo 深度检查的独立周期；<=0 表示每轮深检都读取 fd（默认，兼容旧行为）。
+	FDInterval time.Duration
 }
 
 // DefaultProcStateOptions 返回默认上限。
@@ -109,6 +114,16 @@ type ProcScanResult struct {
 	FailReasons      map[string]string
 	// Enumerated 本轮枚举到的全部服务进程 key（含因预算未深检的），用于安全清理退出基线。
 	Enumerated map[string]bool
+	// MapsChecked/FDChecked 本轮实际读取成功（完整）的进程 key，用于 diff 与记录各自独立周期。
+	// 未到周期而被延后（deferred）或读取不完整时不在集合中：沿用旧基线且不跑对应规则，避免误报。
+	MapsChecked map[string]bool
+	FDChecked   map[string]bool
+	// MapsScanned/FDScanned 本轮实际读取 maps / fd 的进程数；
+	// MapsDeferred/FDDeferred 本轮因未到独立周期而跳过读取的进程数（正常调度，不是失败）。
+	MapsScanned  int
+	FDScanned    int
+	MapsDeferred int
+	FDDeferred   int
 }
 
 // ProcStateWatcher 维护服务进程自身状态快照，diff 产生行为事件。
@@ -116,7 +131,9 @@ type ProcStateWatcher struct {
 	mu          sync.Mutex
 	opt         ProcStateOptions
 	prev        map[string]*model.ProcState // ProcessKey.Key() -> 上次快照
-	lastChecked map[string]time.Time        // 最近一次成功深检时间
+	lastChecked map[string]time.Time        // 最近一次成功深检（身份/status）时间
+	lastMaps    map[string]time.Time        // 最近一次成功读取 maps 的时间（独立周期）
+	lastFD      map[string]time.Time        // 最近一次成功读取 fd/fdinfo 的时间（独立周期）
 	failures    map[string]string           // 最近一次失败原因
 	skipped     int64                       // 因资源压力/预算跳过或未深检的进程次数
 	cursor      int                         // 服务进程轮转起点
@@ -134,6 +151,8 @@ func NewProcStateWatcherWithOptions(opt ProcStateOptions) *ProcStateWatcher {
 		opt:         opt.normalized(),
 		prev:        map[string]*model.ProcState{},
 		lastChecked: map[string]time.Time{},
+		lastMaps:    map[string]time.Time{},
+		lastFD:      map[string]time.Time{},
 		failures:    map[string]string{},
 	}
 }
@@ -161,6 +180,12 @@ func (w *ProcStateWatcher) ObserveWithBudget(root *fsutil.Root, hostID string, n
 	if w.lastChecked == nil {
 		w.lastChecked = map[string]time.Time{}
 	}
+	if w.lastMaps == nil {
+		w.lastMaps = map[string]time.Time{}
+	}
+	if w.lastFD == nil {
+		w.lastFD = map[string]time.Time{}
+	}
 	if w.failures == nil {
 		w.failures = map[string]string{}
 	}
@@ -169,7 +194,7 @@ func (w *ProcStateWatcher) ObserveWithBudget(root *fsutil.Root, hostID string, n
 		w.lastRes = ProcScanResult{Complete: false, SnapshotComplete: false, DeepScanComplete: false, Truncated: true, Skipped: len(w.prev)}
 		return nil
 	}
-	result := collectProcStates(root, now, budget, w.cursor, w.opt, w.lastChecked)
+	result := collectProcStates(root, now, budget, w.cursor, w.opt, w.lastChecked, w.lastMaps, w.lastFD)
 	w.lastRes = result
 	w.cursor = nextCursor(w.cursor, result.Attempted)
 	if !result.DeepScanComplete {
@@ -184,22 +209,31 @@ func (w *ProcStateWatcher) ObserveWithBudget(root *fsutil.Root, hostID string, n
 	for key, st := range result.States {
 		seen[key] = true
 		old, had := w.prev[key]
-		// 不完整 maps/FD 快照不得判定原有映射/FD 消失：沿用旧值并跳过对应规则 diff。
-		if st.MapsIncomplete && old != nil {
+		// maps/FD 未到独立周期或快照不完整时，均不得判定原有映射/FD 消失：
+		// 沿用旧值并跳过对应规则 diff，仅更新身份/状态等轻量部分。
+		mapsOK := result.MapsChecked[key]
+		fdOK := result.FDChecked[key]
+		if !mapsOK && old != nil {
 			st.MappedFiles = old.MappedFiles
 			st.AnonExec = old.AnonExec
 		}
-		if st.FDIncomplete && old != nil {
+		if !fdOK && old != nil {
 			st.OpenWrite = old.OpenWrite
 		}
 		w.prev[key] = st
 		w.lastChecked[key] = now
+		if mapsOK {
+			w.lastMaps[key] = now
+		}
+		if fdOK {
+			w.lastFD[key] = now
+		}
 		delete(w.failures, key)
 		var oldState *model.ProcState
 		if had {
 			oldState = old
 		}
-		out = append(out, evaluateProcState(st, oldState, !had, !st.MapsIncomplete, !st.FDIncomplete, hostID, now)...)
+		out = append(out, evaluateProcState(st, oldState, !had, mapsOK, fdOK, hostID, now)...)
 	}
 	// 只有进程枚举完整（SnapshotComplete）时才允许清理“本轮枚举中已不存在”的进程基线：
 	// 深度检查不完整（预算/数量截断、单进程超时、读取失败）不等于进程退出——
@@ -210,6 +244,8 @@ func (w *ProcStateWatcher) ObserveWithBudget(root *fsutil.Root, hostID string, n
 			if !result.Enumerated[key] {
 				delete(w.prev, key)
 				delete(w.lastChecked, key)
+				delete(w.lastMaps, key)
+				delete(w.lastFD, key)
 				delete(w.failures, key)
 			}
 		}
@@ -420,7 +456,7 @@ func severityForRule(rule string) model.Severity {
 // collectProcStates 两阶段扫描：
 // ① 轻量识别所有 PID 的 comm/stat，筛选服务角色（普通进程不消耗深度预算）；
 // ② 仅对服务角色按轮转起点与新进程优先顺序执行深度检查，分阶段检查截止时间并限制单进程耗时。
-func collectProcStates(root *fsutil.Root, now time.Time, budget *ScanBudget, cursor int, opt ProcStateOptions, lastChecked map[string]time.Time) ProcScanResult {
+func collectProcStates(root *fsutil.Root, now time.Time, budget *ScanBudget, cursor int, opt ProcStateOptions, lastChecked, lastMaps, lastFD map[string]time.Time) ProcScanResult {
 	opt = opt.normalized()
 	res := ProcScanResult{
 		States:           map[string]*model.ProcState{},
@@ -428,6 +464,8 @@ func collectProcStates(root *fsutil.Root, now time.Time, budget *ScanBudget, cur
 		DeepScanComplete: true,
 		Enumerated:       map[string]bool{},
 		FailReasons:      map[string]string{},
+		MapsChecked:      map[string]bool{},
+		FDChecked:        map[string]bool{},
 	}
 	names, dirTrunc, err := root.ReadDirNamesLimit("/proc", opt.LightMaxProcs)
 	if err != nil {
@@ -508,24 +546,44 @@ func collectProcStates(root *fsutil.Root, now time.Time, budget *ScanBudget, cur
 		if dl := budget.Deadline(); !dl.IsZero() {
 			perProc = NewScanBudgetWithDeadline(earlier(dl, time.Now().Add(opt.PerProcMax)), 0)
 		}
+		// maps 与 FD/fdinfo 各自独立周期：未到期时只做轻量身份/status 检查并沿用旧基线，
+		// 不读取对应 procfs 文件、不产生“消失”误判，也不计入不完整/失败。
+		checkMaps := procPartDue(lastMaps, c.key, now, opt.MapsInterval)
+		checkFD := procPartDue(lastFD, c.key, now, opt.FDInterval)
+		if !checkMaps {
+			res.MapsDeferred++
+		}
+		if !checkFD {
+			res.FDDeferred++
+		}
 		res.Attempted++
-		st, ok, timedOut, failReason := collectProcState(root, c.pid, c.comm, c.start, now, perProc, opt)
-		if timedOut {
+		cr := collectProcState(root, c.pid, c.comm, c.start, now, perProc, opt, checkMaps, checkFD)
+		if cr.TimedOut {
 			res.TimedOut++
 			res.DeepScanComplete = false
 			res.Truncated = true
 			res.FailReasons[c.key] = "单进程深度检查超时"
 		}
-		if !ok {
-			if failReason != "" {
+		if !cr.OK {
+			if cr.FailReason != "" {
 				res.Failed++
 				res.Partial = true
 				res.DeepScanComplete = false
-				res.FailReasons[c.key] = failReason
+				res.FailReasons[c.key] = cr.FailReason
 			}
 			continue
 		}
-		res.States[st.Proc.Key()] = st
+		st := cr.State
+		key := st.Proc.Key()
+		res.States[key] = st
+		if checkMaps && cr.MapsChecked {
+			res.MapsChecked[key] = true
+			res.MapsScanned++
+		}
+		if checkFD && cr.FDChecked {
+			res.FDChecked[key] = true
+			res.FDScanned++
+		}
 		if st.MapsIncomplete || st.FDIncomplete {
 			res.Partial = true
 			res.DeepScanComplete = false
@@ -640,6 +698,19 @@ func earlier(a, b time.Time) time.Time {
 	return a
 }
 
+// procPartDue 判断某个服务进程的 maps 或 FD 部分本轮是否到期。
+// interval<=0 或从未成功检查过视为到期（首次观察必须完整建立基线）。
+func procPartDue(last map[string]time.Time, key string, now time.Time, interval time.Duration) bool {
+	if interval <= 0 {
+		return true
+	}
+	at, ok := last[key]
+	if !ok || at.IsZero() {
+		return true
+	}
+	return now.Sub(at) >= interval
+}
+
 // readProcIdentityBrief 轻量限量读取 comm 与 stat 的 StartTime，用于服务角色识别。
 func readProcIdentityBrief(root *fsutil.Root, pid int, opt ProcStateOptions) (comm string, start uint64, ok bool, readErr error) {
 	base := "/proc/" + strconv.Itoa(pid)
@@ -662,18 +733,31 @@ func readProcIdentityBrief(root *fsutil.Root, pid int, opt ProcStateOptions) (co
 	return "", 0, false, readErr
 }
 
-func collectProcState(root *fsutil.Root, pid int, comm string, start uint64, now time.Time, budget *ScanBudget, opt ProcStateOptions) (*model.ProcState, bool, bool, string) {
+// procCollectResult 单进程深度检查结果。
+// MapsChecked/FDChecked 仅表示对应部分“到期且读取完整成功”；
+// 未到期（deferred）或超限（Incomplete）均为 false，由调用方沿用旧基线并跳过对应 diff。
+type procCollectResult struct {
+	State       *model.ProcState
+	OK          bool
+	TimedOut    bool
+	FailReason  string
+	MapsChecked bool
+	FDChecked   bool
+}
+
+func collectProcState(root *fsutil.Root, pid int, comm string, start uint64, now time.Time, budget *ScanBudget, opt ProcStateOptions, checkMaps, checkFD bool) procCollectResult {
 	base := "/proc/" + strconv.Itoa(pid)
 	st := &model.ProcState{
 		Proc:       model.ProcessKey{PID: pid, StartTime: start},
 		Comm:       comm,
 		ObservedAt: now,
 	}
-	fail := func(reason string) (*model.ProcState, bool, bool, string) {
-		return nil, false, false, reason
+	fail := func(reason string) procCollectResult {
+		return procCollectResult{FailReason: reason}
 	}
+	timedOut := procCollectResult{TimedOut: true}
 	if !budget.Allow() {
-		return nil, false, true, ""
+		return timedOut
 	}
 	if lines, trunc, err := root.ReadBytesLimit(base+"/status", procStateStatusMaxBytes); err == nil {
 		if trunc {
@@ -697,46 +781,54 @@ func collectProcState(root *fsutil.Root, pid int, comm string, start uint64, now
 		return fail("读取 status 失败: " + err.Error())
 	}
 	if !budget.Allow() {
-		return nil, false, true, ""
+		return timedOut
 	}
 	if target, err := root.Readlink(base + "/exe"); err == nil {
 		st.Exe = target
 	}
 	if !budget.Allow() {
-		return nil, false, true, ""
+		return timedOut
 	}
 	if target, err := root.Readlink(base + "/cwd"); err == nil {
 		st.Cwd = target
 	}
 	if !budget.Allow() {
-		return nil, false, true, ""
+		return timedOut
 	}
-	mapped, anon, mapsTrunc, mapsErr := readProcMaps(root, base+"/maps", budget, opt)
-	if mapsErr != nil && !os.IsNotExist(mapsErr) {
-		return fail("读取 maps 失败: " + mapsErr.Error())
+	mapsChecked := false
+	if checkMaps {
+		mapped, anon, mapsTrunc, mapsErr := readProcMaps(root, base+"/maps", budget, opt)
+		if mapsErr != nil && !os.IsNotExist(mapsErr) {
+			return fail("读取 maps 失败: " + mapsErr.Error())
+		}
+		if mapsTrunc {
+			st.MapsIncomplete = true
+		} else {
+			st.MappedFiles, st.AnonExec = mapped, anon
+			mapsChecked = true
+		}
+		if budget.Expired() {
+			return timedOut
+		}
 	}
-	if mapsTrunc {
-		st.MapsIncomplete = true
-	} else {
-		st.MappedFiles, st.AnonExec = mapped, anon
-	}
-	if budget.Expired() {
-		return nil, false, true, ""
-	}
-	openWrite, fdTrunc, fdErr := readProcOpenWrite(root, base, budget, opt)
-	if fdErr != nil && !os.IsNotExist(fdErr) {
-		return fail("读取 fd 失败: " + fdErr.Error())
-	}
-	if fdTrunc {
-		st.FDIncomplete = true
-	} else {
-		st.OpenWrite = openWrite
-	}
-	if budget.Expired() {
-		return nil, false, true, ""
+	fdChecked := false
+	if checkFD {
+		openWrite, fdTrunc, fdErr := readProcOpenWrite(root, base, budget, opt)
+		if fdErr != nil && !os.IsNotExist(fdErr) {
+			return fail("读取 fd 失败: " + fdErr.Error())
+		}
+		if fdTrunc {
+			st.FDIncomplete = true
+		} else {
+			st.OpenWrite = openWrite
+			fdChecked = true
+		}
+		if budget.Expired() {
+			return timedOut
+		}
 	}
 	st.Container = containers.ResolveContainer(root, pid)
-	return st, true, false, ""
+	return procCollectResult{State: st, OK: true, MapsChecked: mapsChecked, FDChecked: fdChecked}
 }
 
 // readProcMaps 使用真正的限量读取（max+1 字节）解析 /proc/<pid>/maps，

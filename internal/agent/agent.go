@@ -65,6 +65,10 @@ type Options struct {
 	Performance bool
 	// ProcStateInterval 深度状态检查独立间隔（<=0 表示跟随主循环 opt.Interval）。
 	ProcStateInterval time.Duration
+	// MapsInterval 服务进程 maps 深度检查独立周期（<=0 表示跟随 --proc-state-interval）。
+	MapsInterval time.Duration
+	// FDInterval 服务进程 FD/fdinfo 深度检查独立周期（<=0 表示跟随 --proc-state-interval）。
+	FDInterval time.Duration
 	// TLS 传输安全：服务端 HTTPS / mTLS 客户端参数。
 	TLSCACert   string // --tls-ca：校验服务端证书的私有 CA（PEM）
 	TLSCert     string // --tls-cert：客户端证书（mTLS）
@@ -105,6 +109,8 @@ func Execute(args []string) int {
 	fs.BoolVar(&opt.ProcState, "proc-state", true, "启用服务进程自身状态监测（maps/fd/status：异常模块、内存马、身份变化）")
 	fs.BoolVar(&opt.Performance, "perf", true, "启用资源预算与三态自适应降级（normal/pressure/critical，压力下暂停非关键深检）")
 	fs.DurationVar(&opt.ProcStateInterval, "proc-state-interval", 0, "服务进程深度状态检查间隔（默认跟随 -interval；可独立降频）")
+	fs.DurationVar(&opt.MapsInterval, "maps-interval", 0, "服务进程 maps 深度检查独立周期（默认跟随 --proc-state-interval；可单独降频，如 10m）")
+	fs.DurationVar(&opt.FDInterval, "fd-interval", 0, "服务进程 FD/fdinfo 深度检查独立周期（默认跟随 --proc-state-interval；可单独降频，如 30m）")
 	fs.StringVar(&opt.TLSCACert, "tls-ca", envOr("SENTINEL_TLS_CA", ""), "校验服务端 HTTPS 证书的私有 CA 文件（PEM）")
 	fs.StringVar(&opt.TLSCert, "tls-cert", envOr("SENTINEL_TLS_CERT", ""), "客户端证书文件（服务端开启 mTLS 时使用）")
 	fs.StringVar(&opt.TLSKey, "tls-key", envOr("SENTINEL_TLS_KEY", ""), "客户端私钥文件（与 --tls-cert 成对）")
@@ -239,6 +245,9 @@ func Execute(args []string) int {
 	if scanCfg.Performance.MaxProcFDs > 0 {
 		procOpt.MaxFDs = scanCfg.Performance.MaxProcFDs
 	}
+	// maps 与 FD/fdinfo 各自独立周期（<=0 表示每轮深检都读取，兼容旧行为）。
+	procOpt.MapsInterval = opt.MapsInterval
+	procOpt.FDInterval = opt.FDInterval
 
 	// 进程树实时监控：周期快照 + 差分 + 父子链规则，事件仅在命中异常时随下次上报发送。
 	var eng *behavior.Engine
@@ -271,10 +280,7 @@ func Execute(args []string) int {
 	// 服务进程自身状态监测（maps/fd/status，按需/预算触发）。
 	procWatcher := behavior.NewProcStateWatcherWithOptions(procOpt)
 	lastProcStateAt := time.Time{}
-	procStateInterval := opt.ProcStateInterval
-	if procStateInterval <= 0 {
-		procStateInterval = opt.Interval
-	}
+	procStateInterval := effectiveProcStateInterval(opt)
 	// 入侵节点聚合与状态机。
 	hostname, _ := os.Hostname()
 	incTracker := behavior.NewIncidentTracker(filepath.Join(opt.StateDir, "incidents.json"), agentID, hostname, behavior.IncidentOptions{
@@ -369,6 +375,10 @@ func Execute(args []string) int {
 			SnapshotComplete: procRes.SnapshotComplete,
 			DeepScanComplete: procRes.DeepScanComplete,
 			DeepCoverage:     deepCov,
+			MapsScanned:      procRes.MapsScanned,
+			FDScanned:        procRes.FDScanned,
+			MapsDeferred:     procRes.MapsDeferred,
+			FDDeferred:       procRes.FDDeferred,
 			MaxUncheckedSec:  int64(procRes.MaxUnchecked / time.Second),
 			Scope:            "服务进程 maps/fd/fdinfo 深度检查覆盖率（不代表整体安全覆盖率）",
 		}
@@ -499,6 +509,23 @@ func Execute(args []string) int {
 		case <-time.After(opt.Interval):
 		}
 	}
+}
+
+// effectiveProcStateInterval 计算服务进程状态监测的实际调用周期：
+// 以 --proc-state-interval（缺省跟随 -interval）为基准，若 maps/fd 独立周期更短，
+// 则按最短周期调用，保证独立周期能够被及时执行；maps/fd 各自是否到期由 ProcStateWatcher 按进程判断。
+func effectiveProcStateInterval(opt Options) time.Duration {
+	d := opt.ProcStateInterval
+	if d <= 0 {
+		d = opt.Interval
+	}
+	if opt.MapsInterval > 0 && opt.MapsInterval < d {
+		d = opt.MapsInterval
+	}
+	if opt.FDInterval > 0 && opt.FDInterval < d {
+		d = opt.FDInterval
+	}
+	return d
 }
 
 func collectOnce(root *fsutil.Root, scanCfg *config.Config, agentID, trigger string, tags []string, noDockerAPI, noContainerScan bool, eng *behavior.Engine) *model.AgentReport {
