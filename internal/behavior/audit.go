@@ -25,28 +25,29 @@ import (
 
 // auditEntry 一条 audit 事件（同一 msg=audit(ts:seq) 的多条记录合并）。
 type auditEntry struct {
-	ts        time.Time
-	seq       string
-	order     int
-	typ       string
-	fields    map[string]string
-	paths     []string
-	saddr     string
-	args      []string
-	argc      int
-	success   bool
-	pid       int
-	ppid      int
-	uid       int
-	euid      int
-	exit      int
-	exe       string
-	key       string
-	cwd       string
-	eoe       bool      // 已收到 EOE（end of event）结束标记
-	firstSeen time.Time // 首次进入组装缓存的时间（离线回放旧日志时避免按 ts 立即超时）
-	endOffset int64     // 该事件最后一条记录结束处的日志偏移量，用于按事件提交游标
-	status    string    // 输出时标记的完整性：complete / unverified / expired（空=旧解析路径按 complete 处理）
+	ts          time.Time
+	seq         string
+	order       int
+	typ         string
+	fields      map[string]string
+	paths       []string
+	saddr       string
+	args        []string
+	argc        int
+	success     bool
+	pid         int
+	ppid        int
+	uid         int
+	euid        int
+	exit        int
+	exe         string
+	key         string
+	cwd         string
+	eoe         bool      // 已收到 EOE（end of event）结束标记
+	firstSeen   time.Time // 首次进入组装缓存的时间（离线回放旧日志时避免按 ts 立即超时）
+	startOffset int64     // 该事件第一条记录开始处的日志绝对偏移，用于 WAL 失败时不越过该事件提交游标
+	endOffset   int64     // 该事件最后一条记录结束处的日志绝对偏移，用于按事件提交游标
+	status      string    // 输出时标记的完整性：complete / unverified / expired（空=旧解析路径按 complete 处理）
 }
 
 // 事件完整性状态（task: 不完整事件不得伪装成完整事件）。
@@ -203,19 +204,27 @@ func ParseAuditLogWithStats(data []byte) (execs []model.ExecEvent, files []model
 }
 
 func convertAuditEntries(entries []*auditEntry) (execs []model.ExecEvent, files []model.FileEvent, nets []model.NetEvent, stats AuditStats) {
-	execs, files, nets, _, stats = convertAuditEntriesWithOffsets(entries, 0)
+	execs, files, nets, _, _, stats = convertAuditEntriesWithOffsets(entries, 0)
 	return
 }
 
-// convertAuditEntriesWithOffsets 转换事件并记录每个 EventID 在日志中的结束偏移。
-func convertAuditEntriesWithOffsets(entries []*auditEntry, baseOffset int64) (execs []model.ExecEvent, files []model.FileEvent, nets []model.NetEvent, offsets map[string]int64, stats AuditStats) {
+// convertAuditEntriesWithOffsets 转换事件并记录每个 EventID 在日志中的起始/结束偏移。
+func convertAuditEntriesWithOffsets(entries []*auditEntry, baseOffset int64) (execs []model.ExecEvent, files []model.FileEvent, nets []model.NetEvent, offsets, starts map[string]int64, stats AuditStats) {
 	offsets = map[string]int64{}
+	starts = map[string]int64{}
 	for _, e := range entries {
 		end := baseOffset + e.endOffset
 		if e.endOffset <= 0 || end < baseOffset {
 			end = baseOffset
 		}
-		record := func(id string) { offsets[id] = end }
+		start := baseOffset + e.startOffset
+		if start < baseOffset || start > end {
+			start = end
+		}
+		record := func(id string) {
+			offsets[id] = end
+			starts[id] = start
+		}
 		sys, ok := resolveAuditSyscall(e)
 		if !ok {
 			if e.fields["syscall"] != "" {
@@ -349,8 +358,10 @@ func parseAuditEntriesIncremental(content string, offsets []int64, pending map[s
 			}
 			continue
 		}
+		startOffset := int64(0)
 		endOffset := int64(0)
 		if i < len(offsets) {
+			startOffset = offsets[i]
 			endOffset = offsets[i] + int64(len(raw)) + 1 // 含换行符
 		}
 		k := seq + ":" + ts.Format("2006-01-02T15:04:05")
@@ -374,8 +385,11 @@ func parseAuditEntriesIncremental(content string, offsets []int64, pending map[s
 					delete(pending, oldestKey)
 				}
 			}
-			e = &auditEntry{ts: ts, seq: seq, fields: map[string]string{}, firstSeen: now}
+			e = &auditEntry{ts: ts, seq: seq, fields: map[string]string{}, firstSeen: now, startOffset: startOffset}
 			pending[k] = e
+		}
+		if startOffset < e.startOffset {
+			e.startOffset = startOffset
 		}
 		if endOffset > e.endOffset {
 			e.endOffset = endOffset
@@ -858,6 +872,7 @@ type AuditTailer struct {
 	emitted       map[string]time.Time   // 已输出事件键，防止跨批重复
 	seenEOE       bool                   // 日志中是否出现 EOE 结束标记
 	eventOffsets  map[string]int64       // EventID -> 事件结束偏移，支持按事件部分提交游标
+	eventStarts   map[string]int64       // EventID -> 事件起始偏移，WAL 失败时游标不得越过该事件
 	assemblyStats AuditAssemblyStats
 }
 
@@ -926,6 +941,19 @@ func (t *AuditTailer) EventOffsets() map[string]int64 {
 	}
 	out := make(map[string]int64, len(t.eventOffsets))
 	for k, v := range t.eventOffsets {
+		out[k] = v
+	}
+	return out
+}
+
+// EventStartOffsets 返回本轮输出事件对应的日志起始偏移（EventID -> offset）。
+// 高危事件 WAL 持久化失败时，游标最多提交到该事件的起始偏移，确保下轮重读而非跳过。
+func (t *AuditTailer) EventStartOffsets() map[string]int64 {
+	if t == nil {
+		return nil
+	}
+	out := make(map[string]int64, len(t.eventStarts))
+	for k, v := range t.eventStarts {
 		out[k] = v
 	}
 	return out
@@ -1113,6 +1141,7 @@ func (t *AuditTailer) Poll() (execs []model.ExecEvent, files []model.FileEvent, 
 	}
 	// 每轮重建事件偏移索引，避免跨轮无界增长。
 	t.eventOffsets = map[string]int64{}
+	t.eventStarts = map[string]int64{}
 	f, err := os.Open(t.Path)
 	if err != nil {
 		return nil, nil, nil, err
@@ -1230,6 +1259,9 @@ func (t *AuditTailer) parseAndCount(data []byte, baseOffset int64) (execs []mode
 	if t.eventOffsets == nil {
 		t.eventOffsets = map[string]int64{}
 	}
+	if t.eventStarts == nil {
+		t.eventStarts = map[string]int64{}
+	}
 	offsets := make([]int64, 0, bytes.Count(data, []byte{'\n'})+1)
 	for off := int64(0); off < int64(len(data)); {
 		offsets = append(offsets, baseOffset+off)
@@ -1240,10 +1272,14 @@ func (t *AuditTailer) parseAndCount(data []byte, baseOffset int64) (execs []mode
 		off += int64(idx) + 1
 	}
 	entries := parseAuditEntriesIncremental(string(data), offsets, t.pending, t.emitted, &t.seenEOE, t.Assembly, &t.assemblyStats, time.Now())
-	var offs map[string]int64
-	execs, files, nets, offs, stats = convertAuditEntriesWithOffsets(entries, baseOffset)
+	var offs, starts map[string]int64
+	// 增量解析得到的 entry 偏移已是绝对日志偏移，这里 baseOffset 传 0 避免重复叠加。
+	execs, files, nets, offs, starts, stats = convertAuditEntriesWithOffsets(entries, 0)
 	for k, v := range offs {
 		t.eventOffsets[k] = v
+	}
+	for k, v := range starts {
+		t.eventStarts[k] = v
 	}
 	t.unsupported += int64(stats.Unsupported)
 	return

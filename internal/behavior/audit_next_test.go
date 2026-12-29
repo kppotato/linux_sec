@@ -1,6 +1,7 @@
 package behavior
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -158,6 +159,68 @@ func TestAuditPendingSurvivesRotation(t *testing.T) {
 	_, files, _, err := tailer.Poll()
 	if err != nil || len(files) != 1 || files[0].Path != "/etc/shadow" {
 		t.Fatalf("轮转期间 pending 事件应被保留并合并输出: files=%+v err=%v", files, err)
+	}
+}
+
+func TestAuditEventStartAndEndOffsetsAreAbsolute(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "audit.log")
+	tailer := newEOESeededTailer(t, logPath, DefaultAuditAssemblyConfig())
+	seedSize := int64(len("type=EOE msg=audit(1700000000.000:1):\n"))
+
+	eventLines := func(sec, seq int) (string, int64) {
+		sys := fmt.Sprintf("type=SYSCALL msg=audit(1700000000.%03d:%d): arch=c000003e syscall=257 success=yes exit=3 a0=0 a1=0 a2=2 a3=0 items=1 ppid=1 pid=998 auid=0 uid=0 gid=0 euid=0 suid=0 fsuid=0 egid=0 sgid=0 fsgid=0 tty=pts0 ses=1 comm=\"nginx\" exe=\"/usr/sbin/nginx\" key=\"sentinel_file\"\n", sec, seq)
+		path := fmt.Sprintf("type=PATH msg=audit(1700000000.%03d:%d): item=0 name=\"/etc/shadow\" inode=1 dev=08:01 mode=0100644 ouid=0 ogid=0 rdev=00:00 nametype=NORMAL\n", sec, seq)
+		eoe := fmt.Sprintf("type=EOE msg=audit(1700000000.%03d:%d):\n", sec, seq)
+		return sys + path + eoe, int64(len(sys) + len(path) + len(eoe))
+	}
+
+	first, firstLen := eventLines(900, 600)
+	appendAudit(t, logPath, first)
+	_, files, _, err := tailer.Poll()
+	if err != nil || len(files) != 1 {
+		t.Fatalf("应解析出 1 个文件事件: files=%+v err=%v", files, err)
+	}
+	offs := tailer.EventOffsets()
+	starts := tailer.EventStartOffsets()
+	if len(offs) != 1 || len(starts) != 1 {
+		t.Fatalf("应记录 1 个事件的起止偏移: offs=%v starts=%v", offs, starts)
+	}
+	var id string
+	for k := range offs {
+		id = k
+	}
+	if starts[id] != seedSize {
+		t.Fatalf("事件起始偏移应为绝对偏移 %d: got %d", seedSize, starts[id])
+	}
+	if offs[id] != seedSize+firstLen {
+		t.Fatalf("事件结束偏移应为绝对偏移 %d: got %d", seedSize+firstLen, offs[id])
+	}
+	if starts[id] >= offs[id] {
+		t.Fatalf("起始偏移应小于结束偏移: start=%d end=%d", starts[id], offs[id])
+	}
+	tailer.Commit()
+
+	// 第二轮追加新事件：偏移必须相对文件开头为绝对值，不能把 baseOffset 重复叠加。
+	second, secondLen := eventLines(901, 601)
+	appendAudit(t, logPath, second)
+	_, files, _, err = tailer.Poll()
+	if err != nil || len(files) != 1 {
+		t.Fatalf("第二轮应解析出 1 个文件事件: files=%+v err=%v", files, err)
+	}
+	offs2 := tailer.EventOffsets()
+	starts2 := tailer.EventStartOffsets()
+	if len(offs2) != 1 || len(starts2) != 1 {
+		t.Fatalf("第二轮应只记录本轮事件偏移: offs=%v starts=%v", offs2, starts2)
+	}
+	var id2 string
+	for k := range offs2 {
+		id2 = k
+	}
+	wantStart2 := seedSize + firstLen
+	wantEnd2 := wantStart2 + secondLen
+	if starts2[id2] != wantStart2 || offs2[id2] != wantEnd2 {
+		t.Fatalf("第二轮事件偏移应为绝对偏移 start=%d end=%d: got start=%d end=%d", wantStart2, wantEnd2, starts2[id2], offs2[id2])
 	}
 }
 

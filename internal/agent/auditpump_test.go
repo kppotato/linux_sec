@@ -105,24 +105,42 @@ func TestAuditPumpHighRiskWALBeforeCursor(t *testing.T) {
 	p.wal = newEventWAL(filepath.Join(dir, "blocked", "wal"))
 	high := model.BehaviorEvent{EventID: "evt-high-1", Rule: "BEH-001", Severity: model.Critical, Time: time.Now()}
 	low := model.BehaviorEvent{EventID: "evt-low-1", Rule: "BEH-low", Severity: model.Medium, Time: time.Now()}
-	safe := p.processEventsLocked([]model.BehaviorEvent{low, high}, map[string]int64{
-		"evt-low-1":  100,
-		"evt-high-1": 200,
-	})
-	if safe != 200 {
-		t.Fatalf("高危持久化失败时游标只能提交到安全前缀 200，实际 %d", safe)
+	// 高危事件起始偏移为 100（低危事件结束处）；WAL 失败时游标只能提交到 100，不能提交到其结束偏移 200。
+	starts := map[string]int64{
+		"evt-low-1":  0,
+		"evt-high-1": 100,
+	}
+	safe := p.processEventsLocked([]model.BehaviorEvent{low, high}, starts)
+	if safe != 100 {
+		t.Fatalf("高危持久化失败时游标只能提交到失败事件起始偏移 100，实际 %d", safe)
 	}
 	st := p.ReliabilityStats()
-	if st.HighPersistFailed != 1 || st.HighLost != 1 || st.LowLost != 0 {
+	if st.HighPersistFailed != 1 || st.LowLost != 0 {
 		t.Fatalf("可靠性统计不正确: %+v", st)
 	}
-	// 修复 WAL 路径后重新处理同一批事件：应成功持久化并推进到完整读取偏移。
+	if len(p.retryHigh) != 1 {
+		t.Fatalf("失败的高危事件应进入有界重试队列: %d", len(p.retryHigh))
+	}
+	if p.retryPendingWAL() {
+		t.Fatalf("WAL 仍不可写时重试应返回 false（保持背压、不推进游标）")
+	}
+	if p.lastErr == "" {
+		t.Fatalf("WAL 持久化失败应记录 lastErr 供健康降级上报")
+	}
+	// 修复 WAL 路径后重试成功：事件进入队列并可从 WAL 确认。
 	p.wal = newEventWAL(filepath.Join(dir, "wal"))
+	if !p.retryPendingWAL() {
+		t.Fatalf("WAL 恢复后重试应成功")
+	}
+	if len(p.retryHigh) != 0 {
+		t.Fatalf("重试成功后应清空重试队列: %d", len(p.retryHigh))
+	}
+	if len(p.highQueue) != 1 || p.highQueue[0].EventID != "evt-high-1" {
+		t.Fatalf("重试成功后高危事件应进入上报队列: %+v", p.highQueue)
+	}
+	// 修复 WAL 路径后重新处理同一批事件：应成功持久化并推进到完整读取偏移。
 	p.highQueue = nil
-	safe = p.processEventsLocked([]model.BehaviorEvent{low, high}, map[string]int64{
-		"evt-low-1":  100,
-		"evt-high-1": 200,
-	})
+	safe = p.processEventsLocked([]model.BehaviorEvent{low, high}, starts)
 	if safe != tailer.ReadOffset() {
 		t.Fatalf("持久化成功应提交完整读取偏移，safe=%d read=%d", safe, tailer.ReadOffset())
 	}
@@ -134,5 +152,44 @@ func TestAuditPumpHighRiskWALBeforeCursor(t *testing.T) {
 	pending, _, _, acked, _ := p.wal.Stats()
 	if pending != 0 || acked != 1 {
 		t.Fatalf("服务端 ACK 后应清理 WAL: pending=%d acked=%d", pending, acked)
+	}
+}
+
+func TestAuditPumpWALRetryNoDuplicateEnqueue(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "audit.log")
+	if err := os.WriteFile(logPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tailer := behavior.NewPersistentAuditTailer(logPath, filepath.Join(dir, "cursor.json"))
+	if _, _, _, err := tailer.Poll(); err != nil {
+		t.Fatal(err)
+	}
+	p := newAuditPump(nil, "host", tailer)
+	if err := os.WriteFile(filepath.Join(dir, "blocked"), []byte("not a dir"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p.wal = newEventWAL(filepath.Join(dir, "blocked", "wal"))
+	ev := model.BehaviorEvent{EventID: "evt-dup-1", Rule: "BEH-001", Severity: model.Critical, Time: time.Now()}
+	starts := map[string]int64{"evt-dup-1": 0}
+	_ = p.processEventsLocked([]model.BehaviorEvent{ev}, starts)
+	if len(p.retryHigh) != 1 {
+		t.Fatalf("WAL 失败事件应进入重试队列: %d", len(p.retryHigh))
+	}
+	p.wal = newEventWAL(filepath.Join(dir, "wal"))
+	if !p.retryPendingWAL() {
+		t.Fatalf("WAL 恢复后重试应成功")
+	}
+	if len(p.highQueue) != 1 {
+		t.Fatalf("重试成功后应入队 1 条: %d", len(p.highQueue))
+	}
+	// 模拟下一轮从安全前缀重读同一事件：不得重复入队/重复上报。
+	_ = p.processEventsLocked([]model.BehaviorEvent{ev}, starts)
+	if len(p.highQueue) != 1 {
+		t.Fatalf("重试成功后再从日志重读不应重复入队: %d", len(p.highQueue))
+	}
+	p.AckReported([]string{"evt-dup-1"})
+	if len(p.highQueued) != 0 {
+		t.Fatalf("服务端 ACK 后应清理去重记录: %v", p.highQueued)
 	}
 }
