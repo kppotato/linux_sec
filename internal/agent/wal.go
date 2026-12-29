@@ -32,9 +32,9 @@ type walEntry struct {
 	size      int64
 	createdAt time.Time
 	loaded    bool // 是否已读取并上报过（用于 replayed 统计）
-	// corrupt 表示该条目是隔离失败后仍留在 WAL 目录的损坏文件：保留容量占用并持续重试隔离，
-	// 不重复计入 corrupted/readFailed 统计。
-	corrupt bool
+	// pendingQuarantine 非空表示该条目是隔离失败后仍留在 WAL 目录的异常文件（corrupt / duplicate）：
+	// 只计入容量占用并持续重试隔离，绝不作为正常事件输出；隔离成功移走后才移除条目。
+	pendingQuarantine string
 }
 
 // WALBacklog WAL 积压/容量/健康指标。
@@ -59,6 +59,15 @@ type WALBacklog struct {
 	SyncFailed int64
 	// QuarantineFailed 隔离操作自身（rename / 目录 fsync / meta 写入）失败次数。
 	QuarantineFailed int64
+	// Missing 发现 WAL 文件已不存在（外部删除/并发删除）的次数：从索引移除并记录外部缺失。
+	Missing int64
+	// AckSyncFailed ACK 删除后目录 fsync 失败累计次数（本地清理不确定，可能导致重启后重复上报）。
+	AckSyncFailed int64
+	// LastCleanupFailedAt / LastCleanupSuccessAt 最近一次清理目录同步失败/成功时间；
+	// CleanupUncertain 表示"当前是否存在尚未确认完成的清理操作"（失败后尚无成功同步）。
+	LastCleanupFailedAt  time.Time
+	LastCleanupSuccessAt time.Time
+	CleanupUncertain     bool
 }
 
 // walNearFullPercent WAL 磁盘占用达到该百分比时发出容量预警（不删除任何已落盘高危证据）。
@@ -68,27 +77,31 @@ const walNearFullPercent = 80.0
 // 高危事件在 audit 游标提交前必须先写入 WAL 并同步落盘；服务端 ACK 后才删除。
 // WAL 是高危事件的权威待发送队列：内存队列只是缓存，每次 Drain 后按顺序从 WAL 分页补充。
 type eventWAL struct {
-	mu               sync.Mutex
-	dir              string
-	maxBytes         int64
-	entries          map[string]*walEntry // event_id -> 索引项
-	order            []string             // 写入/恢复顺序（FIFO）；已 ACK 的条目惰性跳过
-	bytes            int64
-	written          int64
-	failed           int64
-	writeFailed      int64
-	readFailed       int64
-	corrupted        int64
-	acked            int64
-	replayed         int64
-	maxPending       int
-	indexed          bool
-	indexFailed      int64
-	indexErr         string
-	quarantined      int64
-	quarantineFailed int64
-	syncFailed       int64
-	lastWriteAt      time.Time
+	mu                   sync.Mutex
+	dir                  string
+	maxBytes             int64
+	entries              map[string]*walEntry // event_id -> 索引项
+	order                []string             // 写入/恢复顺序（FIFO）；已 ACK 的条目惰性跳过
+	bytes                int64
+	written              int64
+	failed               int64
+	writeFailed          int64
+	readFailed           int64
+	corrupted            int64
+	acked                int64
+	replayed             int64
+	maxPending           int
+	indexed              bool
+	indexFailed          int64
+	indexErr             string
+	quarantined          int64
+	quarantineFailed     int64
+	missing              int64
+	syncFailed           int64
+	ackSyncFailed        int64
+	lastCleanupFailedAt  time.Time
+	lastCleanupSuccessAt time.Time
+	lastWriteAt          time.Time
 	// dirty 表示存在已 rename 但尚未成功目录 fsync 的文件：下次写批次必须重试目录同步。
 	dirty bool
 	seq   uint64
@@ -128,6 +141,11 @@ func (w *eventWAL) quarantineLocked(path, reason string) QuarantineResult {
 		return QuarantineResult{Err: errors.New("WAL 目录为空")}
 	}
 	res := quarantineFile("wal", path, filepath.Join(w.dir, "quarantine"), reason, syncDirFn)
+	if res.NotFound {
+		// 文件已不存在（外部删除/并发删除）：从索引移除并记录外部缺失，不算隔离成功也不算正常 ACK。
+		w.missing++
+		return res
+	}
 	if res.Err != nil {
 		w.quarantineFailed++
 	}
@@ -137,14 +155,15 @@ func (w *eventWAL) quarantineLocked(path, reason string) QuarantineResult {
 	return res
 }
 
-// trackUnquarantinedLocked 把隔离失败、仍留在 WAL 目录的损坏文件保留进索引：
-// 计入容量占用，Pending 每次会重试隔离，成功移走后才移除条目。
-func (w *eventWAL) trackUnquarantinedLocked(name, path string, size int64, modTime time.Time) {
-	key := "unquarantined:" + name
+// trackUnquarantinedLocked 把隔离失败、仍留在 WAL 目录的异常文件保留进索引：
+// kind 为 corrupt（损坏）或 duplicate（重复 EventID）；计入容量占用，
+// Pending 每次只重试隔离、绝不作为正常事件输出，成功移走后才移除条目并释放容量。
+func (w *eventWAL) trackUnquarantinedLocked(kind, name, path string, size int64, modTime time.Time) {
+	key := "unquarantined:" + kind + ":" + name
 	if _, exists := w.entries[key]; exists {
 		return
 	}
-	w.entries[key] = &walEntry{id: key, path: path, size: size, createdAt: modTime, corrupt: true}
+	w.entries[key] = &walEntry{id: key, path: path, size: size, createdAt: modTime, pendingQuarantine: kind}
 	w.order = append(w.order, key)
 	w.bytes += size
 	if len(w.entries) > w.maxPending {
@@ -205,10 +224,10 @@ func (w *eventWAL) ensureIndexLocked() error {
 			w.readFailed++
 			w.corrupted++
 			res := w.quarantineLocked(p, "WAL 文件校验失败（JSON 损坏或 payload_hash 不匹配）")
-			if !res.Moved {
+			if !res.Moved && !res.NotFound {
 				// 隔离失败且原文件仍在 WAL 目录：不得静默跳过/当成不存在，
 				// 保留为待重试条目（计入容量占用），后续 Pending 会再次尝试隔离。
-				w.trackUnquarantinedLocked(name, p, info.Size(), info.ModTime())
+				w.trackUnquarantinedLocked("corrupt", name, p, info.Size(), info.ModTime())
 			}
 			continue
 		}
@@ -223,15 +242,19 @@ func (w *eventWAL) ensureIndexLocked() error {
 			w.failed++
 			w.corrupted++
 			res := w.quarantineLocked(p, "WAL 文件缺少可用事件 ID")
-			if !res.Moved {
-				w.trackUnquarantinedLocked(name, p, info.Size(), info.ModTime())
+			if !res.Moved && !res.NotFound {
+				w.trackUnquarantinedLocked("corrupt", name, p, info.Size(), info.ModTime())
 			}
 			continue
 		}
 		if _, exists := w.entries[id]; exists {
 			// 重复文件：保留先写入的一份，多余副本移入隔离目录（不删除原始证据）。
-			// 隔离失败时原文件保留在原目录（主副本已在索引中，不重复计容量），下次启动重试隔离。
-			_ = w.quarantineLocked(p, "重复事件 ID: "+id)
+			// 隔离失败时原文件仍在原目录：建立独立的 duplicate 待重试索引项计入实际容量，
+			// 绝不作为正常事件重复发送，后续 Pending 只重试隔离，成功移走后释放容量。
+			res := w.quarantineLocked(p, "重复事件 ID: "+id)
+			if !res.Moved && !res.NotFound {
+				w.trackUnquarantinedLocked("duplicate", name, p, info.Size(), info.ModTime())
+			}
 			continue
 		}
 		createdAt := meta.CreatedAt
@@ -468,7 +491,14 @@ func (w *eventWAL) AckMany(eventIDs []string) int {
 		}
 	}
 	if removed > 0 {
-		_ = w.syncDirLocked()
+		// ACK 删除后的目录同步单独计数：只代表"服务端已确认、本地清理"的持久化状态，
+		// 不与写入阶段目录 fsync 失败混用；失败只导致重启后可能重复上报，不丢事件。
+		if err := syncDirFn(w.dir); err != nil {
+			w.ackSyncFailed++
+			w.lastCleanupFailedAt = time.Now()
+		} else {
+			w.lastCleanupSuccessAt = time.Now()
+		}
 		w.compactOrderLocked()
 	}
 	return removed
@@ -512,6 +542,23 @@ func (w *eventWAL) Pending(limit int, skip map[string]struct{}) []model.Behavior
 		if !ok {
 			continue
 		}
+		if e.pendingQuarantine != "" {
+			// 隔离失败遗留的异常文件（损坏/重复）：只重试隔离，绝不作为正常事件输出。
+			reason := "读取 WAL 文件失败或校验不通过"
+			if e.pendingQuarantine == "duplicate" {
+				reason = "重复事件 ID（隔离重试）"
+			}
+			res := w.quarantineLocked(e.path, reason)
+			if !res.Moved && !res.NotFound {
+				continue // 文件仍在原目录：保留索引与容量占用，下轮继续重试
+			}
+			w.bytes -= e.size
+			if w.bytes < 0 {
+				w.bytes = 0
+			}
+			delete(w.entries, id)
+			continue
+		}
 		if skip != nil {
 			if _, skipIt := skip[id]; skipIt {
 				continue
@@ -520,14 +567,14 @@ func (w *eventWAL) Pending(limit int, skip map[string]struct{}) []model.Behavior
 		meta, payload, ok := spoolRead(e.path)
 		if !ok {
 			// 损坏/读取失败文件：移入隔离目录并显式计数，不删除证据、不重复上报损坏内容。
-			if !e.corrupt {
+			if e.pendingQuarantine == "" {
 				w.failed++
 				w.readFailed++
 				w.corrupted++
-				e.corrupt = true
+				e.pendingQuarantine = "corrupt"
 			}
 			res := w.quarantineLocked(e.path, "读取 WAL 文件失败或校验不通过")
-			if !res.Moved {
+			if !res.Moved && !res.NotFound {
 				// 隔离失败且原文件仍在原目录：保留索引与容量占用，下轮继续重试隔离，不当作不存在。
 				continue
 			}
@@ -540,13 +587,13 @@ func (w *eventWAL) Pending(limit int, skip map[string]struct{}) []model.Behavior
 		}
 		var ev model.BehaviorEvent
 		if err := json.Unmarshal(payload, &ev); err != nil {
-			if !e.corrupt {
+			if e.pendingQuarantine == "" {
 				w.failed++
 				w.corrupted++
-				e.corrupt = true
+				e.pendingQuarantine = "corrupt"
 			}
 			res := w.quarantineLocked(e.path, "WAL payload JSON 解析失败")
-			if !res.Moved {
+			if !res.Moved && !res.NotFound {
 				// 隔离失败且原文件仍在原目录：保留索引与容量占用，下轮继续重试隔离。
 				continue
 			}
@@ -618,18 +665,23 @@ func (w *eventWAL) Backlog() WALBacklog {
 	defer w.mu.Unlock()
 	_ = w.ensureIndexLocked()
 	b := WALBacklog{
-		Pending:          len(w.entries),
-		MaxPending:       w.maxPending,
-		Bytes:            w.bytes,
-		MaxBytes:         w.maxBytes,
-		ReadFailed:       w.readFailed,
-		Corrupted:        w.corrupted,
-		WriteFailed:      w.writeFailed,
-		Quarantined:      w.quarantined,
-		IndexFailed:      w.indexFailed,
-		IndexError:       w.indexErr,
-		SyncFailed:       w.syncFailed,
-		QuarantineFailed: w.quarantineFailed,
+		Pending:              len(w.entries),
+		MaxPending:           w.maxPending,
+		Bytes:                w.bytes,
+		MaxBytes:             w.maxBytes,
+		ReadFailed:           w.readFailed,
+		Corrupted:            w.corrupted,
+		WriteFailed:          w.writeFailed,
+		Quarantined:          w.quarantined,
+		IndexFailed:          w.indexFailed,
+		IndexError:           w.indexErr,
+		SyncFailed:           w.syncFailed,
+		QuarantineFailed:     w.quarantineFailed,
+		Missing:              w.missing,
+		AckSyncFailed:        w.ackSyncFailed,
+		LastCleanupFailedAt:  w.lastCleanupFailedAt,
+		LastCleanupSuccessAt: w.lastCleanupSuccessAt,
+		CleanupUncertain:     w.lastCleanupFailedAt.After(w.lastCleanupSuccessAt),
 	}
 	if w.maxBytes > 0 {
 		b.CapacityPercent = float64(w.bytes) * 100 / float64(w.maxBytes)

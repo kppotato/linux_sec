@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -136,16 +135,25 @@ func TestSpoolQuarantineFailureKeepsIndex(t *testing.T) {
 }
 
 // TestDeliveryCleanupUncertainIndependent 验证 P2-1：删除后目录同步失败形成独立状态
-// delivery_cleanup_uncertain，不混同 persist_failed。
+// delivery_cleanup_uncertain，不混同 persist_failed；后续同步成功即恢复，不长期停留。
 func TestDeliveryCleanupUncertainIndependent(t *testing.T) {
 	resetSpoolIndexes()
 	dir := t.TempDir()
 	spool := filepath.Join(dir, "spool")
-	atomic.AddInt64(&spoolDeleteSyncFailed, 1)
-	defer atomic.AddInt64(&spoolDeleteSyncFailed, -1)
+	// 模拟最近一次清理同步失败。
+	spoolCleanupMu.Lock()
+	spoolLastCleanupFailedAt = time.Now()
+	spoolLastCleanupSuccessAt = time.Time{}
+	spoolCleanupMu.Unlock()
+	defer func() {
+		spoolCleanupMu.Lock()
+		spoolLastCleanupFailedAt = time.Time{}
+		spoolLastCleanupSuccessAt = time.Time{}
+		spoolCleanupMu.Unlock()
+	}()
 	ah := buildAgentHealth(time.Now(), Options{SpoolDir: spool}, nil, nil, behavior.ProcScanResult{}, nil)
-	if !ah.DeliveryCleanupUncertain || ah.SpoolDeleteSyncFailed == 0 {
-		t.Fatalf("删除目录同步失败应标记 delivery_cleanup_uncertain: %+v", ah)
+	if !ah.DeliveryCleanupUncertain || ah.LastCleanupSyncFailedAt.IsZero() {
+		t.Fatalf("清理同步失败应标记 delivery_cleanup_uncertain: %+v", ah)
 	}
 	cs := &model.CollectStatus{
 		ProcessSource: model.SourceStatus{State: "ok"},
@@ -153,16 +161,32 @@ func TestDeliveryCleanupUncertainIndependent(t *testing.T) {
 		NetworkSource: model.SourceStatus{State: "ok"},
 		AuditSource:   model.SourceStatus{State: "ok"},
 	}
-	perf := &model.PerfStatus{Mode: string(ModeNormal), SpoolDeleteSyncFailed: 1}
-	health, reasons := EvaluateCollectHealth(cs, perf, false, false)
+	perf := &model.PerfStatus{Mode: string(ModeNormal), SpoolDeleteSyncFailed: 1, DeliveryCleanupUncertain: true}
+	health, _ := EvaluateCollectHealth(cs, perf, false, false)
 	if health != model.HealthPartial {
 		t.Fatalf("清理同步失败应降级 partial: %s", health)
 	}
 	if cs.Confidence == model.ConfidencePersistFailed {
-		t.Fatalf("发送成功后删除同步失败不应标记 persist_failed: %v %v", cs.Confidence, reasons)
+		t.Fatalf("发送成功后删除同步失败不应标记 persist_failed: %v", cs.Confidence)
 	}
 	if cs.Confidence != model.ConfidencePartial {
 		t.Fatalf("清理不确定应标记 partial: %s", cs.Confidence)
+	}
+	// 后续清理同步成功：当前状态恢复，不再显示不确定（累计失败次数保留）。
+	spoolCleanupMu.Lock()
+	spoolLastCleanupSuccessAt = time.Now().Add(time.Second)
+	spoolCleanupMu.Unlock()
+	ah2 := buildAgentHealth(time.Now(), Options{SpoolDir: spool}, nil, nil, behavior.ProcScanResult{}, nil)
+	if ah2.DeliveryCleanupUncertain {
+		t.Fatalf("后续同步成功后 delivery_cleanup_uncertain 应恢复为 false: %+v", ah2)
+	}
+	if ah2.LastCleanupSyncSuccessAt.IsZero() {
+		t.Fatalf("应记录最近一次清理同步成功时间: %+v", ah2)
+	}
+	perf2 := &model.PerfStatus{Mode: string(ModeNormal), SpoolDeleteSyncFailed: 1, DeliveryCleanupUncertain: false}
+	cs2 := *cs
+	if h, _ := EvaluateCollectHealth(&cs2, perf2, false, false); h != model.HealthHealthy {
+		t.Fatalf("累计失败但当前已恢复时不应持续降级: %s", h)
 	}
 }
 

@@ -146,6 +146,11 @@ type SampleProfile struct {
 	WALQuarantineFailed int64
 	WALIndexFailed      int64
 	WALSyncFailed       int64
+	WALAckSyncFailed    int64
+	WALMissing          int64
+	WALCleanupUncertain bool
+	WALCleanupFailedAt  time.Time
+	WALCleanupSuccessAt time.Time
 	WALRetry            int64
 	WALCapacityPct      float64
 	WALNearFull         bool
@@ -196,6 +201,10 @@ func (rm *ResourceManager) SampleWithProfile(now time.Time, queueLen, queueCap i
 	}
 	rm.prevIO = ioNow
 
+	spUncertain, spFailAt, spSuccAt := spoolCleanupStatus()
+	cleanupUncertain := spUncertain || profile.WALCleanupUncertain
+	cleanupFailAt := laterTime(spFailAt, profile.WALCleanupFailedAt)
+	cleanupSuccAt := laterTime(spSuccAt, profile.WALCleanupSuccessAt)
 	st := &model.PerfStatus{
 		Mode:                      string(rm.mode),
 		AgentCPUPercent:           cpu,
@@ -214,6 +223,7 @@ func (rm *ResourceManager) SampleWithProfile(now time.Time, queueLen, queueCap i
 		SpoolQuarantined:          SpoolQuarantined(),
 		SpoolQuarantineFailed:     SpoolQuarantineFailed(),
 		SpoolDeleteSyncFailed:     SpoolDeleteSyncFailed(),
+		SpoolMissing:              SpoolMissing(),
 		WALPending:                profile.WALPending,
 		WALMaxPending:             profile.WALMaxPending,
 		WALBytes:                  profile.WALBytes,
@@ -226,6 +236,7 @@ func (rm *ResourceManager) SampleWithProfile(now time.Time, queueLen, queueCap i
 		WALQuarantineFailed:       profile.WALQuarantineFailed,
 		WALIndexFailed:            profile.WALIndexFailed,
 		WALSyncFailed:             profile.WALSyncFailed,
+		WALMissing:                profile.WALMissing,
 		WALRetry:                  profile.WALRetry,
 		WALCapacityPercent:        profile.WALCapacityPct,
 		WALNearFull:               profile.WALNearFull,
@@ -256,6 +267,9 @@ func (rm *ResourceManager) SampleWithProfile(now time.Time, queueLen, queueCap i
 		HostPressureIOAvg10:       host.PSIIO,
 		CgroupCPUThrottledPercent: host.CgroupThrottledPercent,
 		AgentDiskWriteBytes:       host.DiskWriteBytes,
+		DeliveryCleanupUncertain:  cleanupUncertain,
+		LastCleanupSyncFailedAt:   cleanupFailAt,
+		LastCleanupSyncSuccessAt:  cleanupSuccAt,
 	}
 
 	if !rm.enabled {
@@ -322,6 +336,14 @@ func (rm *ResourceManager) SampleWithProfile(now time.Time, queueLen, queueCap i
 	}
 	rm.last = st
 	return st
+}
+
+// laterTime 返回两个时间中较晚的非零值。
+func laterTime(a, b time.Time) time.Time {
+	if b.After(a) {
+		return b
+	}
+	return a
 }
 
 func (rm *ResourceManager) degradeReason(rss int64, cpu float64, queueLen, queueCap int, scanDur time.Duration, host hostSample) string {
@@ -679,8 +701,11 @@ func EvaluateCollectHealth(cs *model.CollectStatus, perf *model.PerfStatus, scan
 		if perf.SpoolQuarantineFailed > 0 {
 			reasons = append(reasons, "spool 隔离操作失败（原文件保留可恢复状态，需人工核查）")
 		}
-		if perf.SpoolDeleteSyncFailed > 0 {
-			reasons = append(reasons, "spool 删除后目录 fsync 失败（重启后可能重复上报，服务端需按事件/节点 ID 幂等）")
+		if perf.SpoolMissing > 0 || perf.WALMissing > 0 {
+			reasons = append(reasons, "发现 WAL/spool 文件已不存在（外部删除/并发删除），已从索引移除并记录外部缺失")
+		}
+		if perf.DeliveryCleanupUncertain {
+			reasons = append(reasons, "本地清理状态不确定（服务端已确认但删除后目录同步尚未成功，重启后可能重复上报，服务端需幂等）")
 		}
 		if perf.WALPersistFailed > 0 || perf.HighEventLost > 0 {
 			reasons = append(reasons, "高危事件 WAL 持久化失败（未提交对应 audit 游标，需人工核查）")

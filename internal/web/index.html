@@ -348,6 +348,8 @@ function hostCard(h){
         if(ah.spool_delete_sync_failed_total>0) parts.push(`spool 删除目录同步失败 ${ah.spool_delete_sync_failed_total} 次`);
         if(ah.wal_quarantined_total>0) parts.push(`WAL 隔离文件 ${ah.wal_quarantined_total} 个`);
         if(ah.wal_quarantine_failed_total>0) parts.push(`WAL 隔离失败 ${ah.wal_quarantine_failed_total} 次`);
+        if(ah.wal_missing_total>0) parts.push(`WAL 外部缺失 ${ah.wal_missing_total} 个`);
+        if(ah.spool_missing_total>0) parts.push(`spool 外部缺失 ${ah.spool_missing_total} 个`);
         if(!parts.length) return "";
         return `<span class="badge danger" title="${esc(parts.join("；"))}">采集能力异常</span>`;})()}
       ${(()=>{const ah=h.collect_status?.agent_health; if(!ah||!ah.delivery_cleanup_uncertain) return "";
@@ -421,7 +423,7 @@ function renderDetail(){
       <div><div class="k">最近进程快照</div><div class="v">${ah.last_proc_snapshot_at?ago(ah.last_proc_snapshot_at):"-"}${ah.last_proc_snapshot_at&&!ah.last_proc_snapshot_complete?"（不完整）":""}</div></div>
       <div><div class="k">最近 maps / FD 深检</div><div class="v">${ah.last_maps_check_at?ago(ah.last_maps_check_at):"-"} / ${ah.last_fd_check_at?ago(ah.last_fd_check_at):"-"}</div></div>
       <div><div class="k">资源降级持续</div><div class="v">${ah.degraded_duration_sec?ah.degraded_duration_sec+"s":"无"}</div></div>
-      <div><div class="k">本地清理状态</div><div class="v">${ah.delivery_cleanup_uncertain?"不确定（删除后目录同步失败，可能重复上报）":"正常"}</div></div>
+      <div><div class="k">本地清理状态</div><div class="v">${ah.delivery_cleanup_uncertain?"不确定（删除后目录同步失败，可能重复上报）":"正常"}${ah.last_cleanup_sync_success_at?` · 最近成功 ${ago(ah.last_cleanup_sync_success_at)}`:""}${ah.delivery_cleanup_uncertain&&ah.last_cleanup_sync_failed_at?` · 最近失败 ${ago(ah.last_cleanup_sync_failed_at)}`:""}</div></div>
     </div>
     ${(cs.health_reasons||[]).length?`<div class="reasons" style="margin-top:10px">${cs.health_reasons.map(esc).join("；")}</div>`:""}
   </div>` : "";

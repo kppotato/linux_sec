@@ -45,6 +45,14 @@ var (
 	spoolQuarantineFailed int64
 	// spoolDeleteSyncFailed spool 批量删除后目录 fsync 失败次数（可能导致重启后重复上报）。
 	spoolDeleteSyncFailed int64
+	// spoolMissing 发现 spool 文件已不存在（外部删除/并发删除）的次数。
+	spoolMissing int64
+)
+
+var (
+	spoolCleanupMu            sync.Mutex
+	spoolLastCleanupFailedAt  time.Time
+	spoolLastCleanupSuccessAt time.Time
 )
 
 // SpoolDropped 返回因磁盘容量保护未能持久化/被淘汰的普通事件数。
@@ -59,8 +67,19 @@ func SpoolQuarantined() int64 { return atomic.LoadInt64(&spoolQuarantined) }
 // SpoolQuarantineFailed 返回隔离操作自身失败次数。
 func SpoolQuarantineFailed() int64 { return atomic.LoadInt64(&spoolQuarantineFailed) }
 
-// SpoolDeleteSyncFailed 返回 spool 删除后目录 fsync 失败次数。
+// SpoolDeleteSyncFailed 返回 spool 删除后目录 fsync 失败累计次数。
 func SpoolDeleteSyncFailed() int64 { return atomic.LoadInt64(&spoolDeleteSyncFailed) }
+
+// SpoolMissing 返回发现 spool 文件已不存在（外部删除/并发删除）的次数。
+func SpoolMissing() int64 { return atomic.LoadInt64(&spoolMissing) }
+
+// spoolCleanupStatus 返回当前 spool 清理状态是否不确定（最近一次删除目录同步失败后尚无成功同步）
+// 以及最近一次失败/成功时间。
+func spoolCleanupStatus() (uncertain bool, failedAt, successAt time.Time) {
+	spoolCleanupMu.Lock()
+	defer spoolCleanupMu.Unlock()
+	return spoolLastCleanupFailedAt.After(spoolLastCleanupSuccessAt), spoolLastCleanupFailedAt, spoolLastCleanupSuccessAt
+}
 
 // spoolMetadata 结构化事件元数据：恢复时按真实事件等级判断优先级，而非仅凭文件名。
 type spoolMetadata struct {
@@ -98,6 +117,7 @@ type SpoolStats struct {
 	Quarantined      int64
 	QuarantineFailed int64
 	DeleteSyncFailed int64
+	Missing          int64
 }
 
 // spoolIndex 单个 spool 目录的增量容量索引。
@@ -381,6 +401,11 @@ func (idx *spoolIndex) scanLocked(now time.Time) error {
 			if res.Err != nil {
 				atomic.AddInt64(&spoolQuarantineFailed, 1)
 			}
+			if res.NotFound {
+				// 文件在校验期间被外部删除：从容量索引移除并记录外部缺失。
+				atomic.AddInt64(&spoolMissing, 1)
+				continue
+			}
 			if res.Moved {
 				atomic.AddInt64(&spoolQuarantined, 1)
 				continue
@@ -449,9 +474,7 @@ func (idx *spoolIndex) evictNormalLocked(target int64) {
 	}
 	if evicted > 0 {
 		// 批量淘汰后统一同步目录一次，避免逐文件 fsync。
-		if err := syncDirFn(idx.dir); err != nil {
-			atomic.AddInt64(&spoolDeleteSyncFailed, 1)
-		}
+		syncSpoolDir(idx.dir)
 	}
 }
 
@@ -498,6 +521,12 @@ func spoolQuarantine(dir, path, reason string) {
 	if res.Err != nil {
 		atomic.AddInt64(&spoolQuarantineFailed, 1)
 	}
+	if res.NotFound {
+		// 文件已不存在（外部删除/并发删除）：从容量索引移除并记录外部缺失。
+		atomic.AddInt64(&spoolMissing, 1)
+		spoolForget(dir, path)
+		return
+	}
 	if !res.Moved {
 		return
 	}
@@ -505,11 +534,20 @@ func spoolQuarantine(dir, path, reason string) {
 	spoolForget(dir, path)
 }
 
-// syncSpoolDir 批量删除/变更后统一同步 spool 目录；失败计数供健康告警（可能导致重启后重复上报）。
+// syncSpoolDir 批量删除/变更后统一同步 spool 目录；失败计数并记录时间，
+// 当前清理状态是否不确定由最近一次失败/成功时间判断（后续同步成功后恢复）。
 func syncSpoolDir(dir string) {
+	now := time.Now()
 	if err := syncDirFn(dir); err != nil {
 		atomic.AddInt64(&spoolDeleteSyncFailed, 1)
+		spoolCleanupMu.Lock()
+		spoolLastCleanupFailedAt = now
+		spoolCleanupMu.Unlock()
+		return
 	}
+	spoolCleanupMu.Lock()
+	spoolLastCleanupSuccessAt = now
+	spoolCleanupMu.Unlock()
 }
 
 // spoolSnapshot 返回 spool 积压与容量快照（心跳健康状态使用；只在索引到期时校准一次）。
@@ -527,6 +565,7 @@ func spoolSnapshot(dir string) SpoolStats {
 		Quarantined:      SpoolQuarantined(),
 		QuarantineFailed: SpoolQuarantineFailed(),
 		DeleteSyncFailed: SpoolDeleteSyncFailed(),
+		Missing:          SpoolMissing(),
 	}
 	for _, f := range idx.files {
 		st.Pending++

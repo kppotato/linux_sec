@@ -836,7 +836,8 @@ func buildAgentHealth(now time.Time, opt Options, tailer *behavior.AuditTailer, 
 	if tailer != nil {
 		ah.AuditCursorOffset = tailer.CommittedOffset()
 	}
-	var walSyncFailed int64
+	var walCleanupUncertain bool
+	var walCleanupFailAt, walCleanupSuccAt time.Time
 	if pump != nil {
 		ah.AuditLastReadAt = pump.LastReadAt()
 		rel := pump.ReliabilityStats()
@@ -844,7 +845,10 @@ func buildAgentHealth(now time.Time, opt Options, tailer *behavior.AuditTailer, 
 		ah.WALOldestWaitSec = rel.WALOldestWaitSec
 		ah.WALQuarantined = rel.WALQuarantined
 		ah.WALQuarantineFailed = rel.WALQuarantineFailed
-		walSyncFailed = rel.WALSyncFailed
+		ah.WALMissing = rel.WALMissing
+		walCleanupUncertain = rel.WALCleanupUncertain
+		walCleanupFailAt = rel.WALCleanupFailedAt
+		walCleanupSuccAt = rel.WALCleanupSuccessAt
 		if rel.WALIndexFailed > 0 {
 			ah.WALIndexError = "WAL 索引初始化失败 " + itoa64(rel.WALIndexFailed) + " 次"
 		}
@@ -861,8 +865,13 @@ func buildAgentHealth(now time.Time, opt Options, tailer *behavior.AuditTailer, 
 	ah.SpoolQuarantined = st.Quarantined
 	ah.SpoolQuarantineFailed = st.QuarantineFailed
 	ah.SpoolDeleteSyncFailed = st.DeleteSyncFailed
-	// 服务端已确认但本地删除目录 fsync 失败：独立标记"清理状态不确定"，不混同高危持久化失败。
-	ah.DeliveryCleanupUncertain = st.DeleteSyncFailed > 0 || walSyncFailed > 0
+	ah.SpoolMissing = st.Missing
+	// 清理不确定是"当前状态"：最近一次删除目录同步失败后尚无成功同步才为 true，后续成功即恢复；
+	// 累计失败次数仅作历史指标，不代表当前仍未清理完成。
+	spUncertain, spFailAt, spSuccAt := spoolCleanupStatus()
+	ah.DeliveryCleanupUncertain = spUncertain || walCleanupUncertain
+	ah.LastCleanupSyncFailedAt = laterTime(spFailAt, walCleanupFailAt)
+	ah.LastCleanupSyncSuccessAt = laterTime(spSuccAt, walCleanupSuccAt)
 	if rm != nil {
 		if since := rm.DegradedSince(); !since.IsZero() {
 			ah.DegradedSince = since
