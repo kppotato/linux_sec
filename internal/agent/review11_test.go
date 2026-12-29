@@ -118,7 +118,7 @@ func TestQuarantineCooldownEvictionMetric(t *testing.T) {
 		NetworkSource: model.SourceStatus{State: "ok"},
 		AuditSource:   model.SourceStatus{State: "ok"},
 	}
-	perf := &model.PerfStatus{Mode: string(ModeNormal), QuarantineCooldownEvictions: QuarantineCooldownEvictions()}
+	perf := &model.PerfStatus{Mode: string(ModeNormal), QuarantineCooldownEvictions: QuarantineCooldownEvictions(), QuarantineCooldownRecent5M: 1}
 	_, reasons := EvaluateCollectHealth(cs, perf, false, false)
 	if !strings.Contains(strings.Join(reasons, "；"), "淘汰") {
 		t.Fatalf("冷却缓存提前淘汰应进入健康告警: %v", reasons)

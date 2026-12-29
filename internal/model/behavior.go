@@ -213,8 +213,15 @@ type PerfStatus struct {
 	QuarantineMoveErrors            map[string]int64 `json:"quarantine_move_errors,omitempty"`
 	QuarantineCooldownFS            int              `json:"quarantine_cooldown_fs,omitempty"`
 	QuarantineCooldownEvictions     int64            `json:"quarantine_cooldown_evictions_total,omitempty"`
+	QuarantineCooldownCapacity      int              `json:"quarantine_cooldown_capacity,omitempty"`
+	QuarantineCooldownActive        int              `json:"quarantine_cooldown_active,omitempty"`
+	QuarantineCooldownRecent5M      int64            `json:"quarantine_cooldown_evictions_recent_5m,omitempty"`
+	QuarantineCooldownLastEviction  time.Time        `json:"quarantine_cooldown_last_eviction_at,omitempty"`
 	BackgroundDeferredTasks         int64            `json:"background_deferred_tasks_total,omitempty"`
 	BackgroundTimeoutTasks          int64            `json:"background_timeout_tasks_total,omitempty"`
+	BackgroundInFlightTasks         int              `json:"background_in_flight_tasks,omitempty"`
+	BackgroundMaxTaskDurationMS     int64            `json:"background_max_task_duration_ms,omitempty"`
+	BackgroundCrossGenerationTasks  int64            `json:"background_cross_generation_tasks_total,omitempty"`
 	BackgroundReadBytes             int64            `json:"background_read_bytes_total,omitempty"`
 	BackgroundDurationMS            int64            `json:"background_duration_ms_total,omitempty"`
 	DeliveryCleanupUncertain        bool             `json:"delivery_cleanup_uncertain,omitempty"`

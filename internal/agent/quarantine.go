@@ -121,16 +121,40 @@ const (
 	quarantineCooldownSweepInterval = 5 * time.Minute
 )
 
+const quarantineEvictionRecentWindow = 5 * time.Minute
+
 var (
-	quarantineCooldownLastSweep  time.Time
-	quarantineCooldownEvictions  int64
-	quarantineCooldownEvictRatio int64 // 最近一次被提前淘汰的文件系统数量（用于告警）
+	quarantineCooldownLastSweep time.Time
+	quarantineCooldownEvictions int64
+	quarantineEvictionTimes     []time.Time // 最近 5 分钟淘汰时间（按时间升序，定期裁剪）
+	quarantineLastEvictionAt    time.Time
 )
 
 // QuarantineCooldownEvictions 返回冷却缓存达到上限时提前淘汰仍有效冷却项的累计次数。
 // 淘汰不等于文件系统已恢复，重试后若仍不支持原子移动会重新建立冷却。
 func QuarantineCooldownEvictions() int64 {
 	return atomic.LoadInt64(&quarantineCooldownEvictions)
+}
+
+// QuarantineCooldownStats 返回冷却缓存容量、当前有效冷却数量、最近 5 分钟淘汰次数与最近淘汰时间。
+// 健康状态应依据"近期淘汰"判断，避免一次历史淘汰永久影响健康状态。
+func QuarantineCooldownStats() (capacity, active int, recent5m int64, lastAt time.Time) {
+	now := time.Now()
+	quarantineCooldownMu.Lock()
+	defer quarantineCooldownMu.Unlock()
+	sweepQuarantineCooldownLocked(now)
+	cutoff := now.Add(-quarantineEvictionRecentWindow)
+	kept := quarantineEvictionTimes[:0]
+	for _, t := range quarantineEvictionTimes {
+		if !t.Before(cutoff) {
+			kept = append(kept, t)
+		}
+	}
+	quarantineEvictionTimes = kept
+	active = len(quarantineCooldown)
+	recent5m = int64(len(kept))
+	lastAt = quarantineLastEvictionAt
+	return quarantineCooldownMaxEntries, active, recent5m, lastAt
 }
 
 // sweepQuarantineCooldownLocked 清理过期文件系统冷却项，并限制缓存数量，避免长期运行
@@ -162,7 +186,18 @@ func sweepQuarantineCooldownLocked(now time.Time) {
 	}
 	if evicted > 0 {
 		atomic.AddInt64(&quarantineCooldownEvictions, int64(evicted))
-		atomic.StoreInt64(&quarantineCooldownEvictRatio, int64(evicted))
+		quarantineLastEvictionAt = now
+		cutoff := now.Add(-quarantineEvictionRecentWindow)
+		kept := quarantineEvictionTimes[:0]
+		for _, t := range quarantineEvictionTimes {
+			if !t.Before(cutoff) {
+				kept = append(kept, t)
+			}
+		}
+		for i := 0; i < evicted; i++ {
+			kept = append(kept, now)
+		}
+		quarantineEvictionTimes = kept
 	}
 }
 
@@ -208,7 +243,8 @@ func resetQuarantineCooldowns() {
 	quarantineCooldownLastSweep = time.Time{}
 	quarantineCooldownMu.Unlock()
 	atomic.StoreInt64(&quarantineCooldownEvictions, 0)
-	atomic.StoreInt64(&quarantineCooldownEvictRatio, 0)
+	quarantineEvictionTimes = nil
+	quarantineLastEvictionAt = time.Time{}
 }
 
 // 后台隔离 I/O 统计（供 ResourceManager 上报：哈希读取字节、耗时、移动次数）。

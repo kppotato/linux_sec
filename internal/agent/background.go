@@ -57,6 +57,13 @@ type backgroundScheduler struct {
 	maxRoundMS      int64
 	roundWindow     time.Duration
 
+	// 全局在途后台 I/O 并发控制（跨轮次有效）：即使新轮次已获得预算，
+	// 旧轮次慢磁盘操作未结束时仍受在途并发上限约束，避免叠加冲击业务磁盘。
+	maxInFlight          int
+	inFlight             int
+	maxTaskDurationMS    int64
+	crossGenerationTasks int64
+
 	deferredTasks   int64
 	timeoutTasks    int64
 	totalReadBytes  int64
@@ -77,10 +84,11 @@ type backgroundLease struct {
 }
 
 const (
-	defaultBackgroundMaxEntries = 4096
-	defaultBackgroundMaxRead    = 16 << 20
-	defaultBackgroundMaxMS      = 500
-	defaultBackgroundRoundWin   = time.Second
+	defaultBackgroundMaxEntries  = 4096
+	defaultBackgroundMaxRead     = 16 << 20
+	defaultBackgroundMaxMS       = 500
+	defaultBackgroundRoundWin    = time.Second
+	defaultBackgroundMaxInFlight = 4 // 全局在途后台 I/O 并发上限（PRESSURE 减半）
 	// estimateQuarantineMS 单个隔离操作的预估耗时（用于任务开始前的时间预算检查；
 	// 完成后按实际耗时结算，未用额度自动释放）。
 	estimateQuarantineMS = 25
@@ -94,6 +102,7 @@ func newBackgroundScheduler() *backgroundScheduler {
 		maxRoundRead:    defaultBackgroundMaxRead,
 		maxRoundMS:      defaultBackgroundMaxMS,
 		roundWindow:     defaultBackgroundRoundWin,
+		maxInFlight:     defaultBackgroundMaxInFlight,
 	}
 }
 
@@ -205,8 +214,19 @@ func (s *backgroundScheduler) Reserve(task backgroundTask, entries int, maxRead 
 		atomic.AddInt64(&s.deferredTasks, 1)
 		return nil, false
 	}
+	capInFlight := s.maxInFlight
+	if capInFlight <= 0 {
+		capInFlight = defaultBackgroundMaxInFlight
+	}
+	if s.mode == ModePressure {
+		capInFlight /= 2
+		if capInFlight <= 0 {
+			capInFlight = 1
+		}
+	}
 	timeExceeded := s.roundDurationMS+estimateMS > capMS
-	if s.roundEntries+entries > capEntries || s.roundReadBytes+maxRead > capRead || timeExceeded {
+	if s.roundEntries+entries > capEntries || s.roundReadBytes+maxRead > capRead ||
+		timeExceeded || s.inFlight >= capInFlight {
 		atomic.AddInt64(&s.deferredTasks, 1)
 		if timeExceeded {
 			atomic.AddInt64(&s.timeoutTasks, 1)
@@ -216,6 +236,7 @@ func (s *backgroundScheduler) Reserve(task backgroundTask, entries int, maxRead 
 	s.roundEntries += entries
 	s.roundReadBytes += maxRead
 	s.roundDurationMS += estimateMS
+	s.inFlight++
 	return &backgroundLease{
 		s:            s,
 		generation:   s.generation,
@@ -312,7 +333,13 @@ func (l *backgroundLease) Settle(readBytes int64, dur time.Duration) {
 	s.mu.Lock()
 	if !l.released {
 		l.released = true
-		if l.generation == s.generation {
+		// 在途并发计数跨轮次全局有效：旧轮次慢操作结束才释放槽位。
+		if s.inFlight > 0 {
+			s.inFlight--
+		}
+		if l.generation != s.generation {
+			atomic.AddInt64(&s.crossGenerationTasks, 1)
+		} else {
 			s.roundReadBytes -= l.reservedRead
 			s.roundDurationMS -= l.reservedMS
 			if s.roundReadBytes < 0 {
@@ -323,12 +350,19 @@ func (l *backgroundLease) Settle(readBytes int64, dur time.Duration) {
 			}
 			s.roundReadBytes += readBytes
 			s.roundDurationMS += ms
-			if ms > l.reservedMS {
-				atomic.AddInt64(&s.timeoutTasks, 1)
-			}
 		}
 	}
 	s.mu.Unlock()
+	// 累计超时统计与本轮预算结算分离：跨轮次完成的任务实际超时也必须计入。
+	if ms > l.reservedMS {
+		atomic.AddInt64(&s.timeoutTasks, 1)
+	}
+	for {
+		old := atomic.LoadInt64(&s.maxTaskDurationMS)
+		if ms <= old || atomic.CompareAndSwapInt64(&s.maxTaskDurationMS, old, ms) {
+			break
+		}
+	}
 	if readBytes > 0 {
 		atomic.AddInt64(&s.totalReadBytes, readBytes)
 	}
@@ -347,7 +381,12 @@ func (l *backgroundLease) Release() {
 	s.mu.Lock()
 	if !l.released {
 		l.released = true
-		if l.generation == s.generation {
+		if s.inFlight > 0 {
+			s.inFlight--
+		}
+		if l.generation != s.generation {
+			atomic.AddInt64(&s.crossGenerationTasks, 1)
+		} else {
 			s.roundEntries -= l.entries
 			s.roundReadBytes -= l.reservedRead
 			s.roundDurationMS -= l.reservedMS
@@ -363,6 +402,19 @@ func (l *backgroundLease) Release() {
 		}
 	}
 	s.mu.Unlock()
+}
+
+// IOStats 返回当前在途后台 I/O 任务数、最长单任务执行耗时与跨轮次完成任务数。
+func (s *backgroundScheduler) IOStats() (inFlight int, maxTaskDurationMS, crossGenerationTasks int64) {
+	if s == nil {
+		return 0, 0, 0
+	}
+	s.mu.Lock()
+	inFlight = s.inFlight
+	s.mu.Unlock()
+	return inFlight,
+		atomic.LoadInt64(&s.maxTaskDurationMS),
+		atomic.LoadInt64(&s.crossGenerationTasks)
 }
 
 // Stats 返回累计延迟任务数、超时任务数、后台读取字节与耗时（毫秒）。
