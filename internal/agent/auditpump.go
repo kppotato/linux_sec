@@ -44,6 +44,9 @@ type ReliabilityStats struct {
 	WALWriteFailed     int64   `json:"wal_write_failed_total"`
 	WALReadFailed      int64   `json:"wal_read_failed_total"`
 	WALCorrupted       int64   `json:"wal_corrupted_total"`
+	WALQuarantined     int64   `json:"wal_quarantined_total"`
+	WALIndexFailed     int64   `json:"wal_index_failed_total"`
+	WALSyncFailed      int64   `json:"wal_sync_failed_total"`
 	WALRetry           int64   `json:"wal_retry_total"`
 	WALCapacityPercent float64 `json:"wal_capacity_percent"`
 	WALNearFull        bool    `json:"wal_near_full"`
@@ -73,6 +76,7 @@ type auditPump struct {
 	lastErr     string
 	unsupported int64
 	lostBytes   int64
+	lastReadAt  time.Time
 	reliability ReliabilityStats
 }
 
@@ -151,16 +155,21 @@ func (p *auditPump) syncWALStatsLocked() {
 	p.reliability.WALWriteFailed = b.WriteFailed
 	p.reliability.WALReadFailed = b.ReadFailed
 	p.reliability.WALCorrupted = b.Corrupted
+	p.reliability.WALQuarantined = b.Quarantined
+	p.reliability.WALIndexFailed = b.IndexFailed
+	p.reliability.WALSyncFailed = b.SyncFailed
 	p.reliability.WALCapacityPercent = b.CapacityPercent
 	p.reliability.WALNearFull = b.NearFull
 }
 
-// nearFull 判断普通事件队列是否接近容量上限（90%）。
-// 高危队列满不再阻塞消费：高危事件通过 WAL 可靠落盘，不因消费暂停而遗漏。
-func (p *auditPump) nearFull() bool {
+// LastReadAt 返回最近一次成功读取 audit 日志的时间（Agent 自身健康状态上报用）。
+func (p *auditPump) LastReadAt() time.Time {
+	if p == nil {
+		return time.Time{}
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return len(p.lowQueue)*10 >= p.maxLow*9
+	return p.lastReadAt
 }
 
 // pollOnce 执行一轮增量读取、规则评估与高危可靠持久化，随后按事件提交游标。
@@ -168,9 +177,9 @@ func (p *auditPump) pollOnce() {
 	if p == nil || p.tailer == nil {
 		return
 	}
-	if p.nearFull() {
-		return
-	}
+	// 注意：不再因普通事件队列接近满载而停止读取 audit 日志。
+	// 普通事件拥堵只限制普通事件入队（满时淘汰最旧普通事件并计数），
+	// 高危事件仍持续解析并写入 WAL；只有高危事件持久化失败时才执行真正的安全背压。
 	// 先重试上轮 WAL 写入失败的高危事件；仍失败则暂停本轮读取（背压）且不推进游标，
 	// 避免在 WAL 不可写时继续产生无法持久化的高危事件。
 	if !p.retryPendingWAL() {
@@ -193,6 +202,9 @@ func (p *auditPump) pollOnce() {
 		p.mu.Unlock()
 		return
 	}
+	p.mu.Lock()
+	p.lastReadAt = time.Now()
+	p.mu.Unlock()
 	deep := p.rm == nil || p.rm.AllowDeepScan()
 	events := p.evaluate(execs, files, nets, deep)
 	starts := p.tailer.EventStartOffsets()

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -17,18 +18,34 @@ import (
 // 本地 spool 磁盘容量保护参数（初始值，可按配置覆盖，需按生产实测调整）。
 var (
 	DefaultSpoolMaxBytes     int64 = 100 << 20          // 总容量上限 100MB
+	DefaultSpoolHighMaxBytes int64 = 32 << 20           // 高危事件独立容量预算 32MB（普通事件不能挤占，高危也不淘汰旧高危）
 	DefaultSpoolMaxFileBytes int64 = 256 << 10          // 单文件上限 256KB
 	DefaultSpoolMaxAge             = 7 * 24 * time.Hour // 普通事件保留期限 7 天
+)
+
+// spool 索引校准与单次淘汰上限：
+//   - 写入不再每次全量扫描目录，改为启动/首次访问校验一次 + 增量维护 + 定期校准；
+//   - 单次写入最多淘汰 spoolMaxEvictPerWrite 个普通文件，避免积压恢复时集中删除产生 I/O 尖峰。
+const (
+	spoolCalibrateInterval = 5 * time.Minute
+	spoolCalibrateOps      = 1024
+	spoolMaxEvictPerWrite  = 32
 )
 
 var (
 	errSpoolFull   = errors.New("本地 spool 已达容量上限，普通事件未持久化")
 	errSpoolTooBig = errors.New("单条上报超过 spool 单文件上限")
 	spoolDropped   int64
+	// spoolHighDropped 高危事件因容量/目录同步失败未能持久化的次数。
+	// 高危事件不淘汰旧高危事件：满时拒绝新事件，并通过独立告警暴露"高危也可能无法保存"。
+	spoolHighDropped int64
 )
 
-// SpoolDropped 返回因磁盘容量保护未能持久化的事件数。
+// SpoolDropped 返回因磁盘容量保护未能持久化/被淘汰的普通事件数。
 func SpoolDropped() int64 { return atomic.LoadInt64(&spoolDropped) }
+
+// SpoolHighDropped 返回未能持久化的高危事件数（容量耗尽/目录 fsync 失败）。
+func SpoolHighDropped() int64 { return atomic.LoadInt64(&spoolHighDropped) }
 
 // spoolMetadata 结构化事件元数据：恢复时按真实事件等级判断优先级，而非仅凭文件名。
 type spoolMetadata struct {
@@ -51,6 +68,53 @@ type spoolFile struct {
 	size     int64
 	modTime  time.Time
 	highRisk bool
+}
+
+// SpoolStats spool 积压与容量快照（用于 Agent 自身健康状态上报）。
+type SpoolStats struct {
+	Pending       int
+	HighPending   int
+	NormalPending int
+	Bytes         int64
+	HighBytes     int64
+	NormalBytes   int64
+	Dropped       int64
+	HighDropped   int64
+}
+
+// spoolIndex 单个 spool 目录的增量容量索引。
+type spoolIndex struct {
+	mu          sync.Mutex
+	dir         string
+	ready       bool
+	files       map[string]spoolFile
+	normalBytes int64
+	highBytes   int64
+	lastCalib   time.Time
+	ops         int
+}
+
+var (
+	spoolIdxMu sync.Mutex
+	spoolIdxes = map[string]*spoolIndex{}
+)
+
+func spoolIndexFor(dir string) *spoolIndex {
+	spoolIdxMu.Lock()
+	defer spoolIdxMu.Unlock()
+	idx, ok := spoolIdxes[dir]
+	if !ok {
+		idx = &spoolIndex{dir: dir, files: map[string]spoolFile{}}
+		spoolIdxes[dir] = idx
+	}
+	return idx
+}
+
+// resetSpoolIndexes 仅供测试清理全局索引（避免不同测试/重配置后缓存串扰）。
+func resetSpoolIndexes() {
+	spoolIdxMu.Lock()
+	spoolIdxes = map[string]*spoolIndex{}
+	spoolIdxMu.Unlock()
 }
 
 func sha256Hex(data []byte) string {
@@ -100,6 +164,11 @@ func inferSeverity(data []byte) (severity, eventID string) {
 		}
 	}
 	return "", eventID
+}
+
+// spoolIsHigh 恢复时判断 spool 文件是否属于高危事件：优先看元数据真实等级，文件名前缀仅作兼容兜底。
+func spoolIsHigh(meta spoolMetadata, name string) bool {
+	return isHighSeverity(meta.Severity) || strings.HasPrefix(name, "incident-")
 }
 
 func spoolWrite(dir, prefix string, data []byte, highRisk bool, maxBytes int64) (string, error) {
@@ -155,75 +224,47 @@ func spoolWriteBytes(dir, prefix string, data []byte, highRisk bool, maxBytes in
 	if maxBytes <= 0 {
 		maxBytes = DefaultSpoolMaxBytes
 	}
-	if int64(len(data)) > DefaultSpoolMaxFileBytes {
+	size := int64(len(data))
+	drop := func(err error) (string, error) {
 		atomic.AddInt64(&spoolDropped, 1)
-		return "", fmt.Errorf("%w: %d > %d", errSpoolTooBig, len(data), DefaultSpoolMaxFileBytes)
-	}
-	entries, err := os.ReadDir(dir)
-	if err != nil {
+		if highRisk {
+			atomic.AddInt64(&spoolHighDropped, 1)
+		}
 		return "", err
 	}
-	now := time.Now()
-	var files []spoolFile
-	var total int64
-	for _, e := range entries {
-		if e.IsDir() {
-			continue
-		}
-		// 启动恢复时清理上次崩溃遗留的临时文件。
-		if strings.HasSuffix(e.Name(), ".tmp") {
-			_ = os.Remove(filepath.Join(dir, e.Name()))
-			continue
-		}
-		if !strings.HasSuffix(e.Name(), ".json") {
-			continue
-		}
-		p := filepath.Join(dir, e.Name())
-		info, err := e.Info()
-		if err != nil {
-			continue
-		}
-		meta, _, ok := spoolRead(p)
-		if !ok {
-			// 完整性校验失败或元数据损坏：视为不可用并清理，避免重复上报损坏内容。
-			atomic.AddInt64(&spoolDropped, 1)
-			_ = os.Remove(p)
-			continue
-		}
-		hr := isHighSeverity(meta.Severity) || (!meta.CreatedAt.IsZero() && strings.HasPrefix(e.Name(), "incident-"))
-		if !hr && now.Sub(info.ModTime()) > DefaultSpoolMaxAge {
-			_ = os.Remove(filepath.Join(dir, e.Name()))
-			continue
-		}
-		files = append(files, spoolFile{
-			path:     p,
-			size:     info.Size(),
-			modTime:  info.ModTime(),
-			highRisk: hr,
-		})
-		total += info.Size()
+	if size > DefaultSpoolMaxFileBytes {
+		return drop(fmt.Errorf("%w: %d > %d", errSpoolTooBig, size, DefaultSpoolMaxFileBytes))
 	}
-
 	// 单条数据已超过总容量上限：直接拒绝，避免先删除旧文件仍无法写入。
-	if int64(len(data)) > maxBytes {
-		atomic.AddInt64(&spoolDropped, 1)
-		return "", fmt.Errorf("%w（单条 %d 字节超过 spool 总上限 %d）", errSpoolFull, len(data), maxBytes)
+	if size > maxBytes {
+		return drop(fmt.Errorf("%w（单条 %d 字节超过 spool 总上限 %d）", errSpoolFull, size, maxBytes))
 	}
-	// 容量不足时按「普通优先、最旧优先」淘汰。
-	if total+int64(len(data)) > maxBytes && !highRisk {
-		files = evictSpool(files, &total, maxBytes-int64(len(data)), false)
-		if total+int64(len(data)) > maxBytes {
-			atomic.AddInt64(&spoolDropped, 1)
-			return "", fmt.Errorf("%w（当前 %d/%d 字节，高危事件已优先保留）", errSpoolFull, total, maxBytes)
+	idx := spoolIndexFor(dir)
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	now := time.Now()
+	if err := idx.prepareLocked(now); err != nil {
+		return "", err
+	}
+	highLimit := DefaultSpoolHighMaxBytes
+	if highLimit <= 0 || highLimit > maxBytes {
+		highLimit = maxBytes
+	}
+	if highRisk {
+		// 高危事件只淘汰可丢弃的普通事件，绝不淘汰其他高危事件（未确认证据不可被容量机制删除）。
+		if idx.normalBytes+idx.highBytes+size > maxBytes {
+			idx.evictNormalLocked(maxBytes - size)
 		}
-	} else if total+int64(len(data)) > maxBytes {
-		// 新事件是高危事件：先淘汰普通文件，仍不足才淘汰最旧高危文件。
-		// 磁盘耗尽时高危事件也可能无法保存，此时通过 spool_dropped_total 显式告警。
-		files = evictSpool(files, &total, maxBytes-int64(len(data)), false)
-		files = evictSpool(files, &total, maxBytes-int64(len(data)), true)
-		if total+int64(len(data)) > maxBytes {
-			atomic.AddInt64(&spoolDropped, 1)
-			return "", fmt.Errorf("%w（高危事件亦无法持久化，当前 %d/%d 字节）", errSpoolFull, total, maxBytes)
+		if idx.highBytes+size > highLimit || idx.normalBytes+idx.highBytes+size > maxBytes {
+			return drop(fmt.Errorf("%w（高危事件未持久化：高危 %d/%d 字节，总计 %d/%d 字节）",
+				errSpoolFull, idx.highBytes+size, highLimit, idx.normalBytes+idx.highBytes+size, maxBytes))
+		}
+	} else {
+		if idx.normalBytes+idx.highBytes+size > maxBytes {
+			idx.evictNormalLocked(maxBytes - size)
+		}
+		if idx.normalBytes+idx.highBytes+size > maxBytes {
+			return drop(fmt.Errorf("%w（当前 %d/%d 字节，高危事件不参与淘汰）", errSpoolFull, idx.normalBytes+idx.highBytes, maxBytes))
 		}
 	}
 
@@ -251,15 +292,173 @@ func spoolWriteBytes(dir, prefix string, data []byte, highRisk bool, maxBytes in
 		_ = os.Remove(tmp)
 		return "", err
 	}
-	syncDir(dir)
+	// 目录 fsync 失败意味着 rename 结果在断电/崩溃后不保证可见：不得向调用方声明已可靠暂存。
+	if err := syncDirFn(dir); err != nil {
+		_ = os.Remove(path)
+		return drop(fmt.Errorf("spool 目录 fsync 失败: %w", err))
+	}
+	idx.files[path] = spoolFile{path: path, size: size, modTime: now, highRisk: highRisk}
+	if highRisk {
+		idx.highBytes += size
+	} else {
+		idx.normalBytes += size
+	}
+	idx.ops++
 	return path, nil
 }
 
-func syncDir(dir string) {
-	if d, err := os.Open(dir); err == nil {
-		_ = d.Sync()
-		_ = d.Close()
+// prepareLocked 首次访问做一次完整校验；之后仅在超时/操作数达到阈值时重新校准，避免每次写入全量扫描目录。
+func (idx *spoolIndex) prepareLocked(now time.Time) error {
+	if idx.ready && now.Sub(idx.lastCalib) < spoolCalibrateInterval && idx.ops < spoolCalibrateOps {
+		return nil
 	}
+	return idx.scanLocked(now)
+}
+
+func (idx *spoolIndex) scanLocked(now time.Time) error {
+	entries, err := os.ReadDir(idx.dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			idx.files = map[string]spoolFile{}
+			idx.normalBytes, idx.highBytes = 0, 0
+			idx.ready = true
+			idx.lastCalib = now
+			idx.ops = 0
+			return nil
+		}
+		return err
+	}
+	files := map[string]spoolFile{}
+	var normalBytes, highBytes int64
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		if strings.HasSuffix(name, ".tmp") {
+			// 启动恢复时清理上次崩溃遗留的临时文件。
+			_ = os.Remove(filepath.Join(idx.dir, name))
+			continue
+		}
+		if !strings.HasSuffix(name, ".json") {
+			continue
+		}
+		p := filepath.Join(idx.dir, name)
+		info, err := e.Info()
+		if err != nil {
+			continue
+		}
+		meta, _, ok := spoolRead(p)
+		if !ok {
+			// 完整性校验失败或元数据损坏：视为不可用并清理，避免重复上报损坏内容。
+			atomic.AddInt64(&spoolDropped, 1)
+			_ = os.Remove(p)
+			continue
+		}
+		hr := spoolIsHigh(meta, name)
+		if !hr && now.Sub(info.ModTime()) > DefaultSpoolMaxAge {
+			_ = os.Remove(p)
+			continue
+		}
+		sf := spoolFile{path: p, size: info.Size(), modTime: info.ModTime(), highRisk: hr}
+		files[p] = sf
+		if hr {
+			highBytes += sf.size
+		} else {
+			normalBytes += sf.size
+		}
+	}
+	idx.files = files
+	idx.normalBytes = normalBytes
+	idx.highBytes = highBytes
+	idx.ready = true
+	idx.lastCalib = now
+	idx.ops = 0
+	return nil
+}
+
+// evictNormalLocked 在总容量不足时按「最旧优先」淘汰普通事件；高危事件永不被淘汰。
+// 单次调用最多删除 spoolMaxEvictPerWrite 个文件，剩余空间不足时由调用方拒绝本次写入。
+func (idx *spoolIndex) evictNormalLocked(target int64) {
+	if target < 0 {
+		target = 0
+	}
+	var cands []spoolFile
+	for _, f := range idx.files {
+		if !f.highRisk {
+			cands = append(cands, f)
+		}
+	}
+	sort.Slice(cands, func(i, j int) bool {
+		if !cands[i].modTime.Equal(cands[j].modTime) {
+			return cands[i].modTime.Before(cands[j].modTime)
+		}
+		return cands[i].path < cands[j].path
+	})
+	evicted := 0
+	for _, f := range cands {
+		if idx.normalBytes+idx.highBytes <= target || evicted >= spoolMaxEvictPerWrite {
+			break
+		}
+		if err := os.Remove(f.path); err == nil || os.IsNotExist(err) {
+			delete(idx.files, f.path)
+			idx.normalBytes -= f.size
+			if idx.normalBytes < 0 {
+				idx.normalBytes = 0
+			}
+			atomic.AddInt64(&spoolDropped, 1)
+			evicted++
+		}
+	}
+}
+
+// spoolDelete 删除单个 spool 文件并同步更新索引（补发成功后调用）。
+func spoolDelete(dir, path string) {
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		return
+	}
+	idx := spoolIndexFor(dir)
+	idx.mu.Lock()
+	if f, ok := idx.files[path]; ok {
+		delete(idx.files, path)
+		if f.highRisk {
+			idx.highBytes -= f.size
+			if idx.highBytes < 0 {
+				idx.highBytes = 0
+			}
+		} else {
+			idx.normalBytes -= f.size
+			if idx.normalBytes < 0 {
+				idx.normalBytes = 0
+			}
+		}
+	}
+	idx.ops++
+	idx.mu.Unlock()
+}
+
+// spoolSnapshot 返回 spool 积压与容量快照（心跳健康状态使用；只在索引到期时校准一次）。
+func spoolSnapshot(dir string) SpoolStats {
+	idx := spoolIndexFor(dir)
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	_ = idx.prepareLocked(time.Now())
+	st := SpoolStats{
+		Bytes:       idx.normalBytes + idx.highBytes,
+		HighBytes:   idx.highBytes,
+		NormalBytes: idx.normalBytes,
+		Dropped:     SpoolDropped(),
+		HighDropped: SpoolHighDropped(),
+	}
+	for _, f := range idx.files {
+		st.Pending++
+		if f.highRisk {
+			st.HighPending++
+		} else {
+			st.NormalPending++
+		}
+	}
+	return st
 }
 
 // spoolRead 读取并校验 spool 文件，返回结构化元数据与原始 payload。
@@ -294,34 +493,4 @@ func spoolRead(path string) (spoolMetadata, []byte, bool) {
 		Severity:  sev,
 		CreatedAt: time.Now().UTC(),
 	}, data, true
-}
-
-func evictSpool(files []spoolFile, total *int64, target int64, highRisk bool) []spoolFile {
-	var candidates []int
-	for i, f := range files {
-		if f.highRisk == highRisk {
-			candidates = append(candidates, i)
-		}
-	}
-	sort.Slice(candidates, func(a, b int) bool {
-		return files[candidates[a]].modTime.Before(files[candidates[b]].modTime)
-	})
-	var kept []spoolFile
-	removed := map[int]bool{}
-	for _, idx := range candidates {
-		if *total <= target {
-			break
-		}
-		if err := os.Remove(files[idx].path); err == nil {
-			*total -= files[idx].size
-			removed[idx] = true
-			atomic.AddInt64(&spoolDropped, 1)
-		}
-	}
-	for i, f := range files {
-		if !removed[i] {
-			kept = append(kept, f)
-		}
-	}
-	return kept
 }

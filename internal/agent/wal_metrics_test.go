@@ -54,18 +54,25 @@ func TestWALCapacityAndCorruptionMetrics(t *testing.T) {
 		t.Fatalf("容量不足不得淘汰已落盘高危证据: pending=%d", b.Pending)
 	}
 
-	// 写入一个损坏 WAL 文件，新实例建索引时应隔离删除并计入 corrupted/readFailed。
+	// 写入一个损坏 WAL 文件，新实例建索引时应移入 quarantine 隔离（保留原始证据，不删除）并计入 corrupted/readFailed。
 	corruptPath := filepath.Join(dir, "wal-0000000000000000001-000001-deadbeef.json")
 	if err := os.WriteFile(corruptPath, []byte("{not-json"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	w2 := newEventWALWithLimit(dir, limit)
 	b2 := w2.Backlog()
-	if b2.Corrupted < 1 {
-		t.Fatalf("损坏 WAL 文件应计入 corrupted: %+v", b2)
+	if b2.Corrupted < 1 || b2.Quarantined < 1 {
+		t.Fatalf("损坏 WAL 文件应计入 corrupted/quarantined: %+v", b2)
 	}
 	if _, err := os.Stat(corruptPath); !os.IsNotExist(err) {
-		t.Fatalf("损坏 WAL 文件应被隔离删除: err=%v", err)
+		t.Fatalf("损坏 WAL 文件应移出活跃目录: err=%v", err)
+	}
+	qpath := filepath.Join(dir, "quarantine", filepath.Base(corruptPath))
+	if _, err := os.Stat(qpath); err != nil {
+		t.Fatalf("损坏 WAL 文件应保留在 quarantine 目录供离线分析: %v", err)
+	}
+	if _, err := os.Stat(qpath + ".meta.json"); err != nil {
+		t.Fatalf("隔离文件应带元数据记录（文件名/大小/时间/原因）: %v", err)
 	}
 	if b2.Pending != 1 {
 		t.Fatalf("正常事件应保留在索引中: pending=%d", b2.Pending)

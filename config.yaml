@@ -75,5 +75,7 @@ audit_pending_ttl_sec: 30
 audit_max_bytes_per_poll: 1048576
 # 本地 spool 容量保护（高危事件优先保留；耗尽时显式告警，不声称绝对不丢）
 spool_max_bytes: 104857600
+# 高危事件 spool 独立容量预算（普通事件不能挤占；高危满时拒绝新事件，绝不淘汰已落盘未确认的高危证据）
+spool_high_max_bytes: 33554432
 spool_max_file_bytes: 262144
 spool_max_age_days: 7

@@ -105,8 +105,10 @@ type ResourceManager struct {
 	last       *model.PerfStatus
 	degraded   int64
 	recoveries int64
-	enabled    bool
-	nice       int
+	// degradedSince 进入非 normal 模式的起始时间（0 表示当前正常），用于上报资源降级持续时间。
+	degradedSince time.Time
+	enabled       bool
+	nice          int
 }
 
 // NewResourceManager 创建资源管理器。enabled=false 时始终处于 NORMAL 且只做只读指标采集。
@@ -140,6 +142,9 @@ type SampleProfile struct {
 	WALWriteFailed   int64
 	WALReadFailed    int64
 	WALCorrupted     int64
+	WALQuarantined   int64
+	WALIndexFailed   int64
+	WALSyncFailed    int64
 	WALRetry         int64
 	WALCapacityPct   float64
 	WALNearFull      bool
@@ -204,6 +209,7 @@ func (rm *ResourceManager) SampleWithProfile(now time.Time, queueLen, queueCap i
 		QueueCapacity:             queueCap,
 		QueueDropped:              queueDropped,
 		SpoolDropped:              SpoolDropped(),
+		SpoolHighDropped:          SpoolHighDropped(),
 		WALPending:                profile.WALPending,
 		WALMaxPending:             profile.WALMaxPending,
 		WALBytes:                  profile.WALBytes,
@@ -212,6 +218,9 @@ func (rm *ResourceManager) SampleWithProfile(now time.Time, queueLen, queueCap i
 		WALWriteFailed:            profile.WALWriteFailed,
 		WALReadFailed:             profile.WALReadFailed,
 		WALCorrupted:              profile.WALCorrupted,
+		WALQuarantined:            profile.WALQuarantined,
+		WALIndexFailed:            profile.WALIndexFailed,
+		WALSyncFailed:             profile.WALSyncFailed,
 		WALRetry:                  profile.WALRetry,
 		WALCapacityPercent:        profile.WALCapacityPct,
 		WALNearFull:               profile.WALNearFull,
@@ -294,8 +303,12 @@ func (rm *ResourceManager) SampleWithProfile(now time.Time, queueLen, queueCap i
 	if rm.mode != prev {
 		if rm.mode == ModeNormal {
 			rm.recoveries++
+			rm.degradedSince = time.Time{}
 		} else {
 			rm.degraded++
+			if prev == ModeNormal || rm.degradedSince.IsZero() {
+				rm.degradedSince = now
+			}
 		}
 	}
 	st.Mode = string(rm.mode)
@@ -482,6 +495,16 @@ func (rm *ResourceManager) EffectiveRSSLimits() (pressureRSS, criticalRSS, effec
 	return rm.effectiveRSSLimits()
 }
 
+// DegradedSince 返回当前资源降级（pressure/critical）的起始时间；正常模式返回零值。
+func (rm *ResourceManager) DegradedSince() time.Time {
+	if rm == nil {
+		return time.Time{}
+	}
+	rm.mu.Lock()
+	defer rm.mu.Unlock()
+	return rm.degradedSince
+}
+
 // DegradedTotal / RecoveryTotal 返回累计降级与恢复次数。
 func (rm *ResourceManager) DegradedTotal() (degraded, recoveries int64) {
 	if rm == nil {
@@ -574,9 +597,11 @@ func EvaluateCollectHealth(cs *model.CollectStatus, perf *model.PerfStatus, scan
 	if cs == nil {
 		return model.HealthUnavailable, []string{"采集状态缺失"}
 	}
+	confidence := model.ConfidenceComplete
 	finish := func(health string, reasons []string) (string, []string) {
 		cs.Health = health
 		cs.HealthReasons = reasons
+		cs.Confidence = confidence
 		return health, reasons
 	}
 	var reasons []string
@@ -594,13 +619,22 @@ func EvaluateCollectHealth(cs *model.CollectStatus, perf *model.PerfStatus, scan
 		}
 	}
 	if cs.ProcessSource.State == "unavailable" {
+		confidence = model.ConfidenceSourceUnavailable
 		return finish(model.HealthUnavailable, reasons)
 	}
 	if perf != nil && perf.Mode == string(ModeCritical) {
+		confidence = model.ConfidenceBudgetSkipped
+		if perf.WALPersistFailed > 0 || perf.HighEventLost > 0 || perf.WALCorrupted > 0 || perf.WALIndexFailed > 0 || perf.SpoolHighDropped > 0 {
+			confidence = model.ConfidencePersistFailed
+		}
 		reasons = append(reasons, "严重资源压力：已暂停非关键深度检查，仅保留核心事件采集")
 		return finish(model.HealthOverloaded, reasons)
 	}
 	if cs.Degraded || cs.ProcessSource.State == "degraded" || (perf != nil && perf.Mode == string(ModePressure)) {
+		confidence = model.ConfidenceBudgetSkipped
+		if perf != nil && (perf.WALPersistFailed > 0 || perf.HighEventLost > 0 || perf.WALCorrupted > 0 || perf.WALIndexFailed > 0 || perf.SpoolHighDropped > 0) {
+			confidence = model.ConfidencePersistFailed
+		}
 		if perf != nil && perf.DegradeReason != "" {
 			reasons = append(reasons, perf.DegradeReason)
 		}
@@ -629,13 +663,22 @@ func EvaluateCollectHealth(cs *model.CollectStatus, perf *model.PerfStatus, scan
 			reasons = append(reasons, "Linux 内核 audit 事件丢失")
 		}
 		if perf.SpoolDropped > 0 {
-			reasons = append(reasons, "本地 spool 容量保护已淘汰/拒绝事件")
+			reasons = append(reasons, "本地 spool 容量保护已淘汰/拒绝普通事件（高危事件不参与淘汰）")
+		}
+		if perf.SpoolHighDropped > 0 {
+			reasons = append(reasons, "高危事件 spool 持久化失败（高危 spool 已满或目录同步失败，未删除旧高危证据，需人工核查）")
 		}
 		if perf.WALPersistFailed > 0 || perf.HighEventLost > 0 {
 			reasons = append(reasons, "高危事件 WAL 持久化失败（未提交对应 audit 游标，需人工核查）")
 		}
-		if perf.WALReadFailed > 0 || perf.WALCorrupted > 0 {
-			reasons = append(reasons, "WAL 存在读取失败/损坏事件文件（已隔离并计数，需人工核查）")
+		if perf.WALReadFailed > 0 || perf.WALCorrupted > 0 || perf.WALQuarantined > 0 {
+			reasons = append(reasons, "WAL 存在读取失败/损坏事件文件（已移入 quarantine 隔离并计数，原始证据保留，需人工核查）")
+		}
+		if perf.WALIndexFailed > 0 {
+			reasons = append(reasons, "WAL 索引初始化失败（未当作空 WAL，将持续重试扫描目录）")
+		}
+		if perf.WALSyncFailed > 0 {
+			reasons = append(reasons, "WAL/spool 目录 fsync 失败（持久化结果未获保证）")
 		}
 		if perf.WALNearFull {
 			reasons = append(reasons, "WAL 容量接近上限（不会删除已落盘高危证据，但新事件可能无法持久化）")
@@ -654,6 +697,15 @@ func EvaluateCollectHealth(cs *model.CollectStatus, perf *model.PerfStatus, scan
 		}
 	}
 	if len(reasons) > 0 {
+		// 事件已发现但未可靠保存（WAL 持久化失败/损坏隔离/高危 spool 失败）优先标记为 persist_failed；
+		// 预算截断/深检跳过标记为 budget_skipped；其余局部降级为 partial。
+		if perf != nil && (perf.WALPersistFailed > 0 || perf.HighEventLost > 0 || perf.WALCorrupted > 0 || perf.WALIndexFailed > 0 || perf.SpoolHighDropped > 0) {
+			confidence = model.ConfidencePersistFailed
+		} else if scanTruncated || deepSkippedThisRound {
+			confidence = model.ConfidenceBudgetSkipped
+		} else {
+			confidence = model.ConfidencePartial
+		}
 		return finish(model.HealthPartial, reasons)
 	}
 	return finish(model.HealthHealthy, nil)

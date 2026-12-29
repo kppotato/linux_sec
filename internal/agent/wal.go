@@ -22,6 +22,9 @@ const (
 
 var errWALFull = errors.New("高危事件 WAL 已达独立容量上限")
 
+// walReadDirFn 读取 WAL 目录（测试可注入目录读取失败以验证索引初始化失败后的重试）。
+var walReadDirFn = os.ReadDir
+
 // walEntry WAL 索引项（只保留元数据，payload 在分页读取时按需从磁盘加载）。
 type walEntry struct {
 	id        string
@@ -43,6 +46,23 @@ type WALBacklog struct {
 	ReadFailed      int64
 	Corrupted       int64
 	WriteFailed     int64
+	// Quarantined 被移入 quarantine 目录的损坏/重复文件数（原始文件保留，不删除证据）。
+	Quarantined int64
+	// IndexFailed 索引初始化失败次数；IndexError 为最近一次错误。
+	// 索引初始化失败时不得当作空 WAL：下次访问会重新尝试扫描目录。
+	IndexFailed int64
+	IndexError  string
+	// SyncFailed 目录 fsync 失败次数。
+	SyncFailed int64
+}
+
+// quarantineRecord 隔离记录：记录文件名、大小、发现时间、原因，便于人工恢复与离线分析。
+type quarantineRecord struct {
+	File          string    `json:"file"`
+	QuarantinedAs string    `json:"quarantined_as"`
+	Size          int64     `json:"size"`
+	DiscoveredAt  time.Time `json:"discovered_at"`
+	Reason        string    `json:"reason"`
 }
 
 // walNearFullPercent WAL 磁盘占用达到该百分比时发出容量预警（不删除任何已落盘高危证据）。
@@ -67,7 +87,14 @@ type eventWAL struct {
 	replayed    int64
 	maxPending  int
 	indexed     bool
-	seq         uint64
+	indexFailed int64
+	indexErr    string
+	quarantined int64
+	syncFailed  int64
+	lastWriteAt time.Time
+	// dirty 表示存在已 rename 但尚未成功目录 fsync 的文件：下次写批次必须重试目录同步。
+	dirty bool
+	seq   uint64
 }
 
 func newEventWAL(dir string) *eventWAL {
@@ -94,23 +121,73 @@ func walEventID(ev model.BehaviorEvent) string {
 		ev.Rule, ev.Time.UnixNano(), ev.Target, ev.Detail, ev.Severity)))[:32]
 }
 
-// ensureIndexLocked 首次访问时扫描一次 WAL 目录建立索引（只保留元数据，不把全部 payload 读入内存）。
-// 之后所有写入/删除都增量维护索引，不再重复扫描目录。
-func (w *eventWAL) ensureIndexLocked() {
-	if w.indexed {
+// quarantineLocked 把损坏/重复的 WAL 文件移入 <wal>/quarantine 并写元数据记录，保留原始证据不删除。
+func (w *eventWAL) quarantineLocked(path, reason string) {
+	qdir := filepath.Join(w.dir, "quarantine")
+	if w.dir == "" {
+		w.quarantined++
 		return
 	}
-	w.indexed = true
+	if err := os.MkdirAll(qdir, 0o755); err != nil {
+		// 隔离目录不可写：保留原文件原地不动（绝不删除证据），仅计数告警。
+		w.quarantined++
+		return
+	}
+	info, _ := os.Stat(path)
+	base := filepath.Base(path)
+	dst := filepath.Join(qdir, base)
+	if _, err := os.Stat(dst); err == nil {
+		dst = filepath.Join(qdir, fmt.Sprintf("%s.%d", base, time.Now().UnixNano()))
+	}
+	if err := os.Rename(path, dst); err != nil {
+		w.quarantined++
+		return
+	}
+	size := int64(0)
+	if info != nil {
+		size = info.Size()
+	}
+	rec := quarantineRecord{
+		File:          base,
+		QuarantinedAs: filepath.Base(dst),
+		Size:          size,
+		DiscoveredAt:  time.Now().UTC(),
+		Reason:        reason,
+	}
+	if b, err := json.MarshalIndent(rec, "", "  "); err == nil {
+		_ = os.WriteFile(dst+".meta.json", b, 0o600)
+	}
+	w.quarantined++
+}
+
+// ensureIndexLocked 首次访问时扫描一次 WAL 目录建立索引（只保留元数据，不把全部 payload 读入内存）。
+// 之后所有写入/删除都增量维护索引，不再重复扫描目录。
+// 只有 ReadDir 成功后才置 indexed=true；失败时返回错误，后续调用会重新尝试初始化，
+// 不允许把索引初始化失败当成空 WAL。
+func (w *eventWAL) ensureIndexLocked() error {
+	if w.indexed {
+		return nil
+	}
 	if w.entries == nil {
 		w.entries = map[string]*walEntry{}
 	}
 	if w.dir == "" {
-		return
+		w.indexed = true
+		return nil
 	}
-	entries, err := os.ReadDir(w.dir)
+	entries, err := walReadDirFn(w.dir)
 	if err != nil {
-		return
+		if os.IsNotExist(err) {
+			// 目录尚未创建：视为空 WAL（WriteBatch 会 MkdirAll），后续写入增量维护索引。
+			w.indexErr = ""
+			w.indexed = true
+			return nil
+		}
+		w.indexFailed++
+		w.indexErr = err.Error()
+		return fmt.Errorf("WAL 目录读取失败: %w", err)
 	}
+	w.indexErr = ""
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
 	for _, e := range entries {
 		if e.IsDir() {
@@ -119,6 +196,7 @@ func (w *eventWAL) ensureIndexLocked() {
 		name := e.Name()
 		p := filepath.Join(w.dir, name)
 		if strings.HasSuffix(name, ".tmp") {
+			// 崩溃遗留的临时文件（未完成 rename，从未被确认持久化）：安全清理。
 			_ = os.Remove(p)
 			continue
 		}
@@ -134,7 +212,7 @@ func (w *eventWAL) ensureIndexLocked() {
 			w.failed++
 			w.readFailed++
 			w.corrupted++
-			_ = os.Remove(p)
+			w.quarantineLocked(p, "WAL 文件校验失败（JSON 损坏或 payload_hash 不匹配）")
 			continue
 		}
 		id := meta.EventID
@@ -147,12 +225,12 @@ func (w *eventWAL) ensureIndexLocked() {
 		if id == "" {
 			w.failed++
 			w.corrupted++
-			_ = os.Remove(p)
+			w.quarantineLocked(p, "WAL 文件缺少可用事件 ID")
 			continue
 		}
 		if _, exists := w.entries[id]; exists {
-			// 重复文件：保留先写入的一份，删除多余副本。
-			_ = os.Remove(p)
+			// 重复文件：保留先写入的一份，多余副本移入隔离目录（不删除原始证据）。
+			w.quarantineLocked(p, "重复事件 ID: "+id)
 			continue
 		}
 		createdAt := meta.CreatedAt
@@ -166,12 +244,22 @@ func (w *eventWAL) ensureIndexLocked() {
 			w.maxPending = len(w.entries)
 		}
 	}
+	w.indexed = true
+	return nil
 }
 
-func (w *eventWAL) syncDirLocked() {
-	if w.dir != "" {
-		syncDir(w.dir)
+// syncDirLocked 对 WAL 目录执行 fsync；成功后才清除 dirty 标记。失败必须返回给调用方。
+func (w *eventWAL) syncDirLocked() error {
+	if w.dir == "" {
+		w.dirty = false
+		return nil
 	}
+	if err := syncDirFn(w.dir); err != nil {
+		w.syncFailed++
+		return err
+	}
+	w.dirty = false
+	return nil
 }
 
 // prepareWALEvent 序列化事件为 spool 信封格式（元数据 + payload_hash + payload）。
@@ -263,6 +351,7 @@ func (w *eventWAL) writeOneLocked(id string, wrapped []byte, createdAt time.Time
 	w.order = append(w.order, id)
 	w.bytes += entry.size
 	w.written++
+	w.dirty = true
 	if len(w.entries) > w.maxPending {
 		w.maxPending = len(w.entries)
 	}
@@ -270,8 +359,9 @@ func (w *eventWAL) writeOneLocked(id string, wrapped []byte, createdAt time.Time
 }
 
 // WriteBatch 批量持久化高危事件：每个文件单独 fsync + rename，全部完成后统一 fsync 目录一次。
-// 返回成功持久化的前缀数量与首个错误；返回前已对成功写入的 rename 执行目录 fsync。
-// 组提交不牺牲游标正确性：调用方只能提交已成功持久化事件对应的游标。
+// 返回成功持久化的前缀数量与首个错误。
+// 目录 fsync 失败时 rename 结果不保证在崩溃后可见，因此返回 persisted=0 与错误，
+// 调用方不得据此提交 audit 游标；文件保留在索引中（dirty=true），下次重试会重新执行目录 fsync。
 func (w *eventWAL) WriteBatch(evs []model.BehaviorEvent) (int, error) {
 	if w == nil {
 		return 0, errors.New("event WAL 未配置")
@@ -281,7 +371,11 @@ func (w *eventWAL) WriteBatch(evs []model.BehaviorEvent) (int, error) {
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	w.ensureIndexLocked()
+	if err := w.ensureIndexLocked(); err != nil {
+		w.failed += int64(len(evs))
+		w.writeFailed += int64(len(evs))
+		return 0, err
+	}
 	if err := os.MkdirAll(w.dir, 0o755); err != nil {
 		w.failed += int64(len(evs))
 		w.writeFailed += int64(len(evs))
@@ -311,8 +405,17 @@ func (w *eventWAL) WriteBatch(evs []model.BehaviorEvent) (int, error) {
 		}
 		persisted++
 	}
-	if renamed {
-		w.syncDirLocked()
+	if (renamed || w.dirty) && persisted > 0 {
+		if err := w.syncDirLocked(); err != nil {
+			// 目录 fsync 失败：不能声明持久化成功，已写入文件保留待重试。
+			w.failed += int64(persisted)
+			w.writeFailed += int64(persisted)
+			if firstErr != nil {
+				return 0, fmt.Errorf("WAL 目录 fsync 失败: %v（此前错误: %w）", err, firstErr)
+			}
+			return 0, fmt.Errorf("WAL 目录 fsync 失败: %w", err)
+		}
+		w.lastWriteAt = time.Now()
 	}
 	return persisted, firstErr
 }
@@ -329,13 +432,14 @@ func (w *eventWAL) Ack(eventID string) {
 }
 
 // AckMany 批量 ACK：删除对应 WAL 文件后统一 fsync 目录一次，避免逐条产生额外 I/O。
+// 删除的目录 fsync 失败只会导致崩溃后可能重复上报（不会丢事件），记录 syncFailed 但保留删除结果。
 func (w *eventWAL) AckMany(eventIDs []string) int {
 	if w == nil || len(eventIDs) == 0 {
 		return 0
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	w.ensureIndexLocked()
+	_ = w.ensureIndexLocked()
 	removed := 0
 	for _, id := range eventIDs {
 		if id == "" {
@@ -356,7 +460,7 @@ func (w *eventWAL) AckMany(eventIDs []string) int {
 		}
 	}
 	if removed > 0 {
-		w.syncDirLocked()
+		_ = w.syncDirLocked()
 		w.compactOrderLocked()
 	}
 	return removed
@@ -368,7 +472,9 @@ func (w *eventWAL) Has(eventID string) bool {
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	w.ensureIndexLocked()
+	if err := w.ensureIndexLocked(); err != nil {
+		return false
+	}
 	_, ok := w.entries[eventID]
 	return ok
 }
@@ -386,7 +492,9 @@ func (w *eventWAL) Pending(limit int, skip map[string]struct{}) []model.Behavior
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	w.ensureIndexLocked()
+	if err := w.ensureIndexLocked(); err != nil {
+		return nil
+	}
 	var out []model.BehaviorEvent
 	for _, id := range w.order {
 		if limit > 0 && len(out) >= limit {
@@ -403,11 +511,11 @@ func (w *eventWAL) Pending(limit int, skip map[string]struct{}) []model.Behavior
 		}
 		meta, payload, ok := spoolRead(e.path)
 		if !ok {
-			// 损坏/读取失败文件：移除并显式计数，不重复上报损坏内容。
+			// 损坏/读取失败文件：移入隔离目录并显式计数，不删除证据、不重复上报损坏内容。
 			w.failed++
 			w.readFailed++
 			w.corrupted++
-			_ = os.Remove(e.path)
+			w.quarantineLocked(e.path, "读取 WAL 文件失败或校验不通过")
 			w.bytes -= e.size
 			if w.bytes < 0 {
 				w.bytes = 0
@@ -419,7 +527,7 @@ func (w *eventWAL) Pending(limit int, skip map[string]struct{}) []model.Behavior
 		if err := json.Unmarshal(payload, &ev); err != nil {
 			w.failed++
 			w.corrupted++
-			_ = os.Remove(e.path)
+			w.quarantineLocked(e.path, "WAL payload JSON 解析失败")
 			w.bytes -= e.size
 			if w.bytes < 0 {
 				w.bytes = 0
@@ -456,6 +564,16 @@ func (w *eventWAL) compactOrderLocked() {
 	w.order = kept
 }
 
+// LastWriteAt 返回最近一次成功完成目录 fsync 的 WAL 写入时间。
+func (w *eventWAL) LastWriteAt() time.Time {
+	if w == nil {
+		return time.Time{}
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.lastWriteAt
+}
+
 // Stats 返回 WAL 可靠性统计。
 func (w *eventWAL) Stats() (pending int, written, failed, acked, replayed int64) {
 	if w == nil {
@@ -463,7 +581,7 @@ func (w *eventWAL) Stats() (pending int, written, failed, acked, replayed int64)
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	w.ensureIndexLocked()
+	_ = w.ensureIndexLocked()
 	return len(w.entries), w.written, w.failed, w.acked, w.replayed
 }
 
@@ -474,7 +592,7 @@ func (w *eventWAL) Backlog() WALBacklog {
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	w.ensureIndexLocked()
+	_ = w.ensureIndexLocked()
 	b := WALBacklog{
 		Pending:     len(w.entries),
 		MaxPending:  w.maxPending,
@@ -483,6 +601,10 @@ func (w *eventWAL) Backlog() WALBacklog {
 		ReadFailed:  w.readFailed,
 		Corrupted:   w.corrupted,
 		WriteFailed: w.writeFailed,
+		Quarantined: w.quarantined,
+		IndexFailed: w.indexFailed,
+		IndexError:  w.indexErr,
+		SyncFailed:  w.syncFailed,
 	}
 	if w.maxBytes > 0 {
 		b.CapacityPercent = float64(w.bytes) * 100 / float64(w.maxBytes)

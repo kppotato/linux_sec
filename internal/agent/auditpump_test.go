@@ -59,29 +59,43 @@ func TestAuditPumpPriorityQueue(t *testing.T) {
 	}
 }
 
-func TestAuditPumpBackpressureDoesNotCommitCursor(t *testing.T) {
+func TestAuditPumpLowQueueFullDoesNotBlockHighRead(t *testing.T) {
 	dir := t.TempDir()
 	logPath := filepath.Join(dir, "audit.log")
 	statePath := filepath.Join(dir, "audit-cursor.json")
-	line := "type=SYSCALL msg=audit(1700000000.100:42): arch=c000003e syscall=59 success=yes exit=0 a0=0 a1=0 a2=0 a3=0 items=0 ppid=1 pid=999 auid=0 uid=0 gid=0 euid=0 suid=0 fsuid=0 egid=0 sgid=0 fsgid=0 tty=pts0 ses=1 comm=\"sh\" exe=\"/bin/sh\" key=\"sentinel_exec\"\n"
-	if err := os.WriteFile(logPath, []byte(line), 0o600); err != nil {
+	if err := os.WriteFile(logPath, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	tailer := behavior.NewPersistentAuditTailer(logPath, statePath)
+	if _, _, _, err := tailer.Poll(); err != nil {
+		t.Fatal(err)
+	}
+	// 高危事件（/tmp/evil 执行，BEH-004 High）应能进入 WAL 与上报队列。
+	line := "type=SYSCALL msg=audit(1700000000.100:42): arch=c000003e syscall=59 success=yes exit=0 a0=0 a1=0 a2=0 a3=0 items=0 ppid=1 pid=999 auid=0 uid=0 gid=0 euid=0 suid=0 fsuid=0 egid=0 sgid=0 fsgid=0 tty=pts0 ses=1 comm=\"evil\" exe=\"/tmp/evil\" key=\"sentinel_exec\"\n"
+	if err := os.WriteFile(logPath, []byte(line), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	p := newAuditPump(nil, "host", tailer)
 	p.wal = newEventWAL(filepath.Join(dir, "wal"))
-	// 普通队列已达 90% 阈值 → 暂停消费且不推进游标。
-	p.maxHigh = 1
+	p.maxHigh = 8
 	p.maxLow = 1
+	// 普通队列已满：只限制普通事件入队并计数，不得阻塞 audit 日志读取与高危事件持久化。
 	p.enqueueLocked([]model.BehaviorEvent{{Rule: "BEH-low", Severity: model.Medium}})
 	p.pollOnce()
-	if _, err := os.Stat(statePath); !os.IsNotExist(err) {
-		t.Fatalf("背压时不应提交游标，避免重启后漏采")
-	}
-	p.Drain()
-	p.pollOnce()
 	if _, err := os.Stat(statePath); err != nil {
-		t.Fatalf("恢复消费后应提交游标: %v", err)
+		t.Fatalf("普通队列满不应阻塞 audit 读取/游标提交: %v", err)
+	}
+	pending, _, _, _, _ := p.wal.Stats()
+	if pending == 0 {
+		t.Fatalf("普通队列拥堵时高危事件仍应写入 WAL")
+	}
+	if len(p.highQueue) == 0 {
+		t.Fatalf("高危事件应进入上报队列")
+	}
+	// 普通队列满时新普通事件直接限制入队（淘汰最旧普通事件）并显式计数。
+	p.processEventsLocked([]model.BehaviorEvent{{Rule: "BEH-low-2", Severity: model.Medium, Time: time.Now()}}, map[string]int64{})
+	if st := p.ReliabilityStats(); st.LowLost == 0 {
+		t.Fatalf("普通事件因队列满被丢弃应显式计数: %+v", st)
 	}
 }
 

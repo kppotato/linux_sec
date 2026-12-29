@@ -164,6 +164,8 @@ go build -o bin/linux_Sentinel_Sec .
 - **规则体系**（`internal/behavior/rules.go`，BEH-001~031）：覆盖 Web/数据库服务派生 Shell、下载执行、解释器内联代码、可写目录执行、已删除 exe、反弹 Shell/挖矿、容器逃逸、隧道代理、Web 目录脚本落地、持久化篡改等；auditd 与 `/proc` 快照按 `EventID` 与完整 `ProcessKey` 去重并优先保留 auditd 精确证据。
 - **入侵节点状态机**（`incident.go`）：`EventID`（一次行为）→ `CorrelationKey`（主机+容器逻辑身份+服务）→ `IncidentID`（一次入侵）；状态 `open → ongoing → quiet → closed`，进程退出/容器消失/采集不完整/Agent 离线只转 `unknown`，**绝不自动 closed**；活动节点达上限不删除，超限通过 `incident_overflow` 告警。
 - **采集可信度**：`collect_status.health` 区分 `healthy / partial / degraded / overloaded / unavailable` 并给出 `health_reasons`（未知 syscall、轮转缺口、队列丢弃、内核 audit lost、预算截断、WAL/spool 异常等），明确“没有发现异常 ≠ 没有攻击”。
+- **单次检测结果可信度**：`collect_status.confidence` 明确区分 `complete`（完整采集）/ `partial`（部分采集）/ `budget_skipped`（预算跳过：时间/数量/资源压力）/ `source_unavailable`（数据源不可用）/ `persist_failed`（发现了事件但尚未可靠保存），不把“未检查”解释成“安全”。
+- **Agent 自身采集能力健康**（`collect_status.agent_health`）：`audit_last_read_at`、`audit_cursor_offset`、`wal_last_write_at`、`wal_pending` / `wal_oldest_wait_sec`、`wal_index_error` / `wal_quarantined_total`、`spool_pending` / `spool_high_pending` / `spool_bytes` / `spool_high_dropped_total`、`last_proc_snapshot_at` / `last_proc_snapshot_complete`、`last_maps_check_at` / `last_fd_check_at`、`degraded_since` / `degraded_duration_sec`；Web 主机详情新增“采集能力健康”面板。
 
 auditd 规则安装：
 
@@ -183,10 +185,16 @@ install -m 640 deploy/sentinel-audit.rules /etc/audit/rules.d/sentinel.rules && 
    - 高危事件先写 `<state-dir>/wal/`（结构化元数据 + sha256 + fsync + 原子 rename），**成功持久化后才按事件结束偏移提交游标**；部分失败只提交安全前缀——游标退到失败事件**起始偏移**，下轮重读并进入有界重试队列（1024），仍不可写时背压暂停读取；重试成功按 `EventID` 去重入队。
    - WAL 是高危事件的唯一权威待发送来源：内存队列只是缓存，`Replay` / `Drain` / `pollOnce` 自动按写入顺序分页补充（`Pending(limit, skip)` 每次只读一页 ≤256 条）；队列满或重启时多出来的事件不会滞留。
    - 写入使用**增量索引 + 组提交**（批量写文件后统一一次目录 fsync，不再每次全目录扫描）；批量 ACK 删除后统一同步目录；容量独立于普通 spool（默认 64MB，超限返回 `errWALFull` 并背压，**绝不淘汰已落盘高危事件**）。
+   - **目录 fsync 失败必须上报**：`syncDir()` 返回 error；目录同步失败时 `WriteBatch` 返回 `persisted=0` 与错误（文件保留在索引中并标记 `dirty`，下次重试重新执行目录 fsync），audit 游标不推进、事件进入重试队列。
+   - **损坏 WAL 不删除证据**：校验失败/重复文件移入 `<wal>/quarantine/` 并写 `.meta.json`（文件名、大小、发现时间、原因），累计 `wal_quarantined_total` 并进入健康原因；仅显式清理策略才删除隔离文件。
+   - **索引初始化失败可重试**：只有 `ReadDir` 成功后才置 `indexed=true`；失败返回错误并累计 `wal_index_failed_total`，后续访问重新尝试，绝不把初始化失败当作空 WAL。
    - 上报与本地暂存均失败时调用 `ReleaseHigh` 释放内存去重，WAL 保留并在下轮重新取出，杜绝“失败仍 ACK”。
    - 指标：`wal_pending` / `wal_pending_max` / `wal_bytes` / `wal_oldest_wait_sec` / `wal_write_failed_total` / `wal_read_failed_total` / `wal_corrupted_total` / `wal_retry_total` / `wal_capacity_percent` / `wal_near_full`（≥80% 预警并进入健康原因）/ `high_event_persist_failed_total` / `high_event_acked_total` / `audit_cursor_save_failed_total`。
 3. **本地 spool 与每日备份**
-   - `<state-dir>/spool/`100MB、单文件 256KB、普通事件保留 7 天；写入 fsync + 原子 rename + 目录 fsync，恢复按真实严重度与 `payload_hash` 校验；容量不足优先保留高危并显式告警（`spool_dropped_total`），不声称绝对不丢。
+   - `<state-dir>/spool/` 总容量 100MB、单文件 256KB、普通事件保留 7 天；写入 fsync + 原子 rename + **目录 fsync 检查**（失败返回错误并清理未确认文件），恢复按真实严重度与 `payload_hash` 校验。
+   - **高危独立预算**（`spool_high_max_bytes`，默认 32MB）：高危事件只淘汰可丢弃的普通事件，**绝不淘汰其他未确认高危事件**；高危 spool 满时拒绝新事件并累计 `spool_high_dropped_total`（显式告警，不声称绝对不丢）。
+   - **责任交接清晰**：高危上报失败写入 spool 后**不 ACK WAL**；只有 `drainSpoolWithAck` 补发成功（服务端确认）才返回事件 ID 并 ACK 对应 WAL，避免“WAL 已删、spool 又淘汰”导致无副本。
+   - **增量容量索引**：首次访问校验一次目录，之后写入/删除增量维护容量，按 5 分钟或 1024 次操作定期校准；单次写入最多淘汰 32 个普通文件，避免积压恢复时集中删除造成 I/O 尖峰。
    - `<state-dir>/baseline/YYYY-MM-DD.json` 每天写一份完整巡检报告、仅留本地 7 天；`anomalies.json` 持久化异常状态机；入侵节点待确认 ID 持久化，仅上报成功或 spool 成功才 ACK。
 4. **异常优先上报与幂等**
    - 仅 `critical` / `high` 发现项与行为事件上报；指纹 `f-<hash>` / `b-<hash>` 去除 PID 与空白漂移，同指纹只报一次 `open`，连续 3 轮未再出现报一次 `resolve`；`event_id` 服务端幂等去重；上报体 >2KB 自动 gzip。
@@ -202,12 +210,12 @@ install -m 640 deploy/sentinel-audit.rules /etc/audit/rules.d/sentinel.rules && 
 | `critical` | 暂停非关键深检与 maps/FD 读取、保留旧基线，但**绝不停止 audit 高危事件采集与 WAL 持久化**，上报 `overloaded` |
 
 - **RSS 语义统一**：`max_memory_mb`、`max_memory_percent × MemTotal`、`MemAvailable/4` 取最严格者为硬上限；`pressure_rss_mb` / `critical_rss_mb` 受硬上限约束并保证 `pressure < critical`。启动时打印实际生效的 RSS、宿主机阈值及 `max_proc_scan` / `max_proc_state_procs` / `max_workers` / `max_proc_scan_ms` / `proc_state_interval` / `maps_interval` / `fd_interval` 生效值。
-- **两阶段限量扫描**（`internal/behavior/procstate.go`）：阶段一只读 `comm/stat` 轻量识别服务角色（`max_proc_scan` 限制枚举数量），阶段二仅对服务角色深检，每进程 ≤100ms、maps ≤1MB、FD ≤512、fdinfo ≤8KB、单轮 ≤64 个服务进程。
+- **两阶段限量扫描**（`internal/behavior/procstate.go`）：阶段一只读 `comm/stat` 轻量识别服务角色（`max_proc_scan` 限制枚举数量），阶段二仅对服务角色深检，每进程 ≤100ms、maps ≤1MB、FD ≤512、fdinfo ≤8KB、单轮 ≤64 个服务进程；`MaxAttempts`（默认 `2×MaxProcs`）单独限制进入深检流程的尝试次数（含退出/PID 复用/读取失败），进程频繁创建退出也不会产生扫描风暴。
 - **真实有界 worker 池**：`max_workers`（1~8，默认 2）控制单轮并发深检，预算与 `MaxProcs` 名额在锁内按串行语义领取，不突破上限；worker 一轮结束即退出，无常驻 goroutine；panic 被 recover 转为失败原因。
 - **maps / FD 独立周期**：`--maps-interval` / `--fd-interval` 按每进程到期时间分别调度，未到期沿用旧基线、不读对应文件、不计失败也不误判消失；身份/权限变化检查不受延后影响。
 - **完整性优先**：`SnapshotComplete` 与 `DeepScanComplete` 分离，**只有 `SnapshotComplete=true` 才清理“枚举中已不存在”的进程基线**；调度先覆盖全部新进程再让历史高危插队，避免长期饿死。
 - **进程读取失败不污染基线**：区分 `gone`（正常退出/PID 复用）、`permission`、`read`、`parse`、`truncated`、`timeout`、`panic`；`FailReasons` / `FailKinds` / `FailStreaks` 记录原因、分类和连续失败轮数；深检前后复验 `StartTime`，失败保留旧基线并跳过依赖规则 diff，绝不生成空状态覆盖。
-- **优先级队列**：高危 4096、普通 2048，相互独立；普通队列拥堵不影响高危 WAL 落盘与发送。
+- **优先级队列**：高危 4096、普通 2048，相互独立；普通队列满只限制普通事件入队（淘汰最旧普通事件并计入 `low_event_lost_total`），**不再因普通队列接近满载而停止读取 audit 日志**；只有高危事件持久化失败时才执行安全背压。
 
 **合成负载基准**（`go test -run=^$ -bench=. ./internal/behavior`，Windows / i5-6300U / 合成 `/proc` 目录，仅验证相对开销，**不代表真实 Linux 生产环境数据**）：
 
@@ -287,7 +295,7 @@ install -m 640 deploy/sentinel-audit.rules /etc/audit/rules.d/sentinel.rules && 
 | 资源预算 | `performance_enabled: true`、`max_proc_scan_ms: 150`、`max_proc_scan: 2000`、`pressure_rss_mb: 120`、`critical_rss_mb: 200`、`max_spool_per_round: 64`、`max_memory_mb: 128`、`max_memory_percent: 2` |
 | 服务进程深检 | `max_proc_state_procs: 64`、`max_proc_maps_bytes: 1048576`、`max_proc_fds: 512`、`max_workers: 2` |
 | audit 组装 | `audit_max_pending: 256`、`audit_max_emitted: 4096`、`audit_pending_ttl_sec: 30`、`audit_max_bytes_per_poll: 1048576` |
-| 本地 spool | `spool_max_bytes: 104857600`、`spool_max_file_bytes: 262144`、`spool_max_age_days: 7` |
+| 本地 spool | `spool_max_bytes: 104857600`、`spool_high_max_bytes: 33554432`、`spool_max_file_bytes: 262144`、`spool_max_age_days: 7` |
 
 ## 部署与单机 CLI
 
@@ -317,7 +325,7 @@ SENTINEL_SCALE_TEST=1 go test ./internal/behavior/ -run Scale   # 1000 进程真
 
 - 轮转相关测试依赖稳定 inode，在 Windows 上自动跳过；Linux 下补跑 `go test ./internal/behavior/ -run TestAuditRotation -v`。
 - `go test -race ./...` 需在 Linux 上执行（本机 Windows 环境启动失败 `0xc0000139`）。
-- 覆盖：游标提交失败与崩溃恢复、WAL 权威队列与容量/损坏指标、轮转多轮补读与缺口记录、PID 复用 Gone、失败分类与连续失败计数、宿主机压力降级、TLS/mTLS/Token 轮换、服务端证据裁剪与批量刷盘、worker 池等价性等。
+- 覆盖：游标提交失败与崩溃恢复、WAL 权威队列与容量/损坏指标、**目录 fsync 故障注入**、WAL 损坏隔离与索引初始化重试、高危 spool 独立预算不淘汰、spool 增量索引校准与目录同步失败、普通队列满不阻塞高危读取、procstate 尝试次数上限与最近检查时间、Agent 自身健康状态与检测可信度、轮转多轮补读与缺口记录、PID 复用 Gone、失败分类与连续失败计数、宿主机压力降级、TLS/mTLS/Token 轮换、服务端证据裁剪与批量刷盘、worker 池等价性等。
 
 ## 目录结构
 

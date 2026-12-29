@@ -35,8 +35,9 @@ const (
 	procStateStatusMaxBytes   = 64 << 10
 	procStateStatMaxBytes     = 4 << 10
 	procStateCommMaxBytes     = 256
-	procStateFreshPriorityDiv = 4 // 每轮最多 1/4 名额优先给新启动/未深检服务进程
-	procStateMaxWorkers       = 8 // 并发深检 worker 硬上限，避免配置过大导致瞬时 goroutine 过多
+	procStateFreshPriorityDiv = 4   // 每轮最多 1/4 名额优先给新启动/未深检服务进程
+	procStateMaxAttempts      = 128 // 单轮进入深检流程的候选尝试次数硬上限（含退出/PID 复用/失败进程）
+	procStateMaxWorkers       = 8   // 并发深检 worker 硬上限，避免配置过大导致瞬时 goroutine 过多
 )
 
 // ProcStateOptions 服务进程深度检查的可配置上限。
@@ -45,6 +46,9 @@ type ProcStateOptions struct {
 	MaxFDs        int
 	MaxFDInfoSize int64
 	MaxProcs      int
+	// MaxAttempts 单轮进入深度检查流程的候选尝试次数上限（含进程退出/PID 复用/读取失败）。
+	// 与 MaxProcs（成功深检数）分开：大量进程快速创建退出时也不会产生额外扫描风暴。
+	MaxAttempts   int
 	PerProcMax    time.Duration
 	LightMaxProcs int
 	// MapsInterval maps 深度检查的独立周期；<=0 表示每轮深检都读取 maps（默认，兼容旧行为）。
@@ -64,6 +68,7 @@ func DefaultProcStateOptions() ProcStateOptions {
 		MaxFDs:        procStateMaxFDs,
 		MaxFDInfoSize: procStateFDInfoMaxBytes,
 		MaxProcs:      procStateMaxProcs,
+		MaxAttempts:   procStateMaxAttempts,
 		PerProcMax:    procStatePerProcMax,
 		LightMaxProcs: procStateLightMaxProcs,
 	}
@@ -82,6 +87,15 @@ func (o ProcStateOptions) normalized() ProcStateOptions {
 	}
 	if o.MaxProcs <= 0 {
 		o.MaxProcs = d.MaxProcs
+	}
+	if o.MaxAttempts <= 0 {
+		o.MaxAttempts = o.MaxProcs * 2
+		if o.MaxAttempts < o.MaxProcs {
+			o.MaxAttempts = o.MaxProcs
+		}
+	}
+	if o.MaxAttempts < o.MaxProcs {
+		o.MaxAttempts = o.MaxProcs
 	}
 	if o.PerProcMax <= 0 {
 		o.PerProcMax = d.PerProcMax
@@ -140,6 +154,10 @@ type ProcScanResult struct {
 	FDDeferred   int
 	// Workers 本轮实际使用的并发深检 worker 数（0 表示没有服务进程需要深检）。
 	Workers int
+	// LastSnapshotAt 最近一次进程枚举（/proc 快照）时间；LastMapsCheck / LastFDCheck 最近一次实际读取 maps / fd 的时间。
+	LastSnapshotAt time.Time
+	LastMapsCheck  time.Time
+	LastFDCheck    time.Time
 }
 
 // ProcStateWatcher 维护服务进程自身状态快照，diff 产生行为事件。
@@ -156,6 +174,10 @@ type ProcStateWatcher struct {
 	skipped     int64                       // 因资源压力/预算跳过或未深检的进程次数
 	cursor      int                         // 服务进程轮转起点
 	lastRes     ProcScanResult
+	// 最近一次成功枚举/深检时间，用于 Agent 自身健康状态上报（深检暂停时仍保留上次时间）。
+	lastSnapshotAt time.Time
+	lastMapsAt     time.Time
+	lastFDAt       time.Time
 }
 
 // NewProcStateWatcher 创建服务进程自身状态监测器（默认上限）。
@@ -217,10 +239,25 @@ func (w *ProcStateWatcher) ObserveWithBudget(root *fsutil.Root, hostID string, n
 	}
 	if !deep {
 		w.skipped += int64(len(w.prev))
-		w.lastRes = ProcScanResult{Complete: false, SnapshotComplete: false, DeepScanComplete: false, Truncated: true, Skipped: len(w.prev)}
+		w.lastRes = ProcScanResult{
+			Complete: false, SnapshotComplete: false, DeepScanComplete: false, Truncated: true, Skipped: len(w.prev),
+			LastSnapshotAt: w.lastSnapshotAt, LastMapsCheck: w.lastMapsAt, LastFDCheck: w.lastFDAt,
+		}
 		return nil
 	}
 	result := collectProcStates(root, now, budget, w.cursor, w.opt, w.lastChecked, w.lastMaps, w.lastFD)
+	if result.SnapshotComplete {
+		w.lastSnapshotAt = now
+	}
+	if result.MapsScanned > 0 {
+		w.lastMapsAt = now
+	}
+	if result.FDScanned > 0 {
+		w.lastFDAt = now
+	}
+	result.LastSnapshotAt = w.lastSnapshotAt
+	result.LastMapsCheck = w.lastMapsAt
+	result.LastFDCheck = w.lastFDAt
 	w.lastRes = result
 	w.cursor = nextCursor(w.cursor, result.Attempted)
 	if !result.DeepScanComplete {
@@ -320,7 +357,12 @@ func (w *ProcStateWatcher) SetMaxProcs(n int) {
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	old := w.opt.MaxProcs
 	w.opt.MaxProcs = n
+	// MaxAttempts 随 MaxProcs 同步放大（2 倍），避免大量退出/失败进程耗尽尝试次数。
+	if w.opt.MaxAttempts < n || w.opt.MaxAttempts == old*2 || w.opt.MaxAttempts == 0 {
+		w.opt.MaxAttempts = n * 2
+	}
 }
 
 // SetPartIntervals 按资源模式动态调整 maps / FD 独立检查周期（压力下降频，0 表示每轮深检都读取）。
@@ -685,7 +727,9 @@ type procScanPool struct {
 	partial      bool
 	budgetDone   bool
 	limitMarked  bool
+	attemptStop  bool
 	maxProcs     int
+	maxAttempts  int
 	workers      int
 	budget       *ScanBudget
 	deadline     time.Time
@@ -710,6 +754,7 @@ func newProcScanPool(ordered []procCandidate, now time.Time, budget *ScanBudget,
 		ordered:      ordered,
 		deepComplete: true,
 		maxProcs:     opt.MaxProcs,
+		maxAttempts:  opt.MaxAttempts,
 		workers:      workers,
 		budget:       budget,
 		deadline:     budget.Deadline(),
@@ -740,6 +785,17 @@ func (p *procScanPool) nextTask() (procCandidate, bool) {
 		if p.scanned >= p.maxProcs {
 			if !p.limitMarked {
 				p.limitMarked = true
+				p.truncated = true
+				p.deepComplete = false
+				p.skipped += len(p.ordered) - p.next
+			}
+			return procCandidate{}, false
+		}
+		// 尝试次数上限：所有进入深检流程的 PID（含已退出/PID 复用/读取失败）都计入 Attempted，
+		// 避免进程快速创建退出时因不增加 scanned 而无限补位产生扫描风暴。
+		if p.maxAttempts > 0 && p.attempted >= p.maxAttempts {
+			if !p.attemptStop {
+				p.attemptStop = true
 				p.truncated = true
 				p.deepComplete = false
 				p.skipped += len(p.ordered) - p.next

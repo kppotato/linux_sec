@@ -5,7 +5,9 @@ import "time"
 // AnomalyEvent Agent 端本地判定产生的异常事件（幂等，随异常上报接口发送）。
 // Action: open（新异常或恢复后再次出现）/ resolve（连续多轮未再检出，标记恢复）。
 type AnomalyEvent struct {
-	EventID        string        `json:"event_id"`
+	EventID string `json:"event_id"`
+	// SourceEventID 对应原始行为事件 ID（用于服务端确认后 ACK WAL 高危事件）。
+	SourceEventID  string        `json:"source_event_id,omitempty"`
 	Fingerprint    string        `json:"fingerprint"`
 	Action         string        `json:"action"` // open / resolve
 	Rule           string        `json:"rule"`   // BEH-001 或检查项发现编号，如 ACC-001

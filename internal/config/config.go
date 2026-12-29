@@ -74,7 +74,9 @@ type PerformanceConfig struct {
 	AuditPendingTTL      int   `yaml:"audit_pending_ttl_sec"`
 	AuditMaxBytesPerPoll int64 `yaml:"audit_max_bytes_per_poll"`
 	// Spool 磁盘容量保护参数。
-	SpoolMaxBytes     int64 `yaml:"spool_max_bytes"`
+	SpoolMaxBytes int64 `yaml:"spool_max_bytes"`
+	// SpoolHighMaxBytes 高危事件 spool 独立容量预算（普通事件不能挤占；高危满时拒绝新事件，不淘汰旧高危证据）。
+	SpoolHighMaxBytes int64 `yaml:"spool_high_max_bytes"`
 	SpoolMaxFileBytes int64 `yaml:"spool_max_file_bytes"`
 	SpoolMaxAgeDays   int   `yaml:"spool_max_age_days"`
 }
@@ -135,6 +137,7 @@ func Default() *Config {
 			AuditPendingTTL:      30,
 			AuditMaxBytesPerPoll: 1 << 20,
 			SpoolMaxBytes:        100 << 20,
+			SpoolHighMaxBytes:    32 << 20,
 			SpoolMaxFileBytes:    256 << 10,
 			SpoolMaxAgeDays:      7,
 		},
@@ -340,6 +343,10 @@ func Load(path string) (*Config, error) {
 		case "spool_max_bytes":
 			if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
 				cfg.Performance.SpoolMaxBytes = n
+			}
+		case "spool_high_max_bytes":
+			if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
+				cfg.Performance.SpoolHighMaxBytes = n
 			}
 		case "spool_max_file_bytes":
 			if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {

@@ -201,6 +201,7 @@ type PerfStatus struct {
 	QueueCapacity         int           `json:"event_queue_capacity"`
 	QueueDropped          int64         `json:"event_queue_dropped_total"`
 	SpoolDropped          int64         `json:"spool_dropped_total,omitempty"`
+	SpoolHighDropped      int64         `json:"spool_high_dropped_total,omitempty"`
 	WALPending            int           `json:"wal_pending_total,omitempty"`
 	WALMaxPending         int           `json:"wal_pending_max,omitempty"`
 	WALBytes              int64         `json:"wal_bytes,omitempty"`
@@ -209,6 +210,9 @@ type PerfStatus struct {
 	WALWriteFailed        int64         `json:"wal_write_failed_total,omitempty"`
 	WALReadFailed         int64         `json:"wal_read_failed_total,omitempty"`
 	WALCorrupted          int64         `json:"wal_corrupted_total,omitempty"`
+	WALQuarantined        int64         `json:"wal_quarantined_total,omitempty"`
+	WALIndexFailed        int64         `json:"wal_index_failed_total,omitempty"`
+	WALSyncFailed         int64         `json:"wal_sync_failed_total,omitempty"`
 	WALRetry              int64         `json:"wal_retry_total,omitempty"`
 	WALCapacityPercent    float64       `json:"wal_capacity_percent,omitempty"`
 	WALNearFull           bool          `json:"wal_near_full,omitempty"`
@@ -276,6 +280,39 @@ const (
 	HealthUnavailable = "unavailable" // 核心采集源完全不可用
 )
 
+// 单次检测结果的可信度等级：不要把"未检查"解释成"安全"。
+const (
+	ConfidenceComplete          = "complete"           // 完整采集：证据完整
+	ConfidencePartial           = "partial"            // 部分采集：有些数据不可读/局部降级
+	ConfidenceBudgetSkipped     = "budget_skipped"     // 预算跳过：本轮没有检查（时间/数量/资源压力）
+	ConfidenceSourceUnavailable = "source_unavailable" // 数据源不可用：无法进行检测
+	ConfidencePersistFailed     = "persist_failed"     // 事件持久化失败：发现了事件，但尚未可靠保存
+)
+
+// AgentHealth Agent 自身采集能力健康状态（随心跳上报）。
+// Agent 不能只报告自己发现了多少异常，还应报告自己有没有能力发现异常：
+// audit 是否仍在读取、WAL 是否仍在可靠落盘、spool 是否积压、进程快照/maps/FD 深检最近一次完成时间、资源降级持续时长。
+type AgentHealth struct {
+	AuditLastReadAt          time.Time `json:"audit_last_read_at,omitempty"`
+	AuditCursorOffset        int64     `json:"audit_cursor_offset,omitempty"`
+	WALLastWriteAt           time.Time `json:"wal_last_write_at,omitempty"`
+	WALPending               int       `json:"wal_pending,omitempty"`
+	WALOldestWaitSec         int64     `json:"wal_oldest_wait_sec,omitempty"`
+	WALIndexError            string    `json:"wal_index_error,omitempty"`
+	WALQuarantined           int64     `json:"wal_quarantined_total,omitempty"`
+	SpoolPending             int       `json:"spool_pending,omitempty"`
+	SpoolHighPending         int       `json:"spool_high_pending,omitempty"`
+	SpoolBytes               int64     `json:"spool_bytes,omitempty"`
+	SpoolHighBytes           int64     `json:"spool_high_bytes,omitempty"`
+	SpoolHighDropped         int64     `json:"spool_high_dropped_total,omitempty"`
+	LastProcSnapshotAt       time.Time `json:"last_proc_snapshot_at,omitempty"`
+	LastProcSnapshotComplete bool      `json:"last_proc_snapshot_complete,omitempty"`
+	LastMapsCheckAt          time.Time `json:"last_maps_check_at,omitempty"`
+	LastFDCheckAt            time.Time `json:"last_fd_check_at,omitempty"`
+	DegradedSince            time.Time `json:"degraded_since,omitempty"`
+	DegradedDurationSec      int64     `json:"degraded_duration_sec,omitempty"`
+}
+
 // CollectStatus 统一采集健康状态（随心跳上报）。
 type CollectStatus struct {
 	ProcessSource SourceStatus `json:"process_source"`
@@ -286,7 +323,11 @@ type CollectStatus struct {
 	Degraded      bool         `json:"collect_degraded"`
 	Health        string       `json:"health,omitempty"`         // healthy / partial / degraded / overloaded / unavailable
 	HealthReasons []string     `json:"health_reasons,omitempty"` // 具体降级/不可信原因
-	LostEvents    int64        `json:"lost_events"`
+	// Confidence 本轮检测结果可信度：complete / partial / budget_skipped / source_unavailable / persist_failed。
+	// 明确区分"完整采集 / 部分采集 / 预算跳过 / 数据源不可用 / 事件持久化失败"，不把未检查解释成安全。
+	Confidence  string       `json:"confidence,omitempty"`
+	AgentHealth *AgentHealth `json:"agent_health,omitempty"` // Agent 自身采集能力健康状态
+	LostEvents  int64        `json:"lost_events"`
 	// AuditCompleteRatio 本轮 audit 事件完整率估算（已组装事件 / (已组装事件 + 超时未完整 + 容量淘汰)），1 表示全部完整。
 	AuditCompleteRatio    float64     `json:"audit_complete_ratio,omitempty"`
 	AuditIncompleteEvents int64       `json:"audit_incomplete_events,omitempty"` // 等待 EOE 超时后按不完整输出的事件数

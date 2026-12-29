@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sort"
 	"strings"
 	"syscall"
 	"time"
@@ -231,6 +232,9 @@ func Execute(args []string) int {
 	if scanCfg.Performance.SpoolMaxBytes > 0 {
 		DefaultSpoolMaxBytes = scanCfg.Performance.SpoolMaxBytes
 	}
+	if scanCfg.Performance.SpoolHighMaxBytes > 0 {
+		DefaultSpoolHighMaxBytes = scanCfg.Performance.SpoolHighMaxBytes
+	}
 	if scanCfg.Performance.SpoolMaxFileBytes > 0 {
 		DefaultSpoolMaxFileBytes = scanCfg.Performance.SpoolMaxFileBytes
 	}
@@ -303,8 +307,12 @@ func Execute(args []string) int {
 	var lastDeepSkipped int64
 	for {
 		// 先尝试补发历史失败上报（异常事件/全量报告/入侵节点），单轮限量避免积压恢复冲击。
-		if n := drainSpool(ctx, opt, scanCfg.Performance.MaxSpoolPerRound); n > 0 {
+		if n, acked := drainSpoolWithAck(ctx, opt, scanCfg.Performance.MaxSpoolPerRound); n > 0 {
 			fmt.Printf("[agent] 已补发历史暂存上报 %d 份\n", n)
+			// 高危事件在 WAL 中保留到 spool 补发成功（服务端确认）后才 ACK，避免"WAL 已删、spool 又淘汰"导致无副本。
+			if len(acked) > 0 {
+				pump.AckReported(acked)
+			}
 		}
 		rep := collectOnce(root, scanCfg, agentID, trigger, tags, opt.NoDockerAPI, opt.NoContainerScan, eng)
 		if opt.Once {
@@ -409,6 +417,9 @@ func Execute(args []string) int {
 				WALWriteFailed:   rel.WALWriteFailed,
 				WALReadFailed:    rel.WALReadFailed,
 				WALCorrupted:     rel.WALCorrupted,
+				WALQuarantined:   rel.WALQuarantined,
+				WALIndexFailed:   rel.WALIndexFailed,
+				WALSyncFailed:    rel.WALSyncFailed,
 				WALRetry:         rel.WALRetry,
 				WALCapacityPct:   rel.WALCapacityPercent,
 				WALNearFull:      rel.WALNearFull,
@@ -420,6 +431,7 @@ func Execute(args []string) int {
 				LowLost:          rel.LowLost,
 			})
 		status.Perf = perf
+		status.AgentHealth = buildAgentHealth(now, opt, tailer, pump, procRes, rm)
 		EvaluateCollectHealth(&status, perf, scanTruncated,
 			procRes.Truncated || procRes.Partial || deepSkipped > lastDeepSkipped)
 		lastDeepSkipped = deepSkipped
@@ -454,17 +466,17 @@ func Execute(args []string) int {
 		// 5) 异常事件：有新增/恢复才上报，相同异常不重复报。
 		if len(events) > 0 {
 			ar := &model.AnomalyReport{AgentID: agentID, SentAt: now, Events: events}
-			delivered := false
 			if err := pushAnomalies(ctx, opt, ar); err != nil {
 				path, serr := spoolAnomalies(opt.SpoolDir, ar)
 				if serr != nil {
-					fmt.Fprintf(os.Stderr, "[agent] 异常上报失败(%v)，暂存也失败: %v\n", err, serr)
+					fmt.Fprintf(os.Stderr, "[agent] 异常上报失败(%v)，暂存也失败: %v；保留 WAL 下轮重试\n", err, serr)
+					// 上报与本地暂存都失败：保留 WAL 并释放内存去重，下轮从 WAL 重新取出，不丢发送机会。
+					pump.ReleaseHigh(highEventIDs(rep.Events))
 				} else {
-					delivered = true
+					// 暂存成功只代表进入 spool；WAL 保留到 spool 补发成功（服务端确认）后再 ACK，避免交接期间丢副本。
 					fmt.Fprintf(os.Stderr, "[agent] 异常上报失败(%v)，已暂存到 %s，下个周期重试\n", err, path)
 				}
 			} else {
-				delivered = true
 				opened, resolved := 0, 0
 				for _, ev := range events {
 					if ev.Action == "resolve" {
@@ -474,12 +486,7 @@ func Execute(args []string) int {
 					}
 				}
 				fmt.Printf("[agent] 异常上报成功 open=%d resolve=%d 活动异常=%d\n", opened, resolved, activeCount)
-			}
-			if delivered {
 				pump.AckReported(highEventIDs(rep.Events))
-			} else {
-				// 上报与本地暂存都失败：保留 WAL 并释放内存去重，下轮从 WAL 重新取出，不丢发送机会。
-				pump.ReleaseHigh(highEventIDs(rep.Events))
 			}
 		}
 
@@ -488,20 +495,18 @@ func Execute(args []string) int {
 		incNodes := incTracker.PendingNodes()
 		if len(incNodes) > 0 {
 			ir := &model.IncidentReport{AgentID: agentID, SentAt: now, Nodes: incNodes}
-			delivered := false
 			if err := pushIncidents(ctx, opt, ir); err != nil {
 				path, serr := spoolIncidents(opt.SpoolDir, ir)
 				if serr != nil {
 					fmt.Fprintf(os.Stderr, "[agent] 入侵节点上报失败(%v)，暂存也失败(%v)，保留待确认状态下轮重试\n", err, serr)
+					pump.ReleaseHigh(highSignalIDs(incNodes))
 				} else {
-					delivered = true
+					// 已进入 spool 的节点由 drainSpool 补发；WAL 高危信号保留到补发成功后再 ACK。
 					fmt.Fprintf(os.Stderr, "[agent] 入侵节点上报失败(%v)，已暂存到 %s，下个周期重试\n", err, path)
+					incTracker.Ack(incidentIDs(incNodes))
 				}
 			} else {
-				delivered = true
 				fmt.Printf("[agent] 入侵节点上报成功 nodes=%d 活动入侵=%d 未知=%d\n", len(incNodes), rep.ActiveIncidents, rep.UnknownIncidents)
-			}
-			if delivered {
 				incTracker.Ack(incidentIDs(incNodes))
 				pump.AckReported(highSignalIDs(incNodes))
 			}
@@ -711,25 +716,54 @@ func spoolReport(dir string, rep *model.AgentReport) (string, error) {
 
 // drainSpool 尝试补发暂存队列，返回成功条数；maxFiles<=0 时不限制（兼容旧调用）。
 func drainSpool(ctx context.Context, opt Options, maxFiles int) int {
+	sent, _ := drainSpoolWithAck(ctx, opt, maxFiles)
+	return sent
+}
+
+// drainSpoolWithAck 补发暂存队列，并返回已成功送达的高危事件 ID（用于 ACK WAL）。
+// 高危 spool（incident- / 含 Critical/High 的 anomaly-）优先补发；单个文件成功后通过 spoolDelete 增量更新容量索引。
+func drainSpoolWithAck(ctx context.Context, opt Options, maxFiles int) (int, []string) {
 	entries, err := os.ReadDir(opt.SpoolDir)
 	if err != nil {
-		return 0
+		return 0, nil
 	}
-	sent := 0
+	names := make([]string, 0, len(entries))
 	for _, e := range entries {
-		if maxFiles > 0 && sent >= maxFiles {
-			break
-		}
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
 			continue
 		}
-		path := filepath.Join(opt.SpoolDir, e.Name())
+		names = append(names, e.Name())
+	}
+	rank := func(n string) int {
+		switch {
+		case strings.HasPrefix(n, "incident-"):
+			return 0
+		case strings.HasPrefix(n, "anomaly-"):
+			return 1
+		default:
+			return 2
+		}
+	}
+	sort.Slice(names, func(i, j int) bool {
+		ri, rj := rank(names[i]), rank(names[j])
+		if ri != rj {
+			return ri < rj
+		}
+		return names[i] < names[j]
+	})
+	sent := 0
+	var acked []string
+	for _, name := range names {
+		if maxFiles > 0 && sent >= maxFiles {
+			break
+		}
+		path := filepath.Join(opt.SpoolDir, name)
 		_, data, ok := spoolRead(path)
 		if !ok {
-			_ = os.Remove(path)
+			spoolDelete(opt.SpoolDir, path)
 			continue
 		}
-		if strings.HasPrefix(e.Name(), "anomaly-") {
+		if strings.HasPrefix(name, "anomaly-") {
 			var ar model.AnomalyReport
 			if err := json.Unmarshal(data, &ar); err != nil {
 				continue
@@ -737,11 +771,16 @@ func drainSpool(ctx context.Context, opt Options, maxFiles int) int {
 			if err := pushAnomalies(ctx, opt, &ar); err != nil {
 				break // 服务端仍不可用，下周期再试
 			}
-			_ = os.Remove(path)
+			for _, ev := range ar.Events {
+				if ev.SourceEventID != "" && (ev.Severity == model.Critical || ev.Severity == model.High) {
+					acked = append(acked, ev.SourceEventID)
+				}
+			}
+			spoolDelete(opt.SpoolDir, path)
 			sent++
 			continue
 		}
-		if strings.HasPrefix(e.Name(), "incident-") {
+		if strings.HasPrefix(name, "incident-") {
 			var ir model.IncidentReport
 			if err := json.Unmarshal(data, &ir); err != nil {
 				continue
@@ -749,7 +788,8 @@ func drainSpool(ctx context.Context, opt Options, maxFiles int) int {
 			if err := pushIncidents(ctx, opt, &ir); err != nil {
 				break
 			}
-			_ = os.Remove(path)
+			acked = append(acked, highSignalIDs(ir.Nodes)...)
+			spoolDelete(opt.SpoolDir, path)
 			sent++
 			continue
 		}
@@ -761,10 +801,52 @@ func drainSpool(ctx context.Context, opt Options, maxFiles int) int {
 		if err := pushReport(ctx, opt, &rep); err != nil {
 			break // 服务端仍不可用，下周期再试
 		}
-		_ = os.Remove(path)
+		spoolDelete(opt.SpoolDir, path)
 		sent++
 	}
-	return sent
+	return sent, acked
+}
+
+// buildAgentHealth 汇总 Agent 自身采集能力健康状态（随心跳上报）：
+// 不只报告发现了多少异常，还要报告是否仍有能力发现异常。
+func buildAgentHealth(now time.Time, opt Options, tailer *behavior.AuditTailer, pump *auditPump, procRes behavior.ProcScanResult, rm *ResourceManager) *model.AgentHealth {
+	ah := &model.AgentHealth{
+		LastProcSnapshotAt:       procRes.LastSnapshotAt,
+		LastProcSnapshotComplete: procRes.SnapshotComplete,
+		LastMapsCheckAt:          procRes.LastMapsCheck,
+		LastFDCheckAt:            procRes.LastFDCheck,
+	}
+	if tailer != nil {
+		ah.AuditCursorOffset = tailer.CommittedOffset()
+	}
+	if pump != nil {
+		ah.AuditLastReadAt = pump.LastReadAt()
+		rel := pump.ReliabilityStats()
+		ah.WALPending = rel.WALPending
+		ah.WALOldestWaitSec = rel.WALOldestWaitSec
+		ah.WALQuarantined = rel.WALQuarantined
+		if rel.WALIndexFailed > 0 {
+			ah.WALIndexError = "WAL 索引初始化失败 " + itoa64(rel.WALIndexFailed) + " 次"
+		}
+		if pump.wal != nil {
+			ah.WALLastWriteAt = pump.wal.LastWriteAt()
+		}
+	}
+	st := spoolSnapshot(opt.SpoolDir)
+	ah.SpoolPending = st.Pending
+	ah.SpoolHighPending = st.HighPending
+	ah.SpoolBytes = st.Bytes
+	ah.SpoolHighBytes = st.HighBytes
+	ah.SpoolHighDropped = st.HighDropped
+	if rm != nil {
+		if since := rm.DegradedSince(); !since.IsZero() {
+			ah.DegradedSince = since
+			if d := now.Sub(since); d > 0 {
+				ah.DegradedDurationSec = int64(d / time.Second)
+			}
+		}
+	}
+	return ah
 }
 
 func highEventIDs(events []model.BehaviorEvent) []string {

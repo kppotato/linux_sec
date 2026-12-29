@@ -336,7 +336,16 @@ function hostCard(h){
       ${h.collect_degraded?`<span class="badge danger">监测降级</span>`:""}
       ${(()=>{const cs=h.collect_status; if(!cs||!cs.health||cs.health==="healthy") return "";
         const labels={partial:"部分采集",degraded:"监测降级",overloaded:"资源过载",unavailable:"采集不可用"};
-        return `<span class="badge ${cs.health==="partial"?"warnb":"danger"}" title="${esc((cs.health_reasons||[]).join("；"))}">${labels[cs.health]||esc(cs.health)}</span>`;})()}
+        const confLabels={complete:"完整采集",partial:"部分采集",budget_skipped:"预算跳过",source_unavailable:"数据源不可用",persist_failed:"事件持久化失败"};
+        const tip=[confLabels[cs.confidence]?`检测可信度：${confLabels[cs.confidence]}`:"",...(cs.health_reasons||[])].filter(Boolean).join("；");
+        return `<span class="badge ${cs.health==="partial"?"warnb":"danger"}" title="${esc(tip)}">${labels[cs.health]||esc(cs.health)}</span>`;})()}
+      ${(()=>{const ah=h.collect_status?.agent_health; if(!ah) return "";
+        const parts=[];
+        if(ah.wal_index_error) parts.push(ah.wal_index_error);
+        if(ah.spool_high_dropped_total>0) parts.push(`高危 spool 持久化失败 ${ah.spool_high_dropped_total} 条`);
+        if(ah.wal_quarantined_total>0) parts.push(`WAL 隔离文件 ${ah.wal_quarantined_total} 个`);
+        if(!parts.length) return "";
+        return `<span class="badge danger" title="${esc(parts.join("；"))}">采集能力异常</span>`;})()}
       ${h.active_incidents?`<span class="badge warnb">入侵节点 ${h.active_incidents}</span>`:""}
       ${h.active_anomalies?`<span class="badge warnb">活动异常 ${h.active_anomalies}</span>`:""}
       ${(()=>{const p=h.collect_status?.perf; if(!p) return ""; const mode=p.mode==="normal"?"正常":p.mode==="pressure"?"资源压力":"严重压力";
@@ -388,6 +397,26 @@ function renderDetail(){
   $("dHost").textContent = h.hostname || h.id || "-";
   $("dSub").textContent = `${h.id||""} · ${h.online?"在线":"离线"} · 最后心跳 ${fmtTime(h.last_seen)} · 评分 ${h.score||0} ${h.grade||""}`;
   const roles = (sys.roles||[]).map(r=>`<span class="badge ${r.startsWith('database:')?'role-db':''}">${esc(roleText(r))}</span>`).join(" ") || "-";
+  const cs = h.collect_status || {};
+  const ah = cs.agent_health || null;
+  const confLabels = {complete:"完整采集",partial:"部分采集",budget_skipped:"预算跳过",source_unavailable:"数据源不可用",persist_failed:"事件持久化失败"};
+  const confBadge = cs.confidence ? `<span class="badge ${cs.confidence==="complete"?"":"warnb"}">${esc(confLabels[cs.confidence]||cs.confidence)}</span>` : "";
+  const agentPanel = ah ? `<div class="panel">
+    <h3>采集能力健康 ${confBadge}</h3>
+    <div class="info-grid">
+      <div><div class="k">Audit 最后读取</div><div class="v">${ah.audit_last_read_at?ago(ah.audit_last_read_at):"-"}</div></div>
+      <div><div class="k">Audit 游标偏移</div><div class="v">${ah.audit_cursor_offset||0}</div></div>
+      <div><div class="k">WAL 最后可靠落盘</div><div class="v">${ah.wal_last_write_at?ago(ah.wal_last_write_at):"-"}</div></div>
+      <div><div class="k">WAL 积压 / 最老等待</div><div class="v">${ah.wal_pending||0} 条 / ${ah.wal_oldest_wait_sec||0}s</div></div>
+      <div><div class="k">WAL 隔离 / 索引</div><div class="v">${ah.wal_quarantined_total||0} 个${ah.wal_index_error?" · "+esc(ah.wal_index_error):""}</div></div>
+      <div><div class="k">Spool 积压（高危）</div><div class="v">${ah.spool_pending||0}（${ah.spool_high_pending||0}） / ${Math.round((ah.spool_bytes||0)/1024)}KB</div></div>
+      <div><div class="k">Spool 高危持久化失败</div><div class="v">${ah.spool_high_dropped_total||0}</div></div>
+      <div><div class="k">最近进程快照</div><div class="v">${ah.last_proc_snapshot_at?ago(ah.last_proc_snapshot_at):"-"}${ah.last_proc_snapshot_at&&!ah.last_proc_snapshot_complete?"（不完整）":""}</div></div>
+      <div><div class="k">最近 maps / FD 深检</div><div class="v">${ah.last_maps_check_at?ago(ah.last_maps_check_at):"-"} / ${ah.last_fd_check_at?ago(ah.last_fd_check_at):"-"}</div></div>
+      <div><div class="k">资源降级持续</div><div class="v">${ah.degraded_duration_sec?ah.degraded_duration_sec+"s":"无"}</div></div>
+    </div>
+    ${(cs.health_reasons||[]).length?`<div class="reasons" style="margin-top:10px">${cs.health_reasons.map(esc).join("；")}</div>`:""}
+  </div>` : "";
   const profile = `<div class="panel">
     <h3>主机画像 ${h.compromised?`<span class="badge danger">疑似被控制</span>`:""}</h3>
     <div class="info-grid">
@@ -408,7 +437,7 @@ function renderDetail(){
   const resolved = recs.filter(r=>r.status!=="active");
   const activeHtml = active.map(r=>anomalyCard(r, false)).join("") || `<div class="empty">该主机当前没有活动异常</div>`;
   const resolvedHtml = resolved.length ? `<details class="fold" ${active.length?"":"open"}><summary>已恢复异常（${resolved.length} 条）</summary><div style="margin-top:8px">${resolved.map(r=>anomalyCard(r, false)).join("")}</div></details>` : "";
-  $("dBody").innerHTML = profile + `<div class="panel"><h3>活动异常 <span class="hint">${active.length} 条</span></h3>${activeHtml}${resolvedHtml}</div>`;
+  $("dBody").innerHTML = profile + agentPanel + `<div class="panel"><h3>活动异常 <span class="hint">${active.length} 条</span></h3>${activeHtml}${resolvedHtml}</div>`;
 }
 
 $("refreshBtn").addEventListener("click", refresh);
