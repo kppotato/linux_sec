@@ -97,3 +97,19 @@ func BenchmarkProcStateWatcherPaused(b *testing.B) {
 		_ = w.ObserveWithBudget(root, "h", time.Now(), nil, false)
 	}
 }
+
+// 并发 worker 池基准：64 个服务进程单轮深检，对比串行与 4 worker 的耗时与分配。
+func benchProcStateWorkers(b *testing.B, workers int) {
+	root := makeBenchProcRoot(b, 64, false)
+	opt := DefaultProcStateOptions()
+	opt.MaxProcs = 64
+	opt.MaxWorkers = workers
+	w := NewProcStateWatcherWithOptions(opt)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = w.ObserveWithBudget(root, "h", time.Now(), nil, true)
+	}
+}
+
+func BenchmarkProcStateWorkerPool1(b *testing.B) { benchProcStateWorkers(b, 1) }
+func BenchmarkProcStateWorkerPool4(b *testing.B) { benchProcStateWorkers(b, 4) }

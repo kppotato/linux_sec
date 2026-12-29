@@ -36,6 +36,7 @@ const (
 	procStateStatMaxBytes     = 4 << 10
 	procStateCommMaxBytes     = 256
 	procStateFreshPriorityDiv = 4 // 每轮最多 1/4 名额优先给新启动/未深检服务进程
+	procStateMaxWorkers       = 8 // 并发深检 worker 硬上限，避免配置过大导致瞬时 goroutine 过多
 )
 
 // ProcStateOptions 服务进程深度检查的可配置上限。
@@ -51,6 +52,9 @@ type ProcStateOptions struct {
 	MapsInterval time.Duration
 	// FDInterval FD/fdinfo 深度检查的独立周期；<=0 表示每轮深检都读取 fd（默认，兼容旧行为）。
 	FDInterval time.Duration
+	// MaxWorkers 并发深检 worker 数（1~procStateMaxWorkers）；<=0 或 1 表示串行执行（默认，兼容旧行为）。
+	// Agent 会按资源模式（normal/pressure/critical）动态设置：压力下降低并发，critical 暂停深检。
+	MaxWorkers int
 }
 
 // DefaultProcStateOptions 返回默认上限。
@@ -84,6 +88,12 @@ func (o ProcStateOptions) normalized() ProcStateOptions {
 	}
 	if o.LightMaxProcs <= 0 {
 		o.LightMaxProcs = d.LightMaxProcs
+	}
+	if o.MaxWorkers <= 0 {
+		o.MaxWorkers = 1
+	}
+	if o.MaxWorkers > procStateMaxWorkers {
+		o.MaxWorkers = procStateMaxWorkers
 	}
 	return o
 }
@@ -124,6 +134,8 @@ type ProcScanResult struct {
 	FDScanned    int
 	MapsDeferred int
 	FDDeferred   int
+	// Workers 本轮实际使用的并发深检 worker 数（0 表示没有服务进程需要深检）。
+	Workers int
 }
 
 // ProcStateWatcher 维护服务进程自身状态快照，diff 产生行为事件。
@@ -278,6 +290,19 @@ func (w *ProcStateWatcher) SetMaxProcs(n int) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.opt.MaxProcs = n
+}
+
+// SetMaxWorkers 按当前资源模式动态调整并发深检 worker 数（1 表示串行）。
+func (w *ProcStateWatcher) SetMaxWorkers(n int) {
+	if w == nil || n <= 0 {
+		return
+	}
+	if n > procStateMaxWorkers {
+		n = procStateMaxWorkers
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.opt.MaxWorkers = n
 }
 
 // ScanResult 返回最近一轮深度扫描的完整性与覆盖信息。
@@ -531,69 +556,234 @@ func collectProcStates(root *fsutil.Root, now time.Time, budget *ScanBudget, cur
 	sort.Slice(services, func(i, j int) bool { return services[i].pid < services[j].pid })
 
 	// 阶段二：轮转起点 + 新进程优先 + 独立深度预算，保证高 PID 与历史服务进程最终都能被检查。
+	// 使用有界 worker 池并发执行单进程深检：worker 数受 MaxWorkers（<=procStateMaxWorkers）约束，
+	// 每进程仍使用独立预算（共享总截止时间 + 单进程耗时上限），总预算与 MaxProcs 名额在锁内按串行语义领取，
+	// 保证并发不会突破资源上限、不会多扫，也不会因并发改变调度公平性与基线清理条件。
 	ordered := scheduleCandidates(services, cursor, opt.MaxProcs, lastChecked)
-	checked := 0
-	for i, c := range ordered {
-		if !budget.Allow() || len(res.States) >= opt.MaxProcs {
-			res.DeepScanComplete = false
-			res.Truncated = true
-			res.Skipped += len(ordered) - i
-			break
+	workers := opt.MaxWorkers
+	if workers < 1 {
+		workers = 1
+	}
+	if workers > len(ordered) {
+		workers = len(ordered)
+	}
+	if workers > opt.MaxProcs {
+		workers = opt.MaxProcs
+	}
+	pool := newProcScanPool(ordered, now, budget, opt, lastMaps, lastFD, workers)
+	if workers > 1 {
+		var wg sync.WaitGroup
+		for i := 1; i < workers; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				pool.work(root)
+			}()
+		}
+		// 调用方线程也作为 worker 参与，MaxWorkers=1 时不创建任何额外 goroutine。
+		pool.work(root)
+		wg.Wait()
+	} else {
+		pool.work(root)
+	}
+	pool.fillResult(&res)
+	res.Workers = workers
+	res.Scanned = pool.scanned
+	res.Complete = res.SnapshotComplete && res.DeepScanComplete
+	return res
+}
+
+// procScanPool 单轮服务进程深检的有界 worker 池。
+// 仅在一轮扫描期间存在，扫描结束即退出，不产生常驻 goroutine。
+type procScanPool struct {
+	mu           sync.Mutex
+	cond         *sync.Cond
+	ordered      []procCandidate
+	next         int
+	inFlight     int
+	scanned      int
+	attempted    int
+	timedOut     int
+	failed       int
+	skipped      int
+	truncated    bool
+	deepComplete bool
+	partial      bool
+	budgetDone   bool
+	limitMarked  bool
+	maxProcs     int
+	workers      int
+	budget       *ScanBudget
+	deadline     time.Time
+	perProcMax   time.Duration
+	now          time.Time
+	opt          ProcStateOptions
+	lastMaps     map[string]time.Time
+	lastFD       map[string]time.Time
+	states       map[string]*model.ProcState
+	mapsChecked  map[string]bool
+	fdChecked    map[string]bool
+	failReasons  map[string]string
+	mapsScanned  int
+	fdScanned    int
+	mapsDeferred int
+	fdDeferred   int
+}
+
+func newProcScanPool(ordered []procCandidate, now time.Time, budget *ScanBudget, opt ProcStateOptions, lastMaps, lastFD map[string]time.Time, workers int) *procScanPool {
+	p := &procScanPool{
+		ordered:      ordered,
+		deepComplete: true,
+		maxProcs:     opt.MaxProcs,
+		workers:      workers,
+		budget:       budget,
+		deadline:     budget.Deadline(),
+		perProcMax:   opt.PerProcMax,
+		now:          now,
+		opt:          opt,
+		lastMaps:     lastMaps,
+		lastFD:       lastFD,
+		states:       map[string]*model.ProcState{},
+		mapsChecked:  map[string]bool{},
+		fdChecked:    map[string]bool{},
+		failReasons:  map[string]string{},
+	}
+	p.cond = sync.NewCond(&p.mu)
+	return p
+}
+
+// nextTask 按串行语义领取下一个候选：预算、MaxProcs 名额均在锁内判定；
+// 名额被在途任务临时占满时等待任务完成（失败任务会释放名额，继续补位）。
+func (p *procScanPool) nextTask() (procCandidate, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for {
+		if p.budgetDone || p.next >= len(p.ordered) {
+			return procCandidate{}, false
+		}
+		if p.scanned >= p.maxProcs {
+			if !p.limitMarked {
+				p.limitMarked = true
+				p.truncated = true
+				p.deepComplete = false
+				p.skipped += len(p.ordered) - p.next
+			}
+			return procCandidate{}, false
+		}
+		if p.scanned+p.inFlight >= p.maxProcs {
+			p.cond.Wait()
+			continue
+		}
+		if !p.budget.Allow() {
+			p.budgetDone = true
+			p.truncated = true
+			p.deepComplete = false
+			p.skipped += len(p.ordered) - p.next
+			return procCandidate{}, false
+		}
+		c := p.ordered[p.next]
+		p.next++
+		p.inFlight++
+		p.attempted++
+		return c, true
+	}
+}
+
+func (p *procScanPool) work(root *fsutil.Root) {
+	for {
+		c, ok := p.nextTask()
+		if !ok {
+			return
 		}
 		// 单进程独立最大耗时，避免一个异常慢的 procfs 读取耗尽整轮预算；
 		// 无总预算（离线/测试）时不额外施加单进程截止时间。
 		var perProc *ScanBudget
-		if dl := budget.Deadline(); !dl.IsZero() {
-			perProc = NewScanBudgetWithDeadline(earlier(dl, time.Now().Add(opt.PerProcMax)), 0)
+		if !p.deadline.IsZero() {
+			perProc = NewScanBudgetWithDeadline(earlier(p.deadline, time.Now().Add(p.perProcMax)), 0)
 		}
 		// maps 与 FD/fdinfo 各自独立周期：未到期时只做轻量身份/status 检查并沿用旧基线，
 		// 不读取对应 procfs 文件、不产生“消失”误判，也不计入不完整/失败。
-		checkMaps := procPartDue(lastMaps, c.key, now, opt.MapsInterval)
-		checkFD := procPartDue(lastFD, c.key, now, opt.FDInterval)
-		if !checkMaps {
-			res.MapsDeferred++
-		}
-		if !checkFD {
-			res.FDDeferred++
-		}
-		res.Attempted++
-		cr := collectProcState(root, c.pid, c.comm, c.start, now, perProc, opt, checkMaps, checkFD)
-		if cr.TimedOut {
-			res.TimedOut++
-			res.DeepScanComplete = false
-			res.Truncated = true
-			res.FailReasons[c.key] = "单进程深度检查超时"
-		}
-		if !cr.OK {
-			if cr.FailReason != "" {
-				res.Failed++
-				res.Partial = true
-				res.DeepScanComplete = false
-				res.FailReasons[c.key] = cr.FailReason
-			}
-			continue
-		}
-		st := cr.State
-		key := st.Proc.Key()
-		res.States[key] = st
-		if checkMaps && cr.MapsChecked {
-			res.MapsChecked[key] = true
-			res.MapsScanned++
-		}
-		if checkFD && cr.FDChecked {
-			res.FDChecked[key] = true
-			res.FDScanned++
-		}
-		if st.MapsIncomplete || st.FDIncomplete {
-			res.Partial = true
-			res.DeepScanComplete = false
-			res.FailReasons[c.key] = "maps/FD 快照超限，部分数据不完整（已保留旧基线）"
-		}
-		checked++
+		checkMaps := procPartDue(p.lastMaps, c.key, p.now, p.opt.MapsInterval)
+		checkFD := procPartDue(p.lastFD, c.key, p.now, p.opt.FDInterval)
+		cr := runProcCollect(root, c, p.now, perProc, p.opt, checkMaps, checkFD)
+		p.mu.Lock()
+		p.inFlight--
+		p.mergeLocked(c, checkMaps, checkFD, cr)
+		p.cond.Broadcast()
+		p.mu.Unlock()
 	}
-	res.Scanned = checked
-	res.Complete = res.SnapshotComplete && res.DeepScanComplete
-	return res
+}
+
+// runProcCollect 执行单进程深检并隔离 panic，避免异常数据导致整个 Agent 退出。
+func runProcCollect(root *fsutil.Root, c procCandidate, now time.Time, budget *ScanBudget, opt ProcStateOptions, checkMaps, checkFD bool) (cr procCollectResult) {
+	defer func() {
+		if r := recover(); r != nil {
+			cr = procCollectResult{FailReason: fmt.Sprintf("深度检查异常: %v", r)}
+		}
+	}()
+	return collectProcState(root, c.pid, c.comm, c.start, now, budget, opt, checkMaps, checkFD)
+}
+
+func (p *procScanPool) mergeLocked(c procCandidate, checkMaps, checkFD bool, cr procCollectResult) {
+	if !checkMaps {
+		p.mapsDeferred++
+	}
+	if !checkFD {
+		p.fdDeferred++
+	}
+	if cr.TimedOut {
+		p.timedOut++
+		p.deepComplete = false
+		p.truncated = true
+		p.failReasons[c.key] = "单进程深度检查超时"
+		return
+	}
+	if !cr.OK {
+		if cr.FailReason != "" {
+			p.failed++
+			p.partial = true
+			p.deepComplete = false
+			p.failReasons[c.key] = cr.FailReason
+		}
+		return
+	}
+	st := cr.State
+	key := st.Proc.Key()
+	p.states[key] = st
+	if checkMaps && cr.MapsChecked {
+		p.mapsChecked[key] = true
+		p.mapsScanned++
+	}
+	if checkFD && cr.FDChecked {
+		p.fdChecked[key] = true
+		p.fdScanned++
+	}
+	if st.MapsIncomplete || st.FDIncomplete {
+		p.partial = true
+		p.deepComplete = false
+		p.failReasons[c.key] = "maps/FD 快照超限，部分数据不完整（已保留旧基线）"
+	}
+	p.scanned++
+}
+
+func (p *procScanPool) fillResult(res *ProcScanResult) {
+	res.States = p.states
+	res.MapsChecked = p.mapsChecked
+	res.FDChecked = p.fdChecked
+	res.Attempted = p.attempted
+	res.TimedOut = p.timedOut
+	res.Failed += p.failed
+	res.Skipped += p.skipped
+	res.Truncated = res.Truncated || p.truncated
+	res.Partial = res.Partial || p.partial
+	res.DeepScanComplete = res.DeepScanComplete && p.deepComplete
+	res.MapsScanned = p.mapsScanned
+	res.FDScanned = p.fdScanned
+	res.MapsDeferred = p.mapsDeferred
+	res.FDDeferred = p.fdDeferred
+	for k, v := range p.failReasons {
+		res.FailReasons[k] = v
+	}
 }
 
 type procCandidate struct {

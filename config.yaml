@@ -66,6 +66,8 @@ max_memory_percent: 2
 max_proc_state_procs: 64
 max_proc_maps_bytes: 1048576
 max_proc_fds: 512
+# 并发深检 worker 上限（1~8，默认 2；pressure 自动减半，critical 暂停深检）
+max_workers: 2
 # audit 跨批次组装缓存与单轮读取上限
 audit_max_pending: 256
 audit_max_emitted: 4096

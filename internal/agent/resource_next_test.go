@@ -72,3 +72,30 @@ func TestResourceThreeStateDeepProcs(t *testing.T) {
 		t.Fatalf("critical 模式仍应保留轻量扫描预算")
 	}
 }
+
+func TestResourceMaxWorkersByMode(t *testing.T) {
+	var nilRM *ResourceManager
+	if nilRM.MaxWorkers() != 1 {
+		t.Fatalf("nil ResourceManager 应返回 1 个 worker")
+	}
+	limits := DefaultResourceLimits()
+	limits.MaxWorkers = 4
+	rm := NewResourceManager(nil, limits, true)
+	if got := rm.MaxWorkers(); got != 4 {
+		t.Fatalf("normal 模式应使用配置并发 4，实际 %d", got)
+	}
+	rm.mode = ModePressure
+	if got := rm.MaxWorkers(); got != 2 {
+		t.Fatalf("pressure 模式应减半为 2，实际 %d", got)
+	}
+	rm.mode = ModeCritical
+	if got := rm.MaxWorkers(); got != 2 {
+		t.Fatalf("critical 模式减半至少保留 1（4/2=2），实际 %d", got)
+	}
+	limits.MaxWorkers = 1
+	rm2 := NewResourceManager(nil, limits, true)
+	rm2.mode = ModePressure
+	if got := rm2.MaxWorkers(); got != 1 {
+		t.Fatalf("pressure 模式下至少保留 1 个 worker，实际 %d", got)
+	}
+}

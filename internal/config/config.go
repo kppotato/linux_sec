@@ -66,6 +66,8 @@ type PerformanceConfig struct {
 	MaxProcStateProcs int   `yaml:"max_proc_state_procs"`
 	MaxProcMapsBytes  int64 `yaml:"max_proc_maps_bytes"`
 	MaxProcFDs        int   `yaml:"max_proc_fds"`
+	// MaxWorkers 并发深检 worker 上限（1~8，默认 2；压力模式下自动减半，critical 暂停深检）。
+	MaxWorkers int `yaml:"max_workers"`
 	// Audit 跨批组装与读取上限。
 	AuditMaxPending      int   `yaml:"audit_max_pending"`
 	AuditMaxEmitted      int   `yaml:"audit_max_emitted"`
@@ -127,6 +129,7 @@ func Default() *Config {
 			MaxProcStateProcs:    64,
 			MaxProcMapsBytes:     1 << 20,
 			MaxProcFDs:           512,
+			MaxWorkers:           2,
 			AuditMaxPending:      256,
 			AuditMaxEmitted:      4096,
 			AuditPendingTTL:      30,
@@ -313,6 +316,10 @@ func Load(path string) (*Config, error) {
 		case "max_proc_fds":
 			if n, err := strconv.Atoi(v); err == nil && n > 0 {
 				cfg.Performance.MaxProcFDs = n
+			}
+		case "max_workers":
+			if n, err := strconv.Atoi(v); err == nil && n > 0 {
+				cfg.Performance.MaxWorkers = n
 			}
 		case "audit_max_pending":
 			if n, err := strconv.Atoi(v); err == nil && n > 0 {

@@ -243,6 +243,7 @@ type ProcCoverage struct {
 	FDScanned        int      `json:"fd_scanned,omitempty"`    // 本轮实际读取 fd/fdinfo 的服务进程数
 	MapsDeferred     int      `json:"maps_deferred,omitempty"` // 本轮未到 maps 独立周期而延后的服务进程数
 	FDDeferred       int      `json:"fd_deferred,omitempty"`   // 本轮未到 FD 独立周期而延后的服务进程数
+	Workers          int      `json:"workers,omitempty"`       // 本轮实际使用的并发深检 worker 数
 	MaxUncheckedSec  int64    `json:"max_unchecked_sec,omitempty"`
 	Scope            string   `json:"scope"`
 	FailReasons      []string `json:"fail_reasons,omitempty"`

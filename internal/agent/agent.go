@@ -213,6 +213,9 @@ func Execute(args []string) int {
 			limits.PressureDeepProcs = 1
 		}
 	}
+	if scanCfg.Performance.MaxWorkers > 0 {
+		limits.MaxWorkers = scanCfg.Performance.MaxWorkers
+	}
 	rm := NewResourceManager(root, limits, opt.Performance)
 	if opt.Performance {
 		fmt.Printf("[agent] 性能保护: 开启（扫描预算 %s，RSS 压力 %dMB / 严重 %dMB，内存上限 %dMB / %.1f%%）\n",
@@ -248,6 +251,8 @@ func Execute(args []string) int {
 	// maps 与 FD/fdinfo 各自独立周期（<=0 表示每轮深检都读取，兼容旧行为）。
 	procOpt.MapsInterval = opt.MapsInterval
 	procOpt.FDInterval = opt.FDInterval
+	// 并发深检 worker 上限（资源模式变化时每轮由 rm.MaxWorkers() 动态调整）。
+	procOpt.MaxWorkers = limits.MaxWorkers
 
 	// 进程树实时监控：周期快照 + 差分 + 父子链规则，事件仅在命中异常时随下次上报发送。
 	var eng *behavior.Engine
@@ -346,6 +351,7 @@ func Execute(args []string) int {
 		if opt.ProcState && root.IsLive() && now.Sub(lastProcStateAt) >= procStateInterval {
 			lastProcStateAt = now
 			procWatcher.SetMaxProcs(rm.DeepMaxProcs())
+			procWatcher.SetMaxWorkers(rm.MaxWorkers())
 			rep.Events = append(rep.Events, procWatcher.ObserveWithBudget(
 				root, agentID, now, rm.ScanBudget(), rm.AllowDeepScan())...)
 		}
@@ -379,6 +385,7 @@ func Execute(args []string) int {
 			FDScanned:        procRes.FDScanned,
 			MapsDeferred:     procRes.MapsDeferred,
 			FDDeferred:       procRes.FDDeferred,
+			Workers:          procRes.Workers,
 			MaxUncheckedSec:  int64(procRes.MaxUnchecked / time.Second),
 			Scope:            "服务进程 maps/fd/fdinfo 深度检查覆盖率（不代表整体安全覆盖率）",
 		}

@@ -95,7 +95,7 @@ Linux 主机安全巡检平台：**Agent（虚机 / 容器 / 数据库服务器�
 - **统一 ResourceManager**（`internal/agent/resource.go`）：周期性采集 Agent 自身 CPU（`/proc/self/stat`）、RSS（`/proc/self/status`）、Goroutine 数、队列长度/丢弃数、扫描耗时、内核 `audit_backlog` / `audit_lost`，按 `normal / pressure / critical` 三态管理；进入降级需连续 3 次超限、恢复需连续 6 次正常（滞回，且 `critical → pressure → normal` 逐级恢复）。
 - **按需深检**：`maps/fd/fdinfo` 只在 `NORMAL/PRESSURE` 下按预算执行，`CRITICAL` 暂停并保留已有基线（恢复后不会误报为新增映射）；`--proc-state-interval` 可独立降低深检频率，`--maps-interval` / `--fd-interval` 可分别控制 maps 与 FD/fdinfo 的检查周期（未到期部分沿用旧基线、不读取、不误判消失）。
 - **有界扫描预算**（`internal/behavior/budget.go`）：`/proc` 快照与容器归属解析受时间 + 条目双上限约束；同 cgroup 进程的 `ContainerRef` 按 cgroup 内容缓存，避免逐进程重复读 `root/etc/hostname`；巡检目录遍历 `WalkOptions.MaxEntries` 默认 20000。
-- **服务进程自身状态两阶段深检**（`internal/behavior/procstate.go`）：阶段一只读 `comm/stat` 轻量筛选服务角色，普通进程不消耗深检预算；阶段二仅对服务角色做 `maps/fd/fdinfo/status` 深检，使用 `budget.Deadline()` 逐阶段检查截止时间、单进程最多 100ms、maps 上限 1MB、FD 上限 512、单轮最多深检 64 个服务进程；调度按「新启动高危服务 → 历史高危服务插队 → 新启动普通服务 → 长期未检查服务」分层并受名额与总预算约束，轮转起点持续推进，避免高 PID 服务进程长期饿死。Go 普通文件读取无法强制中断，因此以“分阶段截止时间 + 读取大小/条目上限”控制实际耗时，并记录 `TimedOut` 与 `Truncated`。**只有 `Complete=true` 的完整扫描才清理历史基线**；被预算/数量截断时保留未检查进程的旧基线，避免误判退出后下轮重新“首次观察”造成重复告警。
+- **服务进程自身状态两阶段深检**（`internal/behavior/procstate.go`）：阶段一只读 `comm/stat` 轻量筛选服务角色，普通进程不消耗深检预算；阶段二仅对服务角色做 `maps/fd/fdinfo/status` 深检，使用 `budget.Deadline()` 逐阶段检查截止时间、单进程最多 100ms、maps 上限 1MB、FD 上限 512、单轮最多深检 64 个服务进程；单进程深检由有界 worker 池并发执行（默认 2 个 worker，可配置 `max_workers`，上限 8；压力模式自动减半，critical 暂停深检），预算与 `MaxProcs` 名额在锁内按串行语义领取，并发不突破资源上限。调度按「新启动高危服务 → 历史高危服务插队 → 新启动普通服务 → 长期未检查服务」分层并受名额与总预算约束，轮转起点持续推进，避免高 PID 服务进程长期饿死。Go 普通文件读取无法强制中断，因此以“分阶段截止时间 + 读取大小/条目上限”控制实际耗时，并记录 `TimedOut` 与 `Truncated`。**只有 `Complete=true` 的完整扫描才清理历史基线**；被预算/数量截断时保留未检查进程的旧基线，避免误判退出后下轮重新“首次观察”造成重复告警。
 - **本地 spool 磁盘容量保护**（`internal/agent/spool.go`）：总容量 100MB、单文件 256KB、普通事件保留 7 天；容量不足时“普通优先、最旧优先”淘汰，高危事件（`incident-*` 与 Critical/High 异常）优先保留，仍不足时记录 `spool_dropped_total` 并在 `collect_status.perf` / `health_reasons` 中显式上报，绝不静默占满业务磁盘。
 - **优先级有界队列**（`internal/agent/auditpump.go`）：Critical/High 队列 4096、普通队列 2048；队列接近 90% 时暂停消费且不提交 audit 游标；溢出优先淘汰普通事件，记录 `event_queue_dropped_total`，与内核 `audit_lost_total` 严格区分。
 - **可观察性**：心跳 `collect_status.perf` 上报全部指标与降级原因，Web 主机卡片显示 `Agent 正常/资源压力/严重压力 · RSS · CPU`；`--perf=false` 或 `performance_enabled: false` 可关闭自适应降级（仅保留静态上限）。
@@ -122,7 +122,7 @@ Linux 主机安全巡检平台：**Agent（虚机 / 容器 / 数据库服务器�
 - **audit 跨批组装可配置与统计**（`internal/behavior/audit.go`）：`pending ≤256`、`emitted ≤4096`、`TTL 30s`、单轮读取 1MB 均可通过 `config.yaml` 配置；启用 EOE 时等 EOE 到达才输出完整事件，轮转不清空 pending，超长行、缓存淘汰、超时不完整事件均计数并计入 `lost_events` / `health_reasons`，不静默丢弃。
 - **spool 可靠落盘与容量保护**（`internal/agent/spool.go`）：写入结构化元数据（`event_id`、`severity`、`event_type`、`created_at`、`payload_hash`、`delivery_status`），恢复时按真实等级而非文件名判断优先级；临时文件写入 → `fsync` → 原子 `rename` → 目录 `fsync`，启动清理遗留 `.tmp` 并校验 `payload_hash`。总容量 100MB、单文件 256KB、普通事件 7 天，高危优先保留；**磁盘耗尽时高危事件也可能无法保存，此时通过 `spool_dropped_total` 与 `health_reasons` 显式告警，不声称绝对不丢失**。
 - **业务影响监控与有效内存限制**（`internal/agent/resource.go`）：心跳新增用户态/系统态 CPU、procfs 读取字节/读取调用/readlink/maps/FD 遍历工作量、单轮最长耗时、扫描覆盖率与失败原因。`max_memory_mb` 与 `max_memory_percent` 同时配置时取更严格者，并考虑主机可用内存（不超过当前可用内存的 1/4）；`normal` 全量预算、`pressure` 缩小预算与深检进程数并优先检查新进程、`critical` 暂停非必要深检但保留轻量监控与高危事件采集/持久化，并明确上报 `overloaded`。
-- **新增配置**（`config.yaml`）：`max_memory_mb`、`max_memory_percent`、`max_proc_state_procs`、`max_proc_maps_bytes`、`max_proc_fds`、`audit_max_pending`、`audit_max_emitted`、`audit_pending_ttl_sec`、`audit_max_bytes_per_poll`、`spool_max_bytes`、`spool_max_file_bytes`、`spool_max_age_days`。
+- **新增配置**（`config.yaml`）：`max_memory_mb`、`max_memory_percent`、`max_proc_state_procs`、`max_proc_maps_bytes`、`max_proc_fds`、`max_workers`、`audit_max_pending`、`audit_max_emitted`、`audit_pending_ttl_sec`、`audit_max_bytes_per_poll`、`spool_max_bytes`、`spool_max_file_bytes`、`spool_max_age_days`。
 
 ### 第二轮任务书补齐（快照/深检分离、事件完整性、游标可靠性与批量持久化）
 
@@ -161,7 +161,15 @@ Linux 主机安全巡检平台：**Agent（虚机 / 容器 / 数据库服务器�
 - **不误判与可观测**：maps 或 FD 延后时保留原有 `MappedFiles/AnonExec/OpenWrite` 与周期记录，不会把旧映射/FD 当作“消失”或在下轮重复告警；进程退出且枚举完整时同步清理基线与周期记录。`ProcScanResult` 新增 `MapsScanned`/`FDScanned`/`MapsDeferred`/`FDDeferred`，并透出到心跳 `proc_scan` 覆盖率字段，便于确认延后属于正常调度而非采集失败。
 - **调用周期**：Agent 以 `min(--proc-state-interval, --maps-interval, --fd-interval)`（未配置项按 `--proc-state-interval` 或 `--interval`）调用监测器，确保更短的独立周期能及时执行；实际是否读取仍由每进程到期时间决定。
 
-> 尚未实现：真实 worker 池、eBPF 采集、真实 Linux 生产业务压测（MySQL/Redis/Java/Nginx 业务指标对比）。
+### 有界并发深检 worker 池
+
+- **真实并发**：`ProcStateOptions.MaxWorkers`（Agent 由 `max_workers` 配置，默认 2，硬上限 8）控制单轮服务进程深检的并发度；`MaxWorkers=1` 时完全串行、不创建额外 goroutine，调用方线程本身作为 worker 参与执行。worker 仅在一轮扫描期间存在，扫描结束即退出，无常驻 goroutine。
+- **不突破预算**：`ScanBudget.Allow()` 与 `MaxProcs` 名额在池锁内按串行语义领取（`inFlight` 预留名额），并发不会多扫、不会突破单轮时间/条目/进程数上限；每进程仍使用独立的“总截止时间 + 100ms 单进程上限”预算。失败任务释放名额后由其他候选补位，与串行覆盖语义一致。
+- **模式自适应**：`ResourceManager.MaxWorkers()` 在 `normal` 使用配置值、`pressure`/`critical` 自动减半并至少保留 1；Agent 每轮通过 `SetMaxWorkers` 下发，与 `SetMaxProcs`、`ScanBudget` 一起随三态降级收敛。
+- **并发安全与隔离**：procfs 读取仅使用无状态 `fsutil.Root` 与原子计数，容器归属解析为只读；单进程深检 panic 被 recover 转为失败原因，不会导致 Agent 退出。`ProcScanResult.Workers` 与心跳 `proc_scan.workers` 记录本轮实际并发度。
+- **等价性验证**：单测对比 `MaxWorkers=1` 与 `MaxWorkers=4` 在完整轮、紧预算轮、恢复轮下的事件集合与覆盖计数完全一致；20 次重复运行无抖动。合成基准（Windows/i5-6300U/64 服务进程）：串行 81.4ms/op vs 4 worker 55.1ms/op（约 1.48×，磁盘型负载提升有限），内存分配基本持平（约 4.63MB/op）。
+
+> 尚未实现：eBPF 采集、真实 Linux 生产业务压测（MySQL/Redis/Java/Nginx 业务指标对比）。
 
 ## 快速开始
 

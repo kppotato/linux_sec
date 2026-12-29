@@ -322,6 +322,28 @@ func (rm *ResourceManager) DeepMaxProcs() int {
 	return rm.limits.PressureDeepProcs
 }
 
+// MaxWorkers 返回当前模式允许的并发深检 worker 数（至少 1）。
+// NORMAL 使用配置上限（默认 2）；PRESSURE/CRITICAL 自动减半并至少保留 1，
+// 避免压力下并发扫描进一步抢占业务 CPU/IO。
+func (rm *ResourceManager) MaxWorkers() int {
+	if rm == nil {
+		return 1
+	}
+	rm.mu.Lock()
+	defer rm.mu.Unlock()
+	n := rm.limits.MaxWorkers
+	if n <= 0 {
+		n = 1
+	}
+	if rm.mode != ModeNormal {
+		n = n / 2
+		if n < 1 {
+			n = 1
+		}
+	}
+	return n
+}
+
 // effectiveRSSLimits 结合配置 RSS 阈值、max_memory_mb、max_memory_percent 与主机可用内存，
 // 返回更严格的压力/严重阈值及有效内存上限。调用方需持有 rm.mu。
 func (rm *ResourceManager) effectiveRSSLimits() (pressureRSS, criticalRSS, effectiveMax int64) {
