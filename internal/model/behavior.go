@@ -206,6 +206,12 @@ type PerfStatus struct {
 	WALBytes              int64         `json:"wal_bytes,omitempty"`
 	WALOldestWaitSec      int64         `json:"wal_oldest_wait_sec,omitempty"`
 	WALPersistFailed      int64         `json:"wal_persist_failed_total,omitempty"`
+	WALWriteFailed        int64         `json:"wal_write_failed_total,omitempty"`
+	WALReadFailed         int64         `json:"wal_read_failed_total,omitempty"`
+	WALCorrupted          int64         `json:"wal_corrupted_total,omitempty"`
+	WALRetry              int64         `json:"wal_retry_total,omitempty"`
+	WALCapacityPercent    float64       `json:"wal_capacity_percent,omitempty"`
+	WALNearFull           bool          `json:"wal_near_full,omitempty"`
 	HighEventEnqueued     int64         `json:"high_event_enqueued_total,omitempty"`
 	HighEventPersisted    int64         `json:"high_event_persisted_total,omitempty"`
 	HighEventReported     int64         `json:"high_event_reported_total,omitempty"`
@@ -229,6 +235,7 @@ type PerfStatus struct {
 	MonitorOverheadRatio      float64 `json:"monitor_overhead_ratio,omitempty"`       // Agent CPU 占整机 CPU 容量比例（agent_cpu_percent / (100*NumCPU)）
 	HostCPUPercent            float64 `json:"host_cpu_percent,omitempty"`             // 宿主机 CPU 使用率（不含 iowait）
 	HostIOWaitPercent         float64 `json:"host_iowait_percent,omitempty"`          // 宿主机 I/O 等待占比
+	HostMemAvailablePercent   float64 `json:"host_mem_available_percent,omitempty"`   // 宿主机可用内存占比（MemAvailable/MemTotal）
 	HostPressureCPUAvg10      float64 `json:"host_pressure_cpu_avg10,omitempty"`      // /proc/pressure/cpu some avg10
 	HostPressureIOAvg10       float64 `json:"host_pressure_io_avg10,omitempty"`       // /proc/pressure/io some avg10
 	CgroupCPUThrottledPercent float64 `json:"cgroup_cpu_throttled_percent,omitempty"` // cgroup CPU 限流时间占比

@@ -219,12 +219,13 @@ func Execute(args []string) int {
 	rm := NewResourceManager(root, limits, opt.Performance)
 	if opt.Performance {
 		effPressure, effCritical, effMax := rm.EffectiveRSSLimits()
-		fmt.Printf("[agent] 性能保护: 开启（扫描预算 %s，RSS 压力 %.0fMB / 严重 %.0fMB（配置 %dMB / %dMB），有效内存上限 %.0fMB（max_memory_mb=%d，max_memory_percent=%.1f%%），宿主机压力阈值 CPU %.0f%%/%.0f%% I/O等待 %.0f%%/%.0f%%）\n",
+		fmt.Printf("[agent] 性能保护: 开启（扫描预算 %s，RSS 压力 %.0fMB / 严重 %.0fMB（配置 %dMB / %dMB），有效内存上限 %.0fMB（max_memory_mb=%d，max_memory_percent=%.1f%%），宿主机压力阈值 CPU %.0f%%/%.0f%% I/O等待 %.0f%%/%.0f%% 可用内存 %.0f%%/%.0f%%）\n",
 			limits.NormalScanBudget, float64(effPressure)/(1<<20), float64(effCritical)/(1<<20),
 			scanCfg.Performance.PressureRSSMB, scanCfg.Performance.CriticalRSSMB,
 			float64(effMax)/(1<<20), limits.MaxMemoryMB, limits.MaxMemoryPercent,
 			limits.PressureHostCPUPercent, limits.CriticalHostCPUPercent,
-			limits.PressureHostIOWaitPercent, limits.CriticalHostIOWaitPercent)
+			limits.PressureHostIOWaitPercent, limits.CriticalHostIOWaitPercent,
+			limits.PressureHostMemAvailPercent, limits.CriticalHostMemAvailPercent)
 	}
 	// 本地 spool 参数可由配置覆盖。
 	if scanCfg.Performance.SpoolMaxBytes > 0 {
@@ -243,6 +244,16 @@ func Execute(args []string) int {
 		MaxBytesPerPoll: scanCfg.Performance.AuditMaxBytesPerPoll,
 	}.Normalized()
 	procOpt := buildProcStateOptions(scanCfg, opt, limits)
+	// 启动时打印进程深检相关配置的实际生效值，避免配置未生效却无从察觉。
+	partIvText := func(d time.Duration) string {
+		if d <= 0 {
+			return "跟随深检周期(" + effectiveProcStateInterval(opt).String() + ")"
+		}
+		return d.String()
+	}
+	fmt.Printf("[agent] 进程深检生效配置: max_proc_scan=%d max_proc_state_procs=%d max_workers=%d max_proc_scan_ms=%d proc_state_interval=%s maps_interval=%s fd_interval=%s\n",
+		procOpt.LightMaxProcs, procOpt.MaxProcs, limits.MaxWorkers, scanCfg.Performance.MaxProcScanMS,
+		effectiveProcStateInterval(opt), partIvText(opt.MapsInterval), partIvText(opt.FDInterval))
 
 	// 进程树实时监控：周期快照 + 差分 + 父子链规则，事件仅在命中异常时随下次上报发送。
 	var eng *behavior.Engine
@@ -395,6 +406,12 @@ func Execute(args []string) int {
 				WALBytes:         rel.WALBytes,
 				WALOldestWaitSec: rel.WALOldestWaitSec,
 				WALFailed:        rel.HighPersistFailed,
+				WALWriteFailed:   rel.WALWriteFailed,
+				WALReadFailed:    rel.WALReadFailed,
+				WALCorrupted:     rel.WALCorrupted,
+				WALRetry:         rel.WALRetry,
+				WALCapacityPct:   rel.WALCapacityPercent,
+				WALNearFull:      rel.WALNearFull,
 				HighEnqueued:     rel.HighEnqueued,
 				HighPersisted:    rel.HighPersisted,
 				HighReported:     rel.HighReported,

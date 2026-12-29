@@ -29,19 +29,25 @@ type retryHighEvent struct {
 
 // ReliabilityStats 高危/普通事件的可靠性统计。
 type ReliabilityStats struct {
-	HighEnqueued      int64 `json:"high_event_enqueued_total"`
-	HighPersisted     int64 `json:"high_event_persisted_total"`
-	HighReported      int64 `json:"high_event_reported_total"`
-	HighAcked         int64 `json:"high_event_acked_total"`
-	HighPersistFailed int64 `json:"high_event_persist_failed_total"`
-	HighLost          int64 `json:"high_event_lost_total"`
-	LowLost           int64 `json:"low_event_lost_total"`
-	QueueBacklog      int   `json:"event_queue_backlog"`
-	WALPending        int   `json:"wal_pending"`
-	WALMaxPending     int   `json:"wal_pending_max"`
-	WALBytes          int64 `json:"wal_bytes"`
-	WALOldestWaitSec  int64 `json:"wal_oldest_wait_sec"`
-	CursorSaveFailed  int64 `json:"audit_cursor_save_failed_total"`
+	HighEnqueued       int64   `json:"high_event_enqueued_total"`
+	HighPersisted      int64   `json:"high_event_persisted_total"`
+	HighReported       int64   `json:"high_event_reported_total"`
+	HighAcked          int64   `json:"high_event_acked_total"`
+	HighPersistFailed  int64   `json:"high_event_persist_failed_total"`
+	HighLost           int64   `json:"high_event_lost_total"`
+	LowLost            int64   `json:"low_event_lost_total"`
+	QueueBacklog       int     `json:"event_queue_backlog"`
+	WALPending         int     `json:"wal_pending"`
+	WALMaxPending      int     `json:"wal_pending_max"`
+	WALBytes           int64   `json:"wal_bytes"`
+	WALOldestWaitSec   int64   `json:"wal_oldest_wait_sec"`
+	WALWriteFailed     int64   `json:"wal_write_failed_total"`
+	WALReadFailed      int64   `json:"wal_read_failed_total"`
+	WALCorrupted       int64   `json:"wal_corrupted_total"`
+	WALRetry           int64   `json:"wal_retry_total"`
+	WALCapacityPercent float64 `json:"wal_capacity_percent"`
+	WALNearFull        bool    `json:"wal_near_full"`
+	CursorSaveFailed   int64   `json:"audit_cursor_save_failed_total"`
 }
 
 // auditPump 后台增量消费 auditd 日志：
@@ -142,6 +148,11 @@ func (p *auditPump) syncWALStatsLocked() {
 	p.reliability.WALMaxPending = b.MaxPending
 	p.reliability.WALBytes = b.Bytes
 	p.reliability.WALOldestWaitSec = int64(b.Oldest / time.Second)
+	p.reliability.WALWriteFailed = b.WriteFailed
+	p.reliability.WALReadFailed = b.ReadFailed
+	p.reliability.WALCorrupted = b.Corrupted
+	p.reliability.WALCapacityPercent = b.CapacityPercent
+	p.reliability.WALNearFull = b.NearFull
 }
 
 // nearFull 判断普通事件队列是否接近容量上限（90%）。
@@ -276,6 +287,7 @@ func (p *auditPump) retryPendingWAL() bool {
 	for i := range p.retryHigh {
 		evs[i] = p.retryHigh[i].ev
 	}
+	p.reliability.WALRetry += int64(len(evs))
 	persisted, err := p.wal.WriteBatch(evs)
 	for i := 0; i < persisted && i < len(evs); i++ {
 		p.reliability.HighPersisted++

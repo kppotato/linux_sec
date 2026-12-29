@@ -47,6 +47,9 @@ type ResourceLimits struct {
 	CriticalHostIOWaitPercent float64
 	PressureHostPSIAvg10      float64 // /proc/pressure/{cpu,io} some avg10
 	CriticalHostPSIAvg10      float64
+	// 宿主机可用内存占比阈值：MemAvailable/MemTotal <= 阈值时视为宿主机内存压力。
+	PressureHostMemAvailPercent float64
+	CriticalHostMemAvailPercent float64
 	// EnterStreak 连续多少次采样超限才进入降级；RecoverStreak 连续多少次正常才恢复（滞回）。
 	EnterStreak   int
 	RecoverStreak int
@@ -56,25 +59,27 @@ type ResourceLimits struct {
 // 初始工程目标为常驻内存 30~50MB、正常 CPU <1% 单核；压力阈值留出余量，避免短时抖动误降级。
 func DefaultResourceLimits() ResourceLimits {
 	return ResourceLimits{
-		PressureRSSBytes:          120 << 20,
-		CriticalRSSBytes:          200 << 20,
-		PressureCPUPercent:        5,
-		CriticalCPUPercent:        12,
-		MaxWorkers:                2,
-		NormalScanBudget:          150 * time.Millisecond,
-		PressureScanBudget:        40 * time.Millisecond,
-		MaxMemoryMB:               128,
-		MaxMemoryPercent:          2,
-		NormalDeepProcs:           64,
-		PressureDeepProcs:         16,
-		PressureHostCPUPercent:    85,
-		CriticalHostCPUPercent:    95,
-		PressureHostIOWaitPercent: 20,
-		CriticalHostIOWaitPercent: 40,
-		PressureHostPSIAvg10:      30,
-		CriticalHostPSIAvg10:      60,
-		EnterStreak:               3,
-		RecoverStreak:             6,
+		PressureRSSBytes:            120 << 20,
+		CriticalRSSBytes:            200 << 20,
+		PressureCPUPercent:          5,
+		CriticalCPUPercent:          12,
+		MaxWorkers:                  2,
+		NormalScanBudget:            150 * time.Millisecond,
+		PressureScanBudget:          40 * time.Millisecond,
+		MaxMemoryMB:                 128,
+		MaxMemoryPercent:            2,
+		NormalDeepProcs:             64,
+		PressureDeepProcs:           16,
+		PressureHostCPUPercent:      85,
+		CriticalHostCPUPercent:      95,
+		PressureHostIOWaitPercent:   20,
+		CriticalHostIOWaitPercent:   40,
+		PressureHostPSIAvg10:        30,
+		CriticalHostPSIAvg10:        60,
+		PressureHostMemAvailPercent: 10,
+		CriticalHostMemAvailPercent: 5,
+		EnterStreak:                 3,
+		RecoverStreak:               6,
 	}
 }
 
@@ -132,6 +137,12 @@ type SampleProfile struct {
 	WALBytes         int64
 	WALOldestWaitSec int64
 	WALFailed        int64
+	WALWriteFailed   int64
+	WALReadFailed    int64
+	WALCorrupted     int64
+	WALRetry         int64
+	WALCapacityPct   float64
+	WALNearFull      bool
 	HighEnqueued     int64
 	HighPersisted    int64
 	HighReported     int64
@@ -198,6 +209,12 @@ func (rm *ResourceManager) SampleWithProfile(now time.Time, queueLen, queueCap i
 		WALBytes:                  profile.WALBytes,
 		WALOldestWaitSec:          profile.WALOldestWaitSec,
 		WALPersistFailed:          profile.WALFailed,
+		WALWriteFailed:            profile.WALWriteFailed,
+		WALReadFailed:             profile.WALReadFailed,
+		WALCorrupted:              profile.WALCorrupted,
+		WALRetry:                  profile.WALRetry,
+		WALCapacityPercent:        profile.WALCapacityPct,
+		WALNearFull:               profile.WALNearFull,
 		HighEventEnqueued:         profile.HighEnqueued,
 		HighEventPersisted:        profile.HighPersisted,
 		HighEventReported:         profile.HighReported,
@@ -220,6 +237,7 @@ func (rm *ResourceManager) SampleWithProfile(now time.Time, queueLen, queueCap i
 		MonitorOverheadRatio:      overhead,
 		HostCPUPercent:            host.CPUPercent,
 		HostIOWaitPercent:         host.IOWaitPercent,
+		HostMemAvailablePercent:   host.MemAvailPercent,
 		HostPressureCPUAvg10:      host.PSICPU,
 		HostPressureIOAvg10:       host.PSIIO,
 		CgroupCPUThrottledPercent: host.CgroupThrottledPercent,
@@ -235,8 +253,10 @@ func (rm *ResourceManager) SampleWithProfile(now time.Time, queueLen, queueCap i
 	// 判定压力等级：Agent 自身 CPU/RSS、队列/扫描耗时，以及宿主机 CPU/I/O 竞争。
 	queuePressure := queueCap > 0 && queueLen*4 >= queueCap*3
 	scanPressure := scanDur > rm.limits.NormalScanBudget*2
-	hostPressure := hostExceeded(host, rm.limits.PressureHostCPUPercent, rm.limits.PressureHostIOWaitPercent, rm.limits.PressureHostPSIAvg10)
-	hostCritical := hostExceeded(host, rm.limits.CriticalHostCPUPercent, rm.limits.CriticalHostIOWaitPercent, rm.limits.CriticalHostPSIAvg10)
+	hostPressure := hostExceeded(host, rm.limits.PressureHostCPUPercent, rm.limits.PressureHostIOWaitPercent, rm.limits.PressureHostPSIAvg10) ||
+		hostMemLow(host, rm.limits.PressureHostMemAvailPercent)
+	hostCritical := hostExceeded(host, rm.limits.CriticalHostCPUPercent, rm.limits.CriticalHostIOWaitPercent, rm.limits.CriticalHostPSIAvg10) ||
+		hostMemLow(host, rm.limits.CriticalHostMemAvailPercent)
 	critical := rss >= criticalRSS || cpu >= rm.limits.CriticalCPUPercent || (queueCap > 0 && queueLen >= queueCap) || hostCritical
 	pressure := rss >= pressureRSS || cpu >= rm.limits.PressureCPUPercent || queuePressure || scanPressure || hostPressure
 
@@ -312,6 +332,9 @@ func (rm *ResourceManager) degradeReason(rss int64, cpu float64, queueLen, queue
 	}
 	if host.PSIIO > 0 && host.PSIIO >= rm.limits.PressureHostPSIAvg10 {
 		parts = append(parts, "宿主机 I/O 竞争压力(PSI)")
+	}
+	if host.HasMem && rm.limits.PressureHostMemAvailPercent > 0 && host.MemAvailPercent <= rm.limits.PressureHostMemAvailPercent {
+		parts = append(parts, "宿主机可用内存不足")
 	}
 	if host.CgroupThrottledPercent > 0 {
 		parts = append(parts, "cgroup CPU 限流")
@@ -611,6 +634,12 @@ func EvaluateCollectHealth(cs *model.CollectStatus, perf *model.PerfStatus, scan
 		if perf.WALPersistFailed > 0 || perf.HighEventLost > 0 {
 			reasons = append(reasons, "高危事件 WAL 持久化失败（未提交对应 audit 游标，需人工核查）")
 		}
+		if perf.WALReadFailed > 0 || perf.WALCorrupted > 0 {
+			reasons = append(reasons, "WAL 存在读取失败/损坏事件文件（已隔离并计数，需人工核查）")
+		}
+		if perf.WALNearFull {
+			reasons = append(reasons, "WAL 容量接近上限（不会删除已落盘高危证据，但新事件可能无法持久化）")
+		}
 	}
 	for _, src := range []struct {
 		name string
@@ -656,6 +685,8 @@ type hostSample struct {
 	IOWaitPercent          float64
 	PSICPU                 float64
 	PSIIO                  float64
+	MemAvailPercent        float64
+	HasMem                 bool
 	CgroupThrottledPercent float64
 	DiskWriteBytes         int64
 }
@@ -663,6 +694,11 @@ type hostSample struct {
 func hostExceeded(h hostSample, cpuThr, ioWaitThr, psiThr float64) bool {
 	ge := func(v, thr float64) bool { return thr > 0 && v >= thr }
 	return ge(h.CPUPercent, cpuThr) || ge(h.IOWaitPercent, ioWaitThr) || ge(h.PSICPU, psiThr) || ge(h.PSIIO, psiThr)
+}
+
+// hostMemLow 宿主机可用内存占比低于阈值时返回 true；未读取到 meminfo 时不误判。
+func hostMemLow(h hostSample, availPercentThr float64) bool {
+	return h.HasMem && availPercentThr > 0 && h.MemAvailPercent <= availPercentThr
 }
 
 // sampleHostLocked 采样宿主机 CPU/IO 压力与 Agent 磁盘写入增量。调用方需持有 rm.mu。
@@ -692,6 +728,17 @@ func (rm *ResourceManager) sampleHostLocked(now time.Time) hostSample {
 		}
 		if v, ok := readPSI(rm.root, "/proc/pressure/io"); ok {
 			h.PSIIO = v
+		}
+		if total, avail := readHostMemory(rm.root); total > 0 {
+			pct := float64(avail) * 100 / float64(total)
+			if pct < 0 {
+				pct = 0
+			}
+			if pct > 100 {
+				pct = 100
+			}
+			h.MemAvailPercent = pct
+			h.HasMem = true
 		}
 		if cur, ok := readCgroupThrottle(rm.root); ok {
 			if rm.prevCG.ok && cur.throttledUsec >= rm.prevCG.throttledUsec && !prevAt.IsZero() {

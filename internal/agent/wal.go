@@ -31,31 +31,43 @@ type walEntry struct {
 	loaded    bool // 是否已读取并上报过（用于 replayed 统计）
 }
 
-// WALBacklog WAL 积压指标。
+// WALBacklog WAL 积压/容量/健康指标。
 type WALBacklog struct {
-	Pending    int
-	MaxPending int
-	Bytes      int64
-	Oldest     time.Duration
+	Pending         int
+	MaxPending      int
+	Bytes           int64
+	MaxBytes        int64
+	CapacityPercent float64
+	NearFull        bool
+	Oldest          time.Duration
+	ReadFailed      int64
+	Corrupted       int64
+	WriteFailed     int64
 }
+
+// walNearFullPercent WAL 磁盘占用达到该百分比时发出容量预警（不删除任何已落盘高危证据）。
+const walNearFullPercent = 80.0
 
 // eventWAL 高危事件可靠落盘 WAL（追加式文件索引，非全量扫描目录）。
 // 高危事件在 audit 游标提交前必须先写入 WAL 并同步落盘；服务端 ACK 后才删除。
 // WAL 是高危事件的权威待发送队列：内存队列只是缓存，每次 Drain 后按顺序从 WAL 分页补充。
 type eventWAL struct {
-	mu         sync.Mutex
-	dir        string
-	maxBytes   int64
-	entries    map[string]*walEntry // event_id -> 索引项
-	order      []string             // 写入/恢复顺序（FIFO）；已 ACK 的条目惰性跳过
-	bytes      int64
-	written    int64
-	failed     int64
-	acked      int64
-	replayed   int64
-	maxPending int
-	indexed    bool
-	seq        uint64
+	mu          sync.Mutex
+	dir         string
+	maxBytes    int64
+	entries     map[string]*walEntry // event_id -> 索引项
+	order       []string             // 写入/恢复顺序（FIFO）；已 ACK 的条目惰性跳过
+	bytes       int64
+	written     int64
+	failed      int64
+	writeFailed int64
+	readFailed  int64
+	corrupted   int64
+	acked       int64
+	replayed    int64
+	maxPending  int
+	indexed     bool
+	seq         uint64
 }
 
 func newEventWAL(dir string) *eventWAL {
@@ -120,6 +132,8 @@ func (w *eventWAL) ensureIndexLocked() {
 		meta, payload, ok := spoolRead(p)
 		if !ok {
 			w.failed++
+			w.readFailed++
+			w.corrupted++
 			_ = os.Remove(p)
 			continue
 		}
@@ -132,6 +146,7 @@ func (w *eventWAL) ensureIndexLocked() {
 		}
 		if id == "" {
 			w.failed++
+			w.corrupted++
 			_ = os.Remove(p)
 			continue
 		}
@@ -194,10 +209,12 @@ func (w *eventWAL) writeOneLocked(id string, wrapped []byte, createdAt time.Time
 	}
 	if int64(len(wrapped)) > walMaxFileBytes {
 		w.failed++
+		w.writeFailed++
 		return fmt.Errorf("%w: 单条 %d 字节超过 WAL 单文件上限 %d", errWALFull, len(wrapped), walMaxFileBytes)
 	}
 	if w.bytes+int64(len(wrapped)) > w.maxBytes {
 		w.failed++
+		w.writeFailed++
 		return fmt.Errorf("%w（当前 %d/%d 字节）", errWALFull, w.bytes, w.maxBytes)
 	}
 	now := time.Now()
@@ -212,28 +229,33 @@ func (w *eventWAL) writeOneLocked(id string, wrapped []byte, createdAt time.Time
 	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
 		w.failed++
+		w.writeFailed++
 		return err
 	}
 	if _, err := f.Write(wrapped); err != nil {
 		_ = f.Close()
 		_ = os.Remove(tmp)
 		w.failed++
+		w.writeFailed++
 		return err
 	}
 	if err := f.Sync(); err != nil {
 		_ = f.Close()
 		_ = os.Remove(tmp)
 		w.failed++
+		w.writeFailed++
 		return err
 	}
 	if err := f.Close(); err != nil {
 		_ = os.Remove(tmp)
 		w.failed++
+		w.writeFailed++
 		return err
 	}
 	if err := os.Rename(tmp, path); err != nil {
 		_ = os.Remove(tmp)
 		w.failed++
+		w.writeFailed++
 		return err
 	}
 	entry := &walEntry{id: id, path: path, size: int64(len(wrapped)), createdAt: createdAt}
@@ -262,6 +284,7 @@ func (w *eventWAL) WriteBatch(evs []model.BehaviorEvent) (int, error) {
 	w.ensureIndexLocked()
 	if err := os.MkdirAll(w.dir, 0o755); err != nil {
 		w.failed += int64(len(evs))
+		w.writeFailed += int64(len(evs))
 		return 0, err
 	}
 	persisted := 0
@@ -270,6 +293,8 @@ func (w *eventWAL) WriteBatch(evs []model.BehaviorEvent) (int, error) {
 	for _, ev := range evs {
 		id, wrapped, createdAt, err := prepareWALEvent(ev)
 		if err != nil {
+			w.failed++
+			w.writeFailed++
 			firstErr = err
 			break
 		}
@@ -378,8 +403,10 @@ func (w *eventWAL) Pending(limit int, skip map[string]struct{}) []model.Behavior
 		}
 		meta, payload, ok := spoolRead(e.path)
 		if !ok {
-			// 损坏文件：移除并显式计数，不重复上报损坏内容。
+			// 损坏/读取失败文件：移除并显式计数，不重复上报损坏内容。
 			w.failed++
+			w.readFailed++
+			w.corrupted++
 			_ = os.Remove(e.path)
 			w.bytes -= e.size
 			if w.bytes < 0 {
@@ -391,6 +418,7 @@ func (w *eventWAL) Pending(limit int, skip map[string]struct{}) []model.Behavior
 		var ev model.BehaviorEvent
 		if err := json.Unmarshal(payload, &ev); err != nil {
 			w.failed++
+			w.corrupted++
 			_ = os.Remove(e.path)
 			w.bytes -= e.size
 			if w.bytes < 0 {
@@ -447,7 +475,22 @@ func (w *eventWAL) Backlog() WALBacklog {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.ensureIndexLocked()
-	b := WALBacklog{Pending: len(w.entries), MaxPending: w.maxPending, Bytes: w.bytes}
+	b := WALBacklog{
+		Pending:     len(w.entries),
+		MaxPending:  w.maxPending,
+		Bytes:       w.bytes,
+		MaxBytes:    w.maxBytes,
+		ReadFailed:  w.readFailed,
+		Corrupted:   w.corrupted,
+		WriteFailed: w.writeFailed,
+	}
+	if w.maxBytes > 0 {
+		b.CapacityPercent = float64(w.bytes) * 100 / float64(w.maxBytes)
+		if b.CapacityPercent > 100 {
+			b.CapacityPercent = 100
+		}
+		b.NearFull = b.CapacityPercent >= walNearFullPercent
+	}
 	for _, id := range w.order {
 		if e, ok := w.entries[id]; ok {
 			if !e.createdAt.IsZero() {
