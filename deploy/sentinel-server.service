@@ -1,14 +1,25 @@
 [Unit]
-Description=Linux Sentinel Sec Server (接收 Agent 上报 + 存储 + Web 展示)
+Description=Linux Sentinel Sec Server (HTTPS/mTLS + 独立凭据 + 安全审计 + Web 展示)
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/sentinel server --listen :8080 --data /var/lib/sentinel --token change-me
+# 部署前准备（全部 0600，root:root）：
+#   /etc/sentinel/agents.txt       每行 agentID:token
+#   /etc/sentinel/admins.txt       每行 user:admin:token
+#   /etc/sentinel/superadmins.txt  每行 user:superadmin:token
+#   /etc/sentinel/server.pem、server-key.pem、agent-ca.pem
+ExecStart=/usr/local/bin/sentinel server --listen :8443 --data /var/lib/sentinel \
+  --agent-credentials /etc/sentinel/agents.txt \
+  --admin-token-file /etc/sentinel/admins.txt \
+  --superadmin-token-file /etc/sentinel/superadmins.txt \
+  --tls-cert /etc/sentinel/server.pem --tls-key /etc/sentinel/server-key.pem \
+  --client-ca /etc/sentinel/agent-ca.pem
 Restart=always
 RestartSec=3
 LimitNOFILE=65535
+UMask=0077
 
 [Install]
 WantedBy=multi-user.target

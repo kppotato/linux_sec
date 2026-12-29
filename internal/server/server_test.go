@@ -6,11 +6,18 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"mtime.com/linux_Sentinel_Sec/internal/model"
+)
+
+const (
+	testAdminToken     = "test-admin-secret-token-001"
+	testSuperAdminName = "root-admin"
+	testSuperAdminTok  = "test-superadmin-secret-token-001"
 )
 
 func sampleReport(agentID, hostname string) *model.AgentReport {
@@ -49,7 +56,28 @@ func newTestServer(t *testing.T, token string) (*Store, *AnomalyStore, *httptest
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := httptest.NewServer(NewHandler(store, astore, token))
+	var seed []string
+	for _, tok := range strings.Split(token, ",") {
+		if tok = strings.TrimSpace(tok); tok != "" {
+			seed = append(seed, "pending:"+tok)
+		}
+	}
+	creds, err := NewCredentialStore(filepath.Join(dir, "agent-credentials.json"), seed, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	am, err := NewAuthManager(creds, []string{
+		"admin:admin:" + testAdminToken,
+		testSuperAdminName + ":superadmin:" + testSuperAdminTok,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	audit, err := NewAuditLog(filepath.Join(dir, "security-audit.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(NewHandlerWithAuth(store, astore, am, audit))
 	t.Cleanup(srv.Close)
 	t.Cleanup(astore.Close)
 	return store, astore, srv
@@ -127,8 +155,10 @@ func TestReportPushAndQuery(t *testing.T) {
 		t.Fatalf("findings 关键字检索错误: %d", fr.Total)
 	}
 
-	// 5) 展示页面
-	pageResp, err := http.Get(srv.URL + "/")
+	// 5) 展示页面（必须管理员鉴权）
+	pageReq, _ := http.NewRequest(http.MethodGet, srv.URL+"/", nil)
+	pageReq.Header.Set("Authorization", "Bearer "+testAdminToken)
+	pageResp, err := http.DefaultClient.Do(pageReq)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -296,7 +326,12 @@ func TestRetention(t *testing.T) {
 
 func getJSON(t *testing.T, url string, out any) {
 	t.Helper()
-	resp, err := http.Get(url)
+	req, err := http.NewRequest(http.MethodGet, url, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+testAdminToken)
+	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}

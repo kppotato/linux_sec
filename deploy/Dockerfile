@@ -8,6 +8,7 @@ FROM alpine:3.20
 RUN apk add --no-cache ca-certificates tzdata
 COPY --from=build /out/sentinel /usr/local/bin/sentinel
 COPY config.yaml /etc/sentinel/config.yaml
-EXPOSE 8080
+EXPOSE 8443
 ENTRYPOINT ["sentinel"]
-CMD ["server", "--listen", ":8080", "--data", "/data"]
+# 生产必须显式传入凭据与 TLS 参数，参见 deploy/docker-compose.yml
+CMD ["server", "--help"]

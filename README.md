@@ -63,43 +63,50 @@ make build-linux                          # 交叉编译 linux amd64 / arm64
 install -m 755 bin/linux_Sentinel_Sec_linux_amd64 /usr/local/bin/sentinel
 ```
 
-### 启动服务端
+### 启动服务端（生产默认强制 HTTPS + 全量鉴权）
 
 ```bash
-sentinel server --listen :8080 --data /var/lib/sentinel --token change-me
-# 浏览器打开 http://<服务端IP>:8080/ 即为展示页面
+# 1) 准备 0600 凭据文件
+printf 'web-01:web-secret-token-0123456789\ndb-01:db-secret-token-0123456789\n' > /etc/sentinel/agents.txt
+printf 'analyst:admin:admin-secret-token-0123456789\n' > /etc/sentinel/admins.txt
+printf 'root:superadmin:super-secret-token-0123456789\n' > /etc/sentinel/superadmins.txt
+chmod 600 /etc/sentinel/agents.txt /etc/sentinel/admins.txt /etc/sentinel/superadmins.txt
+
+# 2) 启动（生产强制 TLS；无凭据或无 TLS 将拒绝启动）
+sentinel server --listen :8443 --data /var/lib/sentinel \
+  --agent-credentials /etc/sentinel/agents.txt \
+  --admin-token-file /etc/sentinel/admins.txt \
+  --superadmin-token-file /etc/sentinel/superadmins.txt \
+  --tls-cert /etc/sentinel/server.pem --tls-key /etc/sentinel/server-key.pem \
+  --client-ca /etc/sentinel/agent-ca.pem
+
+# 浏览器打开 https://<服务端IP>:8443/，用 Basic Auth 输入 用户名:管理员Token 登录
 ```
 
 ### 启动 Agent（装在宿主机，容器内不装）
 
 ```bash
 # 物理机 / 虚机 / MySQL / TiDB 节点统一装一个 Agent，宿主机侧发现并巡检本机容器
-sentinel agent --server http://10.0.0.5:8080 --token change-me --interval 5m
+sentinel agent --server https://10.0.0.5:8443 --token-file /etc/sentinel/agent.token \
+  --tls-ca /etc/sentinel/server-ca.pem --tls-cert /etc/sentinel/agent.pem \
+  --tls-key /etc/sentinel/agent-key.pem --interval 5m
 
 # 只巡检主机自身、不碰容器
-sentinel agent --server http://10.0.0.5:8080 --token change-me --no-container-scan
+sentinel agent --server https://10.0.0.5:8443 --token-file /etc/sentinel/agent.token --no-container-scan
 
 # 无 Docker socket 权限：仅通过 /proc 发现容器与连接
-sentinel agent --server http://10.0.0.5:8080 --token change-me --no-docker-api
+sentinel agent --server https://10.0.0.5:8443 --token-file /etc/sentinel/agent.token --no-docker-api
 ```
 
 建议以 root 运行（读取 `/etc/shadow`、`/proc/*/environ`、容器进程网络命名空间）；权限不足的检查项会自动跳过并标注。Linux 下启用 `--perf` 时 Agent 自动 `nice=10`，业务优先。
 
-### 传输安全（HTTPS / mTLS / Token 轮换）
+### 身份分离、传输安全与凭据轮换
 
-```bash
-# 服务端：HTTPS + mTLS + 双 Token（轮换期新旧并存）
-sentinel server --listen :8443 --data /var/lib/sentinel \
-  --tls-cert /etc/sentinel/server.pem --tls-key /etc/sentinel/server-key.pem \
-  --client-ca /etc/sentinel/agent-ca.pem --token-file /etc/sentinel/tokens.txt
-
-# Agent：校验服务端 CA + 客户端证书 + 热轮换 Token 文件
-sentinel agent --server https://10.0.0.5:8443 --tls-ca /etc/sentinel/server-ca.pem \
-  --tls-cert /etc/sentinel/agent.pem --tls-key /etc/sentinel/agent-key.pem \
-  --token-file /etc/sentinel/agent.token
-```
-
-最低 TLS 1.2；`--token-file` 每周期重读，改文件即可不重启轮换；`--tls-insecure` 仅用于测试并启动告警。上报内容含命令行、进程链与内网地址，跨不可信网络必须启用 HTTPS。
+- **身份严格分离**：Agent Token 只能访问 `/api/v1/agent/*`，永远无法访问管理端 API 或 Web 页面；管理端凭据（`admin` / `superadmin`）不能用于上报。服务端只保存 Token 的 SHA-256 哈希，不保存明文。
+- **AgentID 绑定**：`--agent-credentials` 为每台 Agent 独立凭据并绑定 `agent_id`，修改请求体 `agent_id` 冒充其他主机直接 403。仅兼容旧部署的 `--token` / `--token-file` 模式在首次上报时自动绑定该 Token 与 `agent_id`，此后同样禁止改绑。
+- **凭据生命周期**：`GET /api/v1/admin/credentials`、`POST /api/v1/admin/credentials/{register|rotate|disable|enable|revoke}`（仅 `superadmin`）。禁用/撤销立即生效；轮换保留旧 Token 5 分钟宽限期，保证 WAL 在途重试不丢事件；新 Token 仅在响应中返回一次，绝不写入日志或审计。凭据库落盘为 `0600`。
+- **独立安全审计**：`data/security-audit.jsonl`（`0600`、append-only、逐条 fsync），记录事件关闭的操作人/角色/时间/原因/前后状态/来源/结果，以及全部凭据管理操作与拒绝的伪造上报；`GET /api/v1/admin/audit` 仅 `superadmin` 可读。事件关闭操作人强制取已认证主体，忽略请求体 `by` 字段。
+- **生产强制 HTTPS / mTLS**：最低 TLS 1.2；配置 `--client-ca` 后要求并校验 Agent 客户端证书。仅本机开发/演示可显式传 `--allow-insecure-http`。Agent `--token-file` 每周期重读，改文件即可不重启轮换；`--tls-insecure` 仅用于测试并启动告警。上报内容含命令行、进程链与内网地址，跨不可信网络必须启用 HTTPS。
 
 ### 本机演示（无需真实主机）
 
@@ -107,17 +114,20 @@ sentinel agent --server https://10.0.0.5:8443 --tls-ca /etc/sentinel/server-ca.p
 go run ./tools/genfixture -preset all -out ./testdata/fixtures
 go build -o bin/linux_Sentinel_Sec .
 
-# 终端 A
-./bin/linux_Sentinel_Sec server --listen 127.0.0.1:18080 --data ./testdata/server-data --token demo-token
+# 终端 A（本机演示显式允许明文 HTTP，仍强制管理端与 Agent 鉴权；每台 Agent 独立 Token）
+./bin/linux_Sentinel_Sec server --listen 127.0.0.1:18080 --data ./testdata/server-data \
+  --token web-demo-token-0123456789,tidb-demo-token-0123456789,app-demo-token-0123456789 \
+  --admin-token admin-demo-token-0123456789 \
+  --superadmin-token super-demo-token-0123456789 --allow-insecure-http
 
-# 终端 B（三个 Agent 分别上报）
-./bin/linux_Sentinel_Sec agent --server http://127.0.0.1:18080 --token demo-token --once --id web-prod-01 \
+# 终端 B（三个 Agent 分别上报，各自 Token 首次绑定 AgentID）
+./bin/linux_Sentinel_Sec agent --server http://127.0.0.1:18080 --token web-demo-token-0123456789 --once --id web-prod-01 \
   --root ./testdata/fixtures/host --state-dir ./testdata/agent-state/web-prod-01 --tags role=web,env=prod
-./bin/linux_Sentinel_Sec agent --server http://127.0.0.1:18080 --token demo-token --once --id tidb-prod-01 \
+./bin/linux_Sentinel_Sec agent --server http://127.0.0.1:18080 --token tidb-demo-token-0123456789 --once --id tidb-prod-01 \
   --root ./testdata/fixtures/db --state-dir ./testdata/agent-state/tidb-prod-01 --tags role=tidb,env=prod
-./bin/linux_Sentinel_Sec agent --server http://127.0.0.1:18080 --token demo-token --once --id app-vm-01 \
+./bin/linux_Sentinel_Sec agent --server http://127.0.0.1:18080 --token app-demo-token-0123456789 --once --id app-vm-01 \
   --root ./testdata/fixtures/container --state-dir ./testdata/agent-state/app-vm-01 --tags role=k8s-node,env=prod
-# 打开 http://127.0.0.1:18080/ 查看
+# 打开 http://127.0.0.1:18080/ 查看（Basic Auth：admin / admin-demo-token-0123456789）
 ```
 
 演示覆盖物理机失陷样本（`web-prod-01` 26 条活动异常）、干净的 MySQL/TiDB 虚机（`tidb-prod-01` 仅暴露面提示，不误报数据库进程）、K8s 宿主机外部发现 2 个容器（`app-vm-01` 5 条活动异常）。预期 KPI：纳管 3 / 活动异常 31 / 疑似被控制 2。
@@ -245,24 +255,31 @@ install -m 640 deploy/sentinel-audit.rules /etc/audit/rules.d/sentinel.rules && 
 - `data/anomalies/<agent>.json`：异常记录（每台 ≤200 条，优先淘汰已恢复/超 30 天）+ 最近 300 个 `event_id` 幂等记录。
 - `data/incidents/<agent>.json`：入侵节点时间线，单次上报 ≤100 节点、单节点证据序列化 ≤64KB（保证 UTF-8 完整，超限裁剪最旧证据）、后台 500ms 批量刷盘、人工关闭同步落盘。
 - 可选旧报告存储：`data/agents.json`、`data/index.json`、`data/reports/<agent>/<reportID>.json`（仅 `--full-report` 时产生）。
+- 安全凭据与审计：`data/agent-credentials.json`（`0600`，仅存 TokenHash / Enabled / CreatedAt / UpdatedAt / LastSeen / RevokedAt / ExpiresAt）、`data/security-audit.jsonl`（`0600`、append-only、逐条 fsync，记录事件关闭与凭据管理操作）。
 
 ## 服务端 API
 
-| 方法 | 路径 | 说明 |
-|---|---|---|
-| POST | `/api/v1/agent/heartbeat` | 心跳（需 `Authorization: Bearer <token>`），更新在线状态、评分、活动异常数 |
-| POST | `/api/v1/agent/anomaly` | 上报异常事件（`open` / `resolve`），按 `event_id` 幂等 |
-| POST | `/api/v1/agent/incident` | 上报入侵节点增量，按 `incident_id` 幂等、按 `event_id` 去重信号 |
-| GET | `/api/v1/incidents?agent=&state=&severity=&q=` | 跨主机检索入侵节点（open/ongoing/quiet/unknown/closed） |
-| GET | `/api/v1/incidents/{id}?agent=` | 单个入侵节点完整时间线 |
-| POST | `/api/v1/incidents/{id}/close?agent=` | 人工关闭（记录操作人/原因/时间，不删证据，新行为可重新打开） |
-| POST | `/api/v1/agent/report` | 旧接口：完整报告上报（`--full-report` 调试用） |
-| GET | `/api/v1/overview` | 总览：在线/离线、疑似被控制、活动/已恢复异常、严重度分布、活动异常 Top |
-| GET | `/api/v1/anomalies?status=&severity=&agent=&q=&limit=` | 跨主机检索异常记录 |
-| GET | `/api/v1/agents`、`/api/v1/agents/{id}` | 主机列表 / 主机画像与该主机异常 |
-| GET | `/api/v1/agents/{id}/reports`、`/api/v1/reports/{reportID}?agent=` | 历史完整报告（旧接口保留） |
-| GET | `/api/v1/findings?severity=&check=&agent=&q=&limit=` | 跨主机检索发现项（基于最新完整报告） |
-| GET | `/healthz`、`/` | 健康检查 / 内嵌展示页面 |
+所有管理端 API 与 `/`、`/index.html` **默认鉴权**（GET 不豁免）：未认证 401、角色不足 403。Agent Token 仅能调用 `/api/v1/agent/*`，且必须与请求体 `agent_id` 绑定；管理端支持 `Authorization: Bearer <token>` 或浏览器 Basic Auth（`用户名:Token`）。
+
+| 方法 | 路径 | 权限 | 说明 |
+|---|---|---|---|
+| POST | `/api/v1/agent/heartbeat` | Agent | 心跳（需 `Authorization: Bearer <token>`），Token 与 `agent_id` 必须一致 |
+| POST | `/api/v1/agent/anomaly` | Agent | 上报异常事件（`open` / `resolve`），按 `event_id` 幂等 |
+| POST | `/api/v1/agent/incident` | Agent | 上报入侵节点增量，按 `incident_id` 幂等、按 `event_id` 去重信号 |
+| POST | `/api/v1/agent/report` | Agent | 旧接口：完整报告上报（`--full-report` 调试用） |
+| GET | `/api/v1/overview` | `admin`+ | 总览：在线/离线、疑似被控制、活动/已恢复异常、严重度分布、活动异常 Top |
+| GET | `/api/v1/agents`、`/api/v1/agents/{id}` | `admin`+ | 主机列表 / 主机画像与该主机异常 |
+| GET | `/api/v1/anomalies?status=&severity=&agent=&q=&limit=` | `admin`+ | 跨主机检索异常记录 |
+| GET | `/api/v1/incidents?agent=&state=&severity=&q=` | `admin`+ | 跨主机检索入侵节点（open/ongoing/quiet/unknown/closed） |
+| GET | `/api/v1/incidents/{id}?agent=` | `admin`+ | 单个入侵节点完整时间线 |
+| POST | `/api/v1/incidents/{id}/close?agent=` | `superadmin` | 人工关闭（操作人取认证主体，独立审计，不删证据，新行为可重新打开） |
+| GET | `/api/v1/agents/{id}/reports`、`/api/v1/reports/{reportID}?agent=` | `admin`+ | 历史完整报告（旧接口保留） |
+| GET | `/api/v1/findings?severity=&check=&agent=&q=&limit=` | `admin`+ | 跨主机检索发现项（基于最新完整报告） |
+| GET | `/api/v1/admin/credentials` | `superadmin` | 查看 Agent 凭据（仅 TokenHash 与状态，无明文） |
+| POST | `/api/v1/admin/credentials/{register\|rotate\|disable\|enable\|revoke}` | `superadmin` | Agent 凭据注册、轮换、禁用、启用、撤销 |
+| GET | `/api/v1/admin/audit?action=&actor=&limit=` | `superadmin` | 查询独立安全审计日志 |
+| GET | `/` 、`/index.html` | `admin`+ | 内嵌展示页面（Basic Auth 登录） |
+| GET | `/healthz` | 公开 | 仅返回 `status=ok` 与时间，不含任何安全数据 |
 
 ## 配置与参数
 
@@ -292,7 +309,20 @@ install -m 640 deploy/sentinel-audit.rules /etc/audit/rules.d/sentinel.rules && 
 | `--perf` | - | true | 资源预算与三态自适应降级 |
 | `--verbose` / `--no-color` / `--print` | - | false / false / true | 本地输出控制 |
 
-服务端参数：`--listen :8080`、`--data ./data`、`--token`（逗号分隔多 Token）、`--token-file`（每行一个）、`--tls-cert` / `--tls-key`（HTTPS）、`--client-ca`（mTLS）、`--max-reports 50`、`--online-window 15m`。环境变量：`SENTINEL_TLS_CERT`、`SENTINEL_TLS_KEY`、`SENTINEL_CLIENT_CA`、`SENTINEL_TOKEN_FILE`。
+服务端参数（生产强制凭据与 TLS，长度 ≥16 字节，不允许弱口令或无鉴权）：
+
+| 参数 | 环境变量 | 默认值 | 说明 |
+|---|---|---|---|
+| `--listen` | `SENTINEL_LISTEN` | `:8443` | 监听地址 |
+| `--data` | `SENTINEL_DATA` | `./data` | 数据目录（含 `0600` 凭据库与 `0600` 安全审计日志） |
+| `--agent-credentials` | `SENTINEL_AGENT_CREDENTIALS` | 空 | 独立 Agent 凭据文件（每行 `agentID:token`，0600；启用后严格绑定） |
+| `--token` / `--token-file` | `SENTINEL_TOKEN` / `SENTINEL_TOKEN_FILE` | 空 | 兼容模式 Agent Token（首次上报自动绑定 AgentID） |
+| `--admin-token` / `--admin-token-file` | `SENTINEL_ADMIN_TOKEN` / `SENTINEL_ADMIN_TOKEN_FILE` | 空 | 普通管理员凭据（`token` / `user:token` / `user:admin:token`） |
+| `--superadmin-token` / `--superadmin-token-file` | `SENTINEL_SUPERADMIN_TOKEN` / `SENTINEL_SUPERADMIN_TOKEN_FILE` | 空 | 超级管理员凭据（`user:superadmin:token`） |
+| `--tls-cert` / `--tls-key` | `SENTINEL_TLS_CERT` / `SENTINEL_TLS_KEY` | 空 | 生产必填，HTTPS 服务端证书与私钥（PEM） |
+| `--client-ca` | `SENTINEL_CLIENT_CA` | 空 | 配置后开启 mTLS，校验 Agent 客户端证书 |
+| `--allow-insecure-http` | - | false | 仅本机开发/演示允许明文 HTTP |
+| `--max-reports` / `--online-window` | - | `50` / `15m` | 历史报告保留数 / 离线判定窗口 |
 
 ### config.yaml
 
@@ -365,4 +395,4 @@ linux_Sentinel_Sec/
 - **只读判定**：不修改被检文件，不做数据库专项审计；结论需结合业务基线与人工复核，可用 `whitelist_ips` / `whitelist_users` / `exclude_paths` 压降误报。
 - **离线 `--root` 模式**（含 Windows 分析机）：权限位类判定（SUID、全局可写、sticky、可执行位）与 `/proc/<pid>/fd` 符号链接不可用，会自动跳过并标注；完整结果请在 Linux 以 root 运行。
 - **容器生命周期/资产台账**：容器重启/重建/消失事件、镜像资产清单不在本链路范围内；只关注运行中环境出现异常行为并定位入侵节点。
-- **尚未实现**：eBPF 采集；WAL 分段 append-only 文件（当前为每事件 JSON + 增量索引 + 组提交）；扫描任务统一退避入口（P1-7）；覆盖率盲区报告、误报抑制验证、长期稳定性与配置兼容性矩阵（P2）；MySQL/Redis/Nginx 真实业务压测、24h 稳定性、完整故障注入清单与 Linux 生产环境验收。
+- **尚未实现**：管理端请求时间戳/唯一 ID 防重放与关键操作签名（当前依赖 HTTPS/mTLS + 独立凭据 + 独立审计；Agent 上报依赖 `event_id` 幂等与 WAL 重试，不因正常重试误判为攻击）；eBPF 采集；WAL 分段 append-only 文件（当前为每事件 JSON + 增量索引 + 组提交）；扫描任务统一退避入口（P1-7）；覆盖率盲区报告、误报抑制验证、长期稳定性与配置兼容性矩阵（P2）；MySQL/Redis/Nginx 真实业务压测、24h 稳定性、完整故障注入清单与 Linux 生产环境验收。

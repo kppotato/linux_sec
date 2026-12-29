@@ -52,8 +52,8 @@ func TestParseTokensAndCheckTokenSet(t *testing.T) {
 	if checkTokenSet(mkReq("wrong"), tokens) || checkTokenSet(mkReq(""), tokens) {
 		t.Fatalf("无效/缺失 Token 应拒绝")
 	}
-	if !checkTokenSet(mkReq(""), nil) {
-		t.Fatalf("未配置 Token 时应放行")
+	if checkTokenSet(mkReq(""), nil) {
+		t.Fatalf("未配置 Token 时必须拒绝，不允许无鉴权运行")
 	}
 	// X-Agent-Token 头兼容。
 	r, _ := http.NewRequest(http.MethodPost, "http://x/", nil)

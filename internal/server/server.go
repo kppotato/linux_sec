@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"compress/gzip"
 	"context"
 	"crypto/tls"
@@ -12,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -28,29 +30,46 @@ type Options struct {
 	TokenFile    string
 	MaxReports   int
 	OnlineWindow time.Duration
-	// TLS 传输安全：服务端 HTTPS / mTLS。
-	TLSCert  string // --tls-cert：服务端证书（PEM）
-	TLSKey   string // --tls-key：服务端私钥（PEM）
-	ClientCA string // --client-ca：开启 mTLS 并校验客户端证书的 CA（PEM）
+
+	// 管理端独立凭据（与 Agent Token 严格分离）。
+	AdminToken          string
+	AdminTokenFile      string
+	SuperAdminToken     string
+	SuperAdminTokenFile string
+	// AgentCredentialFile 独立 Agent 凭据文件（每行 agentID:token，0600）。
+	// 配置后启用严格 AgentID 绑定，不再自动登记未知 Token。
+	AgentCredentialFile string
+
+	// 生产强制 HTTPS / mTLS；仅显式 --allow-insecure-http 允许明文 HTTP（本机开发/测试）。
+	AllowInsecureHTTP bool
+	TLSCert           string // --tls-cert：服务端证书（PEM）
+	TLSKey            string // --tls-key：服务端私钥（PEM）
+	ClientCA          string // --client-ca：开启 mTLS 并校验客户端证书的 CA（PEM）
 }
 
 // Execute 解析参数并启动服务端。
 func Execute(args []string) int {
 	fs := flag.NewFlagSet("sentinel server", flag.ContinueOnError)
 	var opt Options
-	fs.StringVar(&opt.Listen, "listen", envOr("SENTINEL_LISTEN", ":8080"), "监听地址，如 :8080 或 127.0.0.1:8080")
-	fs.StringVar(&opt.DataDir, "data", envOr("SENTINEL_DATA", "./data"), "数据目录（Agent 档案与报告 JSON）")
-	fs.StringVar(&opt.Token, "token", envOr("SENTINEL_TOKEN", ""), "Agent 上报鉴权 Token；支持逗号分隔多个（轮换期新旧并存），为空且未配置 --token-file 表示不校验")
-	fs.StringVar(&opt.TokenFile, "token-file", envOr("SENTINEL_TOKEN_FILE", ""), "Token 文件（每行一个，# 注释；与 --token 合并生效）")
+	fs.StringVar(&opt.Listen, "listen", envOr("SENTINEL_LISTEN", ":8443"), "监听地址，如 :8443 或 127.0.0.1:8443")
+	fs.StringVar(&opt.DataDir, "data", envOr("SENTINEL_DATA", "./data"), "数据目录（Agent 档案、报告、凭据与审计 JSON）")
+	fs.StringVar(&opt.Token, "token", envOr("SENTINEL_TOKEN", ""), "Agent 上报鉴权 Token（轮换期支持逗号分隔多个；首次使用自动绑定一个 AgentID）")
+	fs.StringVar(&opt.TokenFile, "token-file", envOr("SENTINEL_TOKEN_FILE", ""), "Agent Token 文件（每行一个，# 注释；与 --token 合并生效）")
+	fs.StringVar(&opt.AgentCredentialFile, "agent-credentials", envOr("SENTINEL_AGENT_CREDENTIALS", ""), "独立 Agent 凭据文件（每行 agentID:token，0600；启用后严格绑定 AgentID）")
+	fs.StringVar(&opt.AdminToken, "admin-token", envOr("SENTINEL_ADMIN_TOKEN", ""), "普通管理员 Token（格式 token / user:token / user:admin:token）")
+	fs.StringVar(&opt.AdminTokenFile, "admin-token-file", envOr("SENTINEL_ADMIN_TOKEN_FILE", ""), "普通管理员凭据文件（每行一条，0600）")
+	fs.StringVar(&opt.SuperAdminToken, "superadmin-token", envOr("SENTINEL_SUPERADMIN_TOKEN", ""), "超级管理员 Token（可关闭事件、管理凭据、查看审计）")
+	fs.StringVar(&opt.SuperAdminTokenFile, "superadmin-token-file", envOr("SENTINEL_SUPERADMIN_TOKEN_FILE", ""), "超级管理员凭据文件（每行一条，0600）")
 	fs.StringVar(&opt.TLSCert, "tls-cert", envOr("SENTINEL_TLS_CERT", ""), "启用 HTTPS 的服务端证书文件（PEM），需与 --tls-key 同时配置")
 	fs.StringVar(&opt.TLSKey, "tls-key", envOr("SENTINEL_TLS_KEY", ""), "启用 HTTPS 的服务端私钥文件（PEM）")
 	fs.StringVar(&opt.ClientCA, "client-ca", envOr("SENTINEL_CLIENT_CA", ""), "客户端 CA 文件（PEM）：配置后开启 mTLS，要求并校验 Agent 客户端证书")
+	fs.BoolVar(&opt.AllowInsecureHTTP, "allow-insecure-http", false, "仅本机开发/测试允许明文 HTTP；生产环境禁止使用")
 	fs.IntVar(&opt.MaxReports, "max-reports", 50, "每个 Agent 保留的历史报告数")
 	fs.DurationVar(&opt.OnlineWindow, "online-window", 15*time.Minute, "超过该时间未上报视为离线")
 	fs.Usage = func() {
 		fmt.Fprintf(os.Stderr, "sentinel server —— 主机安全巡检服务端（接收 Agent 上报 + 存储 + REST API + Web 展示）\n\n用法:\n  sentinel server [参数]\n\n参数:\n")
 		fs.PrintDefaults()
-		fmt.Fprintln(os.Stderr, "\n示例:\n  sentinel server --listen :8080 --data ./data --token change-me\n  # 浏览器打开 http://127.0.0.1:8080/ 查看展示页面")
+		fmt.Fprintln(os.Stderr, "\n示例:\n  sentinel server --listen :8443 --data /var/lib/sentinel \\\n    --agent-credentials /etc/sentinel/agents.txt \\\n    --admin-token-file /etc/sentinel/admins.txt \\\n    --superadmin-token-file /etc/sentinel/superadmins.txt \\\n    --tls-cert /etc/sentinel/server.pem --tls-key /etc/sentinel/server-key.pem --client-ca /etc/sentinel/ca.pem")
 	}
 	if err := fs.Parse(args); err != nil {
 		if err == flag.ErrHelp {
@@ -59,29 +78,55 @@ func Execute(args []string) int {
 		return 2
 	}
 
-	store, err := NewStore(opt.DataDir, opt.MaxReports, opt.OnlineWindow)
+	// 生产强制鉴权：Agent 凭据与管理端凭据均必须显式配置，不允许弱口令或无鉴权运行。
+	agentTokens, err := parseAgentTokens(opt.Token, opt.TokenFile)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "[server] 初始化存储失败: %v\n", err)
-		return 1
-	}
-	astore, err := NewAnomalyStore(opt.DataDir, opt.OnlineWindow)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "[server] 初始化异常存储失败: %v\n", err)
-		return 1
-	}
-	// 退出前停止后台刷盘并落盘剩余入侵节点数据。
-	defer astore.Close()
-	tokens, err := parseTokens(opt.Token, opt.TokenFile)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "[server] Token 配置错误: %v\n", err)
+		fmt.Fprintf(os.Stderr, "[server] Agent Token 配置错误: %v\n", err)
 		return 2
 	}
-	if len(tokens) == 0 {
-		log.Printf("[server] 警告: 未设置 --token/--token-file，上报接口不做鉴权")
-	} else if len(tokens) > 1 {
-		log.Printf("[server] 已启用多 Token 校验（共 %d 个，支持轮换期新旧并存）", len(tokens))
+	var seedLines []string
+	if opt.AgentCredentialFile != "" {
+		data, err := os.ReadFile(opt.AgentCredentialFile)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "[server] 读取 --agent-credentials 失败: %v\n", err)
+			return 2
+		}
+		seedLines = strings.Split(string(data), "\n")
+	} else {
+		for _, tok := range agentTokens {
+			if len(tok) < 16 {
+				fmt.Fprintln(os.Stderr, "[server] Agent Token 长度至少 16 字节，禁止弱口令")
+				return 2
+			}
+			seedLines = append(seedLines, "pending:"+tok)
+		}
 	}
+	if len(seedLines) == 0 {
+		fmt.Fprintln(os.Stderr, "[server] 必须配置 --token/--token-file 或 --agent-credentials，不允许无鉴权运行")
+		return 2
+	}
+	adminSpecs, err := parseAdminSpecs(opt.AdminToken, opt.AdminTokenFile, opt.SuperAdminToken, opt.SuperAdminTokenFile)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[server] 管理端凭据配置错误: %v\n", err)
+		return 2
+	}
+	if len(adminSpecs) == 0 {
+		fmt.Fprintln(os.Stderr, "[server] 必须配置 --admin-token(-file) 或 --superadmin-token(-file)，不允许无鉴权管理端")
+		return 2
+	}
+	for _, spec := range adminSpecs {
+		_, _, tok, err := parseAdminSpec(spec)
+		if err == nil && len(tok) < 16 {
+			fmt.Fprintln(os.Stderr, "[server] 管理端 Token 长度至少 16 字节，禁止弱口令")
+			return 2
+		}
+	}
+
 	useTLS := opt.TLSCert != "" || opt.TLSKey != "" || opt.ClientCA != ""
+	if !useTLS && !opt.AllowInsecureHTTP {
+		fmt.Fprintln(os.Stderr, "[server] 生产环境强制 HTTPS/mTLS：请配置 --tls-cert/--tls-key（可选 --client-ca）；仅本机开发测试可显式使用 --allow-insecure-http")
+		return 2
+	}
 	var tlsCfg *tls.Config
 	if useTLS {
 		if opt.TLSCert == "" || opt.TLSKey == "" {
@@ -95,9 +140,42 @@ func Execute(args []string) int {
 		}
 	}
 
+	store, err := NewStore(opt.DataDir, opt.MaxReports, opt.OnlineWindow)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[server] 初始化存储失败: %v\n", err)
+		return 1
+	}
+	astore, err := NewAnomalyStore(opt.DataDir, opt.OnlineWindow)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[server] 初始化异常存储失败: %v\n", err)
+		return 1
+	}
+	defer astore.Close()
+
+	credPath := filepath.Join(opt.DataDir, "agent-credentials.json")
+	if opt.AgentCredentialFile != "" {
+		// 显式独立凭据文件作为初始种子，统一落盘到受控 0600 凭据库，支持后续 API 轮换/撤销。
+		credPath = opt.AgentCredentialFile + ".json"
+	}
+	creds, err := NewCredentialStore(credPath, seedLines, opt.AgentCredentialFile == "")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[server] 初始化 Agent 凭据库失败: %v\n", err)
+		return 1
+	}
+	am, err := NewAuthManager(creds, adminSpecs)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[server] 初始化认证管理器失败: %v\n", err)
+		return 1
+	}
+	audit, err := NewAuditLog(filepath.Join(opt.DataDir, "security-audit.jsonl"))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[server] 初始化安全审计日志失败: %v\n", err)
+		return 1
+	}
+
 	srv := &http.Server{
 		Addr:              opt.Listen,
-		Handler:           NewHandlerWithTokens(store, astore, tokens),
+		Handler:           NewHandlerWithAuth(store, astore, am, audit),
 		ReadHeaderTimeout: 10 * time.Second,
 		TLSConfig:         tlsCfg,
 	}
@@ -115,11 +193,13 @@ func Execute(args []string) int {
 			if tlsCfg.ClientAuth == tls.RequireAndVerifyClientCert {
 				mode = "HTTPS + mTLS（校验客户端证书）"
 			}
-			log.Printf("[server] 监听 %s（%s），数据目录 %s，展示页面 %s://%s/", opt.Listen, mode, opt.DataDir, scheme, displayAddr(opt.Listen))
+			log.Printf("[server] 监听 %s（%s），数据目录 %s，展示页面 %s://%s/，Agent 凭据 %d，管理员凭据 %d",
+				opt.Listen, mode, opt.DataDir, scheme, displayAddr(opt.Listen), am.AgentCount(), am.AdminCount())
 			errCh <- srv.ListenAndServeTLS("", "")
 			return
 		}
-		log.Printf("[server] 监听 %s，数据目录 %s，展示页面 http://%s/", opt.Listen, opt.DataDir, displayAddr(opt.Listen))
+		log.Printf("[server] 监听 %s（仅本机开发：明文 HTTP），数据目录 %s，展示页面 http://%s/，Agent 凭据 %d，管理员凭据 %d",
+			opt.Listen, opt.DataDir, displayAddr(opt.Listen), am.AgentCount(), am.AdminCount())
 		errCh <- srv.ListenAndServe()
 	}()
 
@@ -139,50 +219,99 @@ func Execute(args []string) int {
 	}
 }
 
-// NewHandler 组装路由（便于测试）。store 为旧版全量报告存储（--full-report 调试用），
-// astore 为异常优先存储（心跳 + 异常事件 + 展示）。token 支持逗号分隔多个。
+// NewHandler 组装路由（便于测试）：token 仅用于 Agent 上报，不提供管理端权限；
+// 管理端凭据需通过 NewHandlerWithAuth 显式注入，避免隐式弱口令管理员。
 func NewHandler(store *Store, astore *AnomalyStore, token string) http.Handler {
-	tokens, _ := parseTokens(token, "")
-	return NewHandlerWithTokens(store, astore, tokens)
+	return NewHandlerWithTokens(store, astore, token, "")
 }
 
-// NewHandlerWithTokens 与 NewHandler 相同，但接受已解析的 Token 集合（支持轮换期多 Token 并存）。
-func NewHandlerWithTokens(store *Store, astore *AnomalyStore, tokens []string) http.Handler {
+// NewHandlerWithTokens 兼容包装：agentTokens 支持逗号分隔多个，adminSpec 为管理端凭据规格
+// （格式同 --admin-token / --superadmin-token，支持逗号分隔多个）。
+func NewHandlerWithTokens(store *Store, astore *AnomalyStore, token, adminSpec string) http.Handler {
+	agentTokens, _ := parseTokens(token, "")
+	var seed []string
+	for _, tok := range agentTokens {
+		seed = append(seed, "pending:"+tok)
+	}
+	creds, _ := NewCredentialStore("", seed, true)
+	var adminSpecs []string
+	for _, s := range strings.Split(adminSpec, ",") {
+		if s = strings.TrimSpace(s); s != "" {
+			adminSpecs = append(adminSpecs, s)
+		}
+	}
+	am, _ := NewAuthManager(creds, adminSpecs)
+	return NewHandlerWithAuth(store, astore, am, nil)
+}
+
+// NewHandlerWithAuth 组装完整鉴权路由：所有管理端 API 与 Web 页面必须持有管理员凭据，
+// Agent 上报必须持有与请求体 AgentID 绑定的独立 Agent 凭据。
+func NewHandlerWithAuth(store *Store, astore *AnomalyStore, am *AuthManager, audit *AuditLog) http.Handler {
 	mux := http.NewServeMux()
 
-	auth := func(next http.HandlerFunc) http.HandlerFunc {
+	// Agent 上报：先缓冲并提取请求体 agent_id，再做 Token → AgentID 绑定校验。
+	agentAuth := func(limit int64, next http.HandlerFunc) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
-			if !checkTokenSet(r, tokens) {
-				writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+			data, err := bufferedBody(w, r, limit)
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body: " + err.Error()})
 				return
 			}
-			next(w, r)
+			var probe struct {
+				AgentID string `json:"agent_id"`
+			}
+			if err := json.Unmarshal(data, &probe); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+				return
+			}
+			p, res := am.AuthenticateAgent(r, strings.TrimSpace(probe.AgentID))
+			if res != AuthOK {
+				code := http.StatusUnauthorized
+				switch res {
+				case AuthAgentMismatch, AuthDisabled, AuthRevoked, AuthExpired:
+					code = http.StatusForbidden
+				}
+				if audit != nil && (res == AuthAgentMismatch || res == AuthDisabled || res == AuthRevoked) {
+					_, _ = audit.Append(AuditEvent{
+						Actor:      probe.AgentID,
+						Action:     "agent.report.denied",
+						Target:     probe.AgentID,
+						Result:     string(res),
+						Source:     r.Method + " " + r.URL.Path,
+						RemoteAddr: r.RemoteAddr,
+					})
+				}
+				writeJSON(w, code, map[string]string{"error": string(res)})
+				return
+			}
+			r.Body = io.NopCloser(bytes.NewReader(data))
+			next(w, withPrincipal(r, p))
 		}
 	}
 
 	// ---- Agent 上报：心跳 + 异常事件（主路径） ----
-	mux.HandleFunc("POST /api/v1/agent/heartbeat", auth(func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("POST /api/v1/agent/heartbeat", agentAuth(1<<20, func(w http.ResponseWriter, r *http.Request) {
 		handleHeartbeat(astore, w, r)
 	}))
-	mux.HandleFunc("POST /api/v1/agent/anomaly", auth(func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("POST /api/v1/agent/anomaly", agentAuth(8<<20, func(w http.ResponseWriter, r *http.Request) {
 		handleAnomaly(astore, w, r)
 	}))
-	mux.HandleFunc("POST /api/v1/agent/incident", auth(func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("POST /api/v1/agent/incident", agentAuth(8<<20, func(w http.ResponseWriter, r *http.Request) {
 		handleIncident(astore, w, r)
 	}))
 	// 旧版全量报告上报（Agent --full-report 调试模式保留）
-	mux.HandleFunc("POST /api/v1/agent/report", auth(func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("POST /api/v1/agent/report", agentAuth(32<<20, func(w http.ResponseWriter, r *http.Request) {
 		handleReport(store, w, r)
 	}))
 
-	// ---- Web 展示 / 查询：异常优先 ----
-	mux.HandleFunc("GET /api/v1/overview", func(w http.ResponseWriter, r *http.Request) {
+	// ---- 管理端 API：全部鉴权，GET 不豁免 ----
+	mux.HandleFunc("GET /api/v1/overview", am.requireRole(RoleAdmin, func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, astore.Overview())
-	})
-	mux.HandleFunc("GET /api/v1/agents", func(w http.ResponseWriter, r *http.Request) {
+	}))
+	mux.HandleFunc("GET /api/v1/agents", am.requireRole(RoleAdmin, func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"hosts": astore.ListHosts()})
-	})
-	mux.HandleFunc("GET /api/v1/agents/{id}", func(w http.ResponseWriter, r *http.Request) {
+	}))
+	mux.HandleFunc("GET /api/v1/agents/{id}", am.requireRole(RoleAdmin, func(w http.ResponseWriter, r *http.Request) {
 		id := r.PathValue("id")
 		h, recs, ok := astore.GetHost(id)
 		if !ok {
@@ -190,8 +319,8 @@ func NewHandlerWithTokens(store *Store, astore *AnomalyStore, tokens []string) h
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"host": h, "anomalies": recs})
-	})
-	mux.HandleFunc("GET /api/v1/anomalies", func(w http.ResponseWriter, r *http.Request) {
+	}))
+	mux.HandleFunc("GET /api/v1/anomalies", am.requireRole(RoleAdmin, func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
 		limit := 200
 		if v := q.Get("limit"); v != "" {
@@ -199,8 +328,8 @@ func NewHandlerWithTokens(store *Store, astore *AnomalyStore, tokens []string) h
 		}
 		list := astore.ListAnomalies(q.Get("status"), q.Get("severity"), q.Get("agent"), q.Get("q"), limit)
 		writeJSON(w, http.StatusOK, map[string]any{"anomalies": list, "total": len(list)})
-	})
-	mux.HandleFunc("GET /api/v1/incidents", func(w http.ResponseWriter, r *http.Request) {
+	}))
+	mux.HandleFunc("GET /api/v1/incidents", am.requireRole(RoleAdmin, func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
 		limit := 200
 		if v := q.Get("limit"); v != "" {
@@ -208,47 +337,78 @@ func NewHandlerWithTokens(store *Store, astore *AnomalyStore, tokens []string) h
 		}
 		list := astore.ListIncidents(q.Get("agent"), q.Get("state"), q.Get("severity"), q.Get("q"), limit)
 		writeJSON(w, http.StatusOK, map[string]any{"incidents": list, "total": len(list)})
-	})
-	mux.HandleFunc("GET /api/v1/incidents/{id}", func(w http.ResponseWriter, r *http.Request) {
+	}))
+	mux.HandleFunc("GET /api/v1/incidents/{id}", am.requireRole(RoleAdmin, func(w http.ResponseWriter, r *http.Request) {
 		n, ok := astore.GetIncident(r.URL.Query().Get("agent"), r.PathValue("id"))
 		if !ok {
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": "incident not found"})
 			return
 		}
 		writeJSON(w, http.StatusOK, n)
-	})
-	mux.HandleFunc("POST /api/v1/incidents/{id}/close", func(w http.ResponseWriter, r *http.Request) {
+	}))
+	mux.HandleFunc("POST /api/v1/incidents/{id}/close", am.requireRole(RoleSuperAdmin, func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			Agent  string `json:"agent"`
-			By     string `json:"by"`
 			Reason string `json:"reason"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
+		actor := currentPrincipal(r)
 		agentID := r.URL.Query().Get("agent")
 		if agentID == "" {
 			agentID = body.Agent
 		}
-		n, ok := astore.CloseIncident(agentID, r.PathValue("id"), body.By, body.Reason)
-		if !ok {
+		id := r.PathValue("id")
+		before, found := astore.GetIncident(agentID, id)
+		if !found {
+			writeAudit(audit, AuditEvent{
+				Actor: actor.Subject, Role: actor.Role, Action: "incident.close",
+				Target: agentID, IncidentID: id, Reason: body.Reason, Result: "not_found",
+				Source: r.Method + " " + r.URL.Path, RemoteAddr: r.RemoteAddr,
+			})
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": "incident not found"})
 			return
 		}
+		// 操作人强制取已认证主体，忽略请求体中的 by 字段，防止伪造审计记录。
+		n, ok := astore.CloseIncident(agentID, id, actor.Subject, body.Reason)
+		if !ok {
+			writeAudit(audit, AuditEvent{
+				Actor: actor.Subject, Role: actor.Role, Action: "incident.close",
+				Target: agentID, IncidentID: id, Before: before.State, Reason: body.Reason,
+				Result: "failed", Source: r.Method + " " + r.URL.Path, RemoteAddr: r.RemoteAddr,
+			})
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "incident not found"})
+			return
+		}
+		if audit == nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "audit log unavailable"})
+			return
+		}
+		if _, err := audit.Append(AuditEvent{
+			Actor: actor.Subject, Role: actor.Role, Action: "incident.close",
+			Target: agentID, IncidentID: id, Before: before.State, After: n.State,
+			Reason: body.Reason, Result: "success",
+			Source: r.Method + " " + r.URL.Path, RemoteAddr: r.RemoteAddr,
+		}); err != nil {
+			log.Printf("[server] 写入事件关闭审计失败: %v", err)
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "audit write failed"})
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "incident": n})
-	})
+	}))
 
 	// ---- 旧版全量报告查询（调试/兼容保留） ----
-	mux.HandleFunc("GET /api/v1/agents/{id}/reports", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET /api/v1/agents/{id}/reports", am.requireRole(RoleAdmin, func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"reports": store.ListReports(r.PathValue("id"))})
-	})
-	mux.HandleFunc("GET /api/v1/reports/{reportID}", func(w http.ResponseWriter, r *http.Request) {
+	}))
+	mux.HandleFunc("GET /api/v1/reports/{reportID}", am.requireRole(RoleAdmin, func(w http.ResponseWriter, r *http.Request) {
 		rep, err := store.GetReport(r.URL.Query().Get("agent"), r.PathValue("reportID"))
 		if err != nil {
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": "report not found"})
 			return
 		}
 		writeJSON(w, http.StatusOK, rep)
-	})
-	mux.HandleFunc("GET /api/v1/findings", func(w http.ResponseWriter, r *http.Request) {
+	}))
+	mux.HandleFunc("GET /api/v1/findings", am.requireRole(RoleAdmin, func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
 		limit := 200
 		if v := q.Get("limit"); v != "" {
@@ -256,29 +416,137 @@ func NewHandlerWithTokens(store *Store, astore *AnomalyStore, tokens []string) h
 		}
 		list := store.SearchFindings(q.Get("severity"), q.Get("check"), q.Get("agent"), q.Get("q"), limit)
 		writeJSON(w, http.StatusOK, map[string]any{"findings": list, "total": len(list)})
-	})
+	}))
+
+	// ---- 管理端凭据与安全审计（仅超级管理员） ----
+	mux.HandleFunc("GET /api/v1/admin/credentials", am.requireRole(RoleSuperAdmin, func(w http.ResponseWriter, r *http.Request) {
+		list := []AgentCredential{}
+		if am.agentCreds != nil {
+			list = am.agentCreds.List()
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"credentials": list, "total": len(list)})
+	}))
+	mux.HandleFunc("POST /api/v1/admin/credentials/{action}", am.requireRole(RoleSuperAdmin, func(w http.ResponseWriter, r *http.Request) {
+		registerCredentialAction(w, r, am, audit, r.PathValue("action"))
+	}))
+	mux.HandleFunc("GET /api/v1/admin/audit", am.requireRole(RoleSuperAdmin, func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		limit := 200
+		if v := q.Get("limit"); v != "" {
+			fmt.Sscanf(v, "%d", &limit)
+		}
+		list := audit.List(limit, q.Get("action"), q.Get("actor"))
+		writeJSON(w, http.StatusOK, map[string]any{"events": list, "total": len(list)})
+	}))
+
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "time": time.Now()})
 	})
-	mux.Handle("/", web.Handler())
+	// Web 管理页面同样受管理员鉴权保护；浏览器通过 Basic Auth 登录。
+	wh := web.Handler()
+	mux.HandleFunc("/", am.requireRole(RoleAdmin, wh.ServeHTTP))
 
 	return loggingMiddleware(mux)
 }
 
-// decodeBody 读取请求体（支持 gzip），限制压缩前/后大小。
-func decodeBody(w http.ResponseWriter, r *http.Request, limit int64, out any) error {
+func writeAudit(audit *AuditLog, ev AuditEvent) {
+	if audit == nil {
+		return
+	}
+	if _, err := audit.Append(ev); err != nil {
+		log.Printf("[server] 写入安全审计失败: %v", err)
+	}
+}
+
+func registerCredentialAction(w http.ResponseWriter, r *http.Request, am *AuthManager, audit *AuditLog, action string) {
+	if am == nil || am.agentCreds == nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "credential store unavailable"})
+		return
+	}
+	var body struct {
+		AgentID string `json:"agent_id"`
+		Token   string `json:"token"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	body.AgentID = strings.TrimSpace(body.AgentID)
+	actor := currentPrincipal(r)
+	now := time.Now()
+	var result, tok string
+	var err error
+	switch action {
+	case "register", "rotate":
+		tok, err = am.agentCreds.Register(body.AgentID, strings.TrimSpace(body.Token), now, 5*time.Minute)
+		result = action + "_success"
+	case "disable":
+		err = am.agentCreds.SetEnabled(body.AgentID, false, now)
+		result = "disable_success"
+	case "enable":
+		err = am.agentCreds.SetEnabled(body.AgentID, true, now)
+		result = "enable_success"
+	case "revoke":
+		err = am.agentCreds.Revoke(body.AgentID, now)
+		result = "revoke_success"
+	default:
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "unknown action"})
+		return
+	}
+	if err != nil {
+		writeAudit(audit, AuditEvent{
+			Actor: actor.Subject, Role: actor.Role, Action: "credential." + action,
+			Target: body.AgentID, Result: "failed", Detail: err.Error(),
+			Source: r.Method + " " + r.URL.Path, RemoteAddr: r.RemoteAddr,
+		})
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeAudit(audit, AuditEvent{
+		Actor: actor.Subject, Role: actor.Role, Action: "credential." + action,
+		Target: body.AgentID, Result: result,
+		Source: r.Method + " " + r.URL.Path, RemoteAddr: r.RemoteAddr,
+	})
+	resp := map[string]any{"ok": true, "agent_id": body.AgentID, "action": action}
+	if tok != "" {
+		// 明文 Token 仅在本响应返回一次，不写入任何日志或审计记录。
+		resp["token"] = tok
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// bufferedBody 读取并限制请求体（兼容 gzip），同时恢复 r.Body 供后续解码。
+func bufferedBody(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, error) {
 	defer r.Body.Close()
 	r.Body = http.MaxBytesReader(w, r.Body, limit)
 	var body io.Reader = r.Body
 	if strings.EqualFold(r.Header.Get("Content-Encoding"), "gzip") {
 		zr, err := gzip.NewReader(r.Body)
 		if err != nil {
-			return fmt.Errorf("invalid gzip body: %w", err)
+			return nil, fmt.Errorf("invalid gzip body: %w", err)
 		}
 		defer zr.Close()
-		body = io.LimitReader(zr, limit) // 解压后同样限制，防止压缩炸弹
+		body = io.LimitReader(zr, limit+1)
 	}
-	return json.NewDecoder(body).Decode(out)
+	data, err := io.ReadAll(body)
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("body too large")
+	}
+	r.Body = io.NopCloser(bytes.NewReader(data))
+	r.Header.Del("Content-Encoding")
+	return data, nil
+}
+
+// decodeBody 读取请求体（支持 gzip），限制压缩前/后大小。
+func decodeBody(w http.ResponseWriter, r *http.Request, limit int64, out any) error {
+	data, err := bufferedBody(w, r, limit)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(data, out)
 }
 
 func handleHeartbeat(astore *AnomalyStore, w http.ResponseWriter, r *http.Request) {

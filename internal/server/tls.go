@@ -44,9 +44,10 @@ func parseTokens(token, tokenFile string) ([]string, error) {
 }
 
 // checkTokenSet 校验请求携带的 Token 是否属于当前有效集合（常量时间比较每个候选，避免时序侧信道）。
+// 未配置任何 Token 时拒绝，不允许无鉴权运行。
 func checkTokenSet(r *http.Request, tokens []string) bool {
 	if len(tokens) == 0 {
-		return true // 未配置 Token：不鉴权（仅测试/内网）
+		return false
 	}
 	got := requestToken(r)
 	if got == "" {

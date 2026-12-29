@@ -93,10 +93,11 @@ func TestIncidentFlow(t *testing.T) {
 		t.Fatalf("增量合并错误: state=%s signals=%d count=%d", got.State, len(got.Signals), got.Count)
 	}
 
-	// 人工关闭。
-	closeBody := map[string]string{"by": "admin", "reason": "已隔离并处置"}
+	// 人工关闭（仅超级管理员，操作人取认证主体，忽略请求体 by 字段）。
+	closeBody := map[string]string{"by": "forged-user", "reason": "已隔离并处置"}
 	b, _ := json.Marshal(closeBody)
 	req, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/v1/incidents/inc-1/close?agent=web-01", bytes.NewReader(b))
+	req.Header.Set("Authorization", "Bearer "+testSuperAdminTok)
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
@@ -106,7 +107,7 @@ func TestIncidentFlow(t *testing.T) {
 		t.Fatalf("关闭应 200，实际 %d", resp.StatusCode)
 	}
 	getJSON(t, srv.URL+"/api/v1/incidents/inc-1?agent=web-01", &got)
-	if got.State != model.StateClosed || got.ClosedBy != "admin" {
+	if got.State != model.StateClosed || got.ClosedBy != testSuperAdminName {
 		t.Fatalf("关闭后状态错误: state=%s closed_by=%s", got.State, got.ClosedBy)
 	}
 
@@ -155,7 +156,7 @@ func TestIncidentFlow(t *testing.T) {
 }
 
 func TestHeartbeatCollectStatus(t *testing.T) {
-	_, astore, srv := newTestServer(t, "")
+	_, astore, srv := newTestServer(t, "secret-token")
 	hb := model.Heartbeat{
 		AgentID:  "h-01",
 		SentAt:   time.Now(),
@@ -166,7 +167,13 @@ func TestHeartbeatCollectStatus(t *testing.T) {
 			Degraded:      true,
 		},
 	}
+	// 无凭据心跳必须 401。
 	resp := postJSON(t, srv.URL+"/api/v1/agent/heartbeat", "", hb)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("无凭据心跳应 401，实际 %d", resp.StatusCode)
+	}
+	resp = postJSON(t, srv.URL+"/api/v1/agent/heartbeat", "secret-token", hb)
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("心跳应 200，实际 %d", resp.StatusCode)

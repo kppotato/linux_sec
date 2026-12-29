@@ -1,15 +1,41 @@
 services:
   # 只部署服务端；Agent 直接安装在物理机/虚拟机上（见 deploy/sentinel-agent.service），不进入容器
+  # 部署前在 ./credentials 与 ./certs 下准备 0600 凭据与 TLS 证书，再通过环境变量传入文件名：
+  #   SENTINEL_AGENT_CREDENTIALS=/etc/sentinel/credentials/agents.txt
+  #   SENTINEL_ADMIN_TOKEN_FILE=/etc/sentinel/credentials/admins.txt
+  #   SENTINEL_SUPERADMIN_TOKEN_FILE=/etc/sentinel/credentials/superadmins.txt
+  #   SENTINEL_TLS_CERT=/etc/sentinel/certs/server.pem
+  #   SENTINEL_TLS_KEY=/etc/sentinel/certs/server-key.pem
+  #   SENTINEL_CLIENT_CA=/etc/sentinel/certs/agent-ca.pem
   sentinel-server:
     build:
       context: ..
       dockerfile: deploy/Dockerfile
     container_name: sentinel-server
-    command: ["server", "--listen", ":8080", "--data", "/data", "--token", "${SENTINEL_TOKEN:-change-me}"]
+    command:
+      - server
+      - --listen
+      - :8443
+      - --data
+      - /data
+      - --agent-credentials
+      - ${SENTINEL_AGENT_CREDENTIALS:?必须配置独立 Agent 凭据文件}
+      - --admin-token-file
+      - ${SENTINEL_ADMIN_TOKEN_FILE:?必须配置管理员凭据文件}
+      - --superadmin-token-file
+      - ${SENTINEL_SUPERADMIN_TOKEN_FILE:?必须配置超级管理员凭据文件}
+      - --tls-cert
+      - ${SENTINEL_TLS_CERT:?必须配置服务端证书}
+      - --tls-key
+      - ${SENTINEL_TLS_KEY:?必须配置服务端私钥}
+      - --client-ca
+      - ${SENTINEL_CLIENT_CA:?必须配置客户端 CA 以启用 mTLS}
     ports:
-      - "8080:8080"
+      - "8443:8443"
     volumes:
       - sentinel-data:/data
+      - ./credentials:/etc/sentinel/credentials:ro
+      - ./certs:/etc/sentinel/certs:ro
     restart: unless-stopped
 
 volumes:
