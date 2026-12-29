@@ -343,7 +343,11 @@ function hostCard(h){
         const parts=[];
         if(ah.wal_index_error) parts.push(ah.wal_index_error);
         if(ah.spool_high_dropped_total>0) parts.push(`高危 spool 持久化失败 ${ah.spool_high_dropped_total} 条`);
+        if(ah.spool_quarantined_total>0) parts.push(`spool 隔离文件 ${ah.spool_quarantined_total} 个`);
+        if(ah.spool_quarantine_failed_total>0) parts.push(`spool 隔离失败 ${ah.spool_quarantine_failed_total} 次`);
+        if(ah.spool_delete_sync_failed_total>0) parts.push(`spool 删除目录同步失败 ${ah.spool_delete_sync_failed_total} 次`);
         if(ah.wal_quarantined_total>0) parts.push(`WAL 隔离文件 ${ah.wal_quarantined_total} 个`);
+        if(ah.wal_quarantine_failed_total>0) parts.push(`WAL 隔离失败 ${ah.wal_quarantine_failed_total} 次`);
         if(!parts.length) return "";
         return `<span class="badge danger" title="${esc(parts.join("；"))}">采集能力异常</span>`;})()}
       ${h.active_incidents?`<span class="badge warnb">入侵节点 ${h.active_incidents}</span>`:""}
@@ -408,9 +412,10 @@ function renderDetail(){
       <div><div class="k">Audit 游标偏移</div><div class="v">${ah.audit_cursor_offset||0}</div></div>
       <div><div class="k">WAL 最后可靠落盘</div><div class="v">${ah.wal_last_write_at?ago(ah.wal_last_write_at):"-"}</div></div>
       <div><div class="k">WAL 积压 / 最老等待</div><div class="v">${ah.wal_pending||0} 条 / ${ah.wal_oldest_wait_sec||0}s</div></div>
-      <div><div class="k">WAL 隔离 / 索引</div><div class="v">${ah.wal_quarantined_total||0} 个${ah.wal_index_error?" · "+esc(ah.wal_index_error):""}</div></div>
+      <div><div class="k">WAL 隔离 / 失败 / 索引</div><div class="v">${ah.wal_quarantined_total||0} 个 / ${ah.wal_quarantine_failed_total||0} 次${ah.wal_index_error?" · "+esc(ah.wal_index_error):""}</div></div>
       <div><div class="k">Spool 积压（高危）</div><div class="v">${ah.spool_pending||0}（${ah.spool_high_pending||0}） / ${Math.round((ah.spool_bytes||0)/1024)}KB</div></div>
       <div><div class="k">Spool 高危持久化失败</div><div class="v">${ah.spool_high_dropped_total||0}</div></div>
+      <div><div class="k">Spool 隔离 / 失败 / 删除同步失败</div><div class="v">${ah.spool_quarantined_total||0} / ${ah.spool_quarantine_failed_total||0} / ${ah.spool_delete_sync_failed_total||0}</div></div>
       <div><div class="k">最近进程快照</div><div class="v">${ah.last_proc_snapshot_at?ago(ah.last_proc_snapshot_at):"-"}${ah.last_proc_snapshot_at&&!ah.last_proc_snapshot_complete?"（不完整）":""}</div></div>
       <div><div class="k">最近 maps / FD 深检</div><div class="v">${ah.last_maps_check_at?ago(ah.last_maps_check_at):"-"} / ${ah.last_fd_check_at?ago(ah.last_fd_check_at):"-"}</div></div>
       <div><div class="k">资源降级持续</div><div class="v">${ah.degraded_duration_sec?ah.degraded_duration_sec+"s":"无"}</div></div>

@@ -407,28 +407,29 @@ func Execute(args []string) int {
 		}
 		perf := rm.SampleWithProfile(now, queueLen, queueCap, queueDropped, 0, auditLost,
 			scanDur, scanCount, deepSkipped, SampleProfile{
-				Coverage:         coverage,
-				MaxScanMS:        scanDur.Milliseconds(),
-				WALPending:       rel.WALPending,
-				WALMaxPending:    rel.WALMaxPending,
-				WALBytes:         rel.WALBytes,
-				WALOldestWaitSec: rel.WALOldestWaitSec,
-				WALFailed:        rel.HighPersistFailed,
-				WALWriteFailed:   rel.WALWriteFailed,
-				WALReadFailed:    rel.WALReadFailed,
-				WALCorrupted:     rel.WALCorrupted,
-				WALQuarantined:   rel.WALQuarantined,
-				WALIndexFailed:   rel.WALIndexFailed,
-				WALSyncFailed:    rel.WALSyncFailed,
-				WALRetry:         rel.WALRetry,
-				WALCapacityPct:   rel.WALCapacityPercent,
-				WALNearFull:      rel.WALNearFull,
-				HighEnqueued:     rel.HighEnqueued,
-				HighPersisted:    rel.HighPersisted,
-				HighReported:     rel.HighReported,
-				HighAcked:        rel.HighAcked,
-				HighLost:         rel.HighLost,
-				LowLost:          rel.LowLost,
+				Coverage:            coverage,
+				MaxScanMS:           scanDur.Milliseconds(),
+				WALPending:          rel.WALPending,
+				WALMaxPending:       rel.WALMaxPending,
+				WALBytes:            rel.WALBytes,
+				WALOldestWaitSec:    rel.WALOldestWaitSec,
+				WALFailed:           rel.HighPersistFailed,
+				WALWriteFailed:      rel.WALWriteFailed,
+				WALReadFailed:       rel.WALReadFailed,
+				WALCorrupted:        rel.WALCorrupted,
+				WALQuarantined:      rel.WALQuarantined,
+				WALQuarantineFailed: rel.WALQuarantineFailed,
+				WALIndexFailed:      rel.WALIndexFailed,
+				WALSyncFailed:       rel.WALSyncFailed,
+				WALRetry:            rel.WALRetry,
+				WALCapacityPct:      rel.WALCapacityPercent,
+				WALNearFull:         rel.WALNearFull,
+				HighEnqueued:        rel.HighEnqueued,
+				HighPersisted:       rel.HighPersisted,
+				HighReported:        rel.HighReported,
+				HighAcked:           rel.HighAcked,
+				HighLost:            rel.HighLost,
+				LowLost:             rel.LowLost,
 			})
 		status.Perf = perf
 		status.AgentHealth = buildAgentHealth(now, opt, tailer, pump, procRes, rm)
@@ -752,6 +753,7 @@ func drainSpoolWithAck(ctx context.Context, opt Options, maxFiles int) (int, []s
 		return names[i] < names[j]
 	})
 	sent := 0
+	deleted := 0
 	var acked []string
 	for _, name := range names {
 		if maxFiles > 0 && sent >= maxFiles {
@@ -760,12 +762,15 @@ func drainSpoolWithAck(ctx context.Context, opt Options, maxFiles int) (int, []s
 		path := filepath.Join(opt.SpoolDir, name)
 		_, data, ok := spoolRead(path)
 		if !ok {
-			spoolDelete(opt.SpoolDir, path)
+			// payload_hash 校验失败 / 文件损坏：移入 quarantine 保留证据，不直接删除也不无限重试。
+			spoolQuarantine(opt.SpoolDir, path, "spool 校验失败（JSON 损坏或 payload_hash 不匹配）")
 			continue
 		}
 		if strings.HasPrefix(name, "anomaly-") {
 			var ar model.AnomalyReport
 			if err := json.Unmarshal(data, &ar); err != nil {
+				// 文件校验通过但结构不兼容/损坏：隔离并记录原因，避免永久积压反复解析。
+				spoolQuarantine(opt.SpoolDir, path, "JSON 解析失败（报告结构不兼容或损坏）: "+err.Error())
 				continue
 			}
 			if err := pushAnomalies(ctx, opt, &ar); err != nil {
@@ -776,33 +781,45 @@ func drainSpoolWithAck(ctx context.Context, opt Options, maxFiles int) (int, []s
 					acked = append(acked, ev.SourceEventID)
 				}
 			}
-			spoolDelete(opt.SpoolDir, path)
+			if spoolDelete(opt.SpoolDir, path) {
+				deleted++
+			}
 			sent++
 			continue
 		}
 		if strings.HasPrefix(name, "incident-") {
 			var ir model.IncidentReport
 			if err := json.Unmarshal(data, &ir); err != nil {
+				spoolQuarantine(opt.SpoolDir, path, "JSON 解析失败（入侵节点报告结构不兼容或损坏）: "+err.Error())
 				continue
 			}
 			if err := pushIncidents(ctx, opt, &ir); err != nil {
 				break
 			}
 			acked = append(acked, highSignalIDs(ir.Nodes)...)
-			spoolDelete(opt.SpoolDir, path)
+			if spoolDelete(opt.SpoolDir, path) {
+				deleted++
+			}
 			sent++
 			continue
 		}
 		var rep model.AgentReport
 		if err := json.Unmarshal(data, &rep); err != nil {
+			spoolQuarantine(opt.SpoolDir, path, "JSON 解析失败（完整报告结构不兼容或损坏）: "+err.Error())
 			continue
 		}
 		rep.Trigger = "retry"
 		if err := pushReport(ctx, opt, &rep); err != nil {
 			break // 服务端仍不可用，下周期再试
 		}
-		spoolDelete(opt.SpoolDir, path)
+		if spoolDelete(opt.SpoolDir, path) {
+			deleted++
+		}
 		sent++
+	}
+	if deleted > 0 {
+		// 批量删除后统一 fsync spool 目录一次；失败计入指标（重启后可能重复上报，服务端需幂等）。
+		syncSpoolDir(opt.SpoolDir)
 	}
 	return sent, acked
 }
@@ -812,7 +829,7 @@ func drainSpoolWithAck(ctx context.Context, opt Options, maxFiles int) (int, []s
 func buildAgentHealth(now time.Time, opt Options, tailer *behavior.AuditTailer, pump *auditPump, procRes behavior.ProcScanResult, rm *ResourceManager) *model.AgentHealth {
 	ah := &model.AgentHealth{
 		LastProcSnapshotAt:       procRes.LastSnapshotAt,
-		LastProcSnapshotComplete: procRes.SnapshotComplete,
+		LastProcSnapshotComplete: procRes.LastSnapshotComplete,
 		LastMapsCheckAt:          procRes.LastMapsCheck,
 		LastFDCheckAt:            procRes.LastFDCheck,
 	}
@@ -838,6 +855,9 @@ func buildAgentHealth(now time.Time, opt Options, tailer *behavior.AuditTailer, 
 	ah.SpoolBytes = st.Bytes
 	ah.SpoolHighBytes = st.HighBytes
 	ah.SpoolHighDropped = st.HighDropped
+	ah.SpoolQuarantined = st.Quarantined
+	ah.SpoolQuarantineFailed = st.QuarantineFailed
+	ah.SpoolDeleteSyncFailed = st.DeleteSyncFailed
 	if rm != nil {
 		if since := rm.DegradedSince(); !since.IsZero() {
 			ah.DegradedSince = since

@@ -39,6 +39,12 @@ var (
 	// spoolHighDropped 高危事件因容量/目录同步失败未能持久化的次数。
 	// 高危事件不淘汰旧高危事件：满时拒绝新事件，并通过独立告警暴露"高危也可能无法保存"。
 	spoolHighDropped int64
+	// spoolQuarantined 移入 quarantine 的损坏/无法解析 spool 文件数（原始证据保留，不删除）。
+	spoolQuarantined int64
+	// spoolQuarantineFailed 隔离操作自身失败次数（rename/目录 fsync/meta 写入）。
+	spoolQuarantineFailed int64
+	// spoolDeleteSyncFailed spool 批量删除后目录 fsync 失败次数（可能导致重启后重复上报）。
+	spoolDeleteSyncFailed int64
 )
 
 // SpoolDropped 返回因磁盘容量保护未能持久化/被淘汰的普通事件数。
@@ -46,6 +52,15 @@ func SpoolDropped() int64 { return atomic.LoadInt64(&spoolDropped) }
 
 // SpoolHighDropped 返回未能持久化的高危事件数（容量耗尽/目录 fsync 失败）。
 func SpoolHighDropped() int64 { return atomic.LoadInt64(&spoolHighDropped) }
+
+// SpoolQuarantined 返回被移入 quarantine 的损坏/无法解析 spool 文件数。
+func SpoolQuarantined() int64 { return atomic.LoadInt64(&spoolQuarantined) }
+
+// SpoolQuarantineFailed 返回隔离操作自身失败次数。
+func SpoolQuarantineFailed() int64 { return atomic.LoadInt64(&spoolQuarantineFailed) }
+
+// SpoolDeleteSyncFailed 返回 spool 删除后目录 fsync 失败次数。
+func SpoolDeleteSyncFailed() int64 { return atomic.LoadInt64(&spoolDeleteSyncFailed) }
 
 // spoolMetadata 结构化事件元数据：恢复时按真实事件等级判断优先级，而非仅凭文件名。
 type spoolMetadata struct {
@@ -72,14 +87,17 @@ type spoolFile struct {
 
 // SpoolStats spool 积压与容量快照（用于 Agent 自身健康状态上报）。
 type SpoolStats struct {
-	Pending       int
-	HighPending   int
-	NormalPending int
-	Bytes         int64
-	HighBytes     int64
-	NormalBytes   int64
-	Dropped       int64
-	HighDropped   int64
+	Pending          int
+	HighPending      int
+	NormalPending    int
+	Bytes            int64
+	HighBytes        int64
+	NormalBytes      int64
+	Dropped          int64
+	HighDropped      int64
+	Quarantined      int64
+	QuarantineFailed int64
+	DeleteSyncFailed int64
 }
 
 // spoolIndex 单个 spool 目录的增量容量索引。
@@ -251,11 +269,16 @@ func spoolWriteBytes(dir, prefix string, data []byte, highRisk bool, maxBytes in
 		highLimit = maxBytes
 	}
 	if highRisk {
+		// 先检查高危独立预算：预算已满时直接拒绝，不先淘汰普通事件造成不必要的数据损失。
+		if idx.highBytes+size > highLimit {
+			return drop(fmt.Errorf("%w（高危事件未持久化：高危 %d/%d 字节，总计 %d/%d 字节）",
+				errSpoolFull, idx.highBytes+size, highLimit, idx.normalBytes+idx.highBytes, maxBytes))
+		}
 		// 高危事件只淘汰可丢弃的普通事件，绝不淘汰其他高危事件（未确认证据不可被容量机制删除）。
 		if idx.normalBytes+idx.highBytes+size > maxBytes {
 			idx.evictNormalLocked(maxBytes - size)
 		}
-		if idx.highBytes+size > highLimit || idx.normalBytes+idx.highBytes+size > maxBytes {
+		if idx.normalBytes+idx.highBytes+size > maxBytes {
 			return drop(fmt.Errorf("%w（高危事件未持久化：高危 %d/%d 字节，总计 %d/%d 字节）",
 				errSpoolFull, idx.highBytes+size, highLimit, idx.normalBytes+idx.highBytes+size, maxBytes))
 		}
@@ -350,9 +373,15 @@ func (idx *spoolIndex) scanLocked(now time.Time) error {
 		}
 		meta, _, ok := spoolRead(p)
 		if !ok {
-			// 完整性校验失败或元数据损坏：视为不可用并清理，避免重复上报损坏内容。
+			// 完整性校验失败或元数据损坏：移入 quarantine 保留证据（不直接删除），
+			// 尤其 incident spool 含入侵节点/进程链/关联信号，WAL 原始事件未必能完整重建。
 			atomic.AddInt64(&spoolDropped, 1)
-			_ = os.Remove(p)
+			if _, qerr := quarantineFile("spool", p, filepath.Join(idx.dir, "quarantine"),
+				"spool 文件校验失败（JSON 损坏或 payload_hash 不匹配）", syncDirFn); qerr != nil {
+				atomic.AddInt64(&spoolQuarantineFailed, 1)
+			} else {
+				atomic.AddInt64(&spoolQuarantined, 1)
+			}
 			continue
 		}
 		hr := spoolIsHigh(meta, name)
@@ -410,13 +439,29 @@ func (idx *spoolIndex) evictNormalLocked(target int64) {
 			evicted++
 		}
 	}
+	if evicted > 0 {
+		// 批量淘汰后统一同步目录一次，避免逐文件 fsync。
+		if err := syncDirFn(idx.dir); err != nil {
+			atomic.AddInt64(&spoolDeleteSyncFailed, 1)
+		}
+	}
 }
 
-// spoolDelete 删除单个 spool 文件并同步更新索引（补发成功后调用）。
-func spoolDelete(dir, path string) {
-	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-		return
+// spoolDelete 删除单个 spool 文件并增量更新容量索引；返回是否实际删除。
+// 不在内部 fsync 目录：由批量删除调用方统一 fsync 一次，避免逐文件磁盘同步开销。
+func spoolDelete(dir, path string) bool {
+	removed := false
+	if err := os.Remove(path); err == nil || os.IsNotExist(err) {
+		removed = true
+	} else {
+		return false
 	}
+	spoolForget(dir, path)
+	return removed
+}
+
+// spoolForget 仅从容量索引移除记录（不删除磁盘文件，用于已移入 quarantine 的文件）。
+func spoolForget(dir, path string) {
 	idx := spoolIndexFor(dir)
 	idx.mu.Lock()
 	if f, ok := idx.files[path]; ok {
@@ -437,6 +482,23 @@ func spoolDelete(dir, path string) {
 	idx.mu.Unlock()
 }
 
+// spoolQuarantine 将损坏/无法解析的 spool 文件移入 quarantine（统一隔离流程，保留证据）并更新索引。
+func spoolQuarantine(dir, path, reason string) {
+	if _, err := quarantineFile("spool", path, filepath.Join(dir, "quarantine"), reason, syncDirFn); err != nil {
+		atomic.AddInt64(&spoolQuarantineFailed, 1)
+	} else {
+		atomic.AddInt64(&spoolQuarantined, 1)
+	}
+	spoolForget(dir, path)
+}
+
+// syncSpoolDir 批量删除/变更后统一同步 spool 目录；失败计数供健康告警（可能导致重启后重复上报）。
+func syncSpoolDir(dir string) {
+	if err := syncDirFn(dir); err != nil {
+		atomic.AddInt64(&spoolDeleteSyncFailed, 1)
+	}
+}
+
 // spoolSnapshot 返回 spool 积压与容量快照（心跳健康状态使用；只在索引到期时校准一次）。
 func spoolSnapshot(dir string) SpoolStats {
 	idx := spoolIndexFor(dir)
@@ -444,11 +506,14 @@ func spoolSnapshot(dir string) SpoolStats {
 	defer idx.mu.Unlock()
 	_ = idx.prepareLocked(time.Now())
 	st := SpoolStats{
-		Bytes:       idx.normalBytes + idx.highBytes,
-		HighBytes:   idx.highBytes,
-		NormalBytes: idx.normalBytes,
-		Dropped:     SpoolDropped(),
-		HighDropped: SpoolHighDropped(),
+		Bytes:            idx.normalBytes + idx.highBytes,
+		HighBytes:        idx.highBytes,
+		NormalBytes:      idx.normalBytes,
+		Dropped:          SpoolDropped(),
+		HighDropped:      SpoolHighDropped(),
+		Quarantined:      SpoolQuarantined(),
+		QuarantineFailed: SpoolQuarantineFailed(),
+		DeleteSyncFailed: SpoolDeleteSyncFailed(),
 	}
 	for _, f := range idx.files {
 		st.Pending++
@@ -486,7 +551,10 @@ func spoolRead(path string) (spoolMetadata, []byte, bool) {
 		}
 		return env.spoolMetadata, payload, true
 	}
-	// 旧版裸 JSON：从内容推断严重度，不依赖文件名。
+	// 旧版裸 JSON：仅当内容是合法 JSON 时才接受，否则判定损坏（避免任意垃圾字节被当作报告反复上报）。
+	if !json.Valid(data) {
+		return spoolMetadata{}, nil, false
+	}
 	sev, eventID := inferSeverity(data)
 	return spoolMetadata{
 		EventID:   eventID,

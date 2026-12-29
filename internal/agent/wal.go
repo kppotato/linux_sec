@@ -54,15 +54,8 @@ type WALBacklog struct {
 	IndexError  string
 	// SyncFailed 目录 fsync 失败次数。
 	SyncFailed int64
-}
-
-// quarantineRecord 隔离记录：记录文件名、大小、发现时间、原因，便于人工恢复与离线分析。
-type quarantineRecord struct {
-	File          string    `json:"file"`
-	QuarantinedAs string    `json:"quarantined_as"`
-	Size          int64     `json:"size"`
-	DiscoveredAt  time.Time `json:"discovered_at"`
-	Reason        string    `json:"reason"`
+	// QuarantineFailed 隔离操作自身（rename / 目录 fsync / meta 写入）失败次数。
+	QuarantineFailed int64
 }
 
 // walNearFullPercent WAL 磁盘占用达到该百分比时发出容量预警（不删除任何已落盘高危证据）。
@@ -72,26 +65,27 @@ const walNearFullPercent = 80.0
 // 高危事件在 audit 游标提交前必须先写入 WAL 并同步落盘；服务端 ACK 后才删除。
 // WAL 是高危事件的权威待发送队列：内存队列只是缓存，每次 Drain 后按顺序从 WAL 分页补充。
 type eventWAL struct {
-	mu          sync.Mutex
-	dir         string
-	maxBytes    int64
-	entries     map[string]*walEntry // event_id -> 索引项
-	order       []string             // 写入/恢复顺序（FIFO）；已 ACK 的条目惰性跳过
-	bytes       int64
-	written     int64
-	failed      int64
-	writeFailed int64
-	readFailed  int64
-	corrupted   int64
-	acked       int64
-	replayed    int64
-	maxPending  int
-	indexed     bool
-	indexFailed int64
-	indexErr    string
-	quarantined int64
-	syncFailed  int64
-	lastWriteAt time.Time
+	mu               sync.Mutex
+	dir              string
+	maxBytes         int64
+	entries          map[string]*walEntry // event_id -> 索引项
+	order            []string             // 写入/恢复顺序（FIFO）；已 ACK 的条目惰性跳过
+	bytes            int64
+	written          int64
+	failed           int64
+	writeFailed      int64
+	readFailed       int64
+	corrupted        int64
+	acked            int64
+	replayed         int64
+	maxPending       int
+	indexed          bool
+	indexFailed      int64
+	indexErr         string
+	quarantined      int64
+	quarantineFailed int64
+	syncFailed       int64
+	lastWriteAt      time.Time
 	// dirty 表示存在已 rename 但尚未成功目录 fsync 的文件：下次写批次必须重试目录同步。
 	dirty bool
 	seq   uint64
@@ -121,41 +115,16 @@ func walEventID(ev model.BehaviorEvent) string {
 		ev.Rule, ev.Time.UnixNano(), ev.Target, ev.Detail, ev.Severity)))[:32]
 }
 
-// quarantineLocked 把损坏/重复的 WAL 文件移入 <wal>/quarantine 并写元数据记录，保留原始证据不删除。
+// quarantineLocked 把损坏/重复的 WAL 文件移入 <wal>/quarantine（统一隔离流程：
+// rename → fsync 原目录 → fsync 隔离目录 → 写 meta.json 并 fsync → fsync 隔离目录），
+// 保留原始证据不删除；隔离自身任一步失败都计入 quarantineFailed 供健康告警。
 func (w *eventWAL) quarantineLocked(path, reason string) {
-	qdir := filepath.Join(w.dir, "quarantine")
 	if w.dir == "" {
-		w.quarantined++
 		return
 	}
-	if err := os.MkdirAll(qdir, 0o755); err != nil {
-		// 隔离目录不可写：保留原文件原地不动（绝不删除证据），仅计数告警。
-		w.quarantined++
+	if _, err := quarantineFile("wal", path, filepath.Join(w.dir, "quarantine"), reason, syncDirFn); err != nil {
+		w.quarantineFailed++
 		return
-	}
-	info, _ := os.Stat(path)
-	base := filepath.Base(path)
-	dst := filepath.Join(qdir, base)
-	if _, err := os.Stat(dst); err == nil {
-		dst = filepath.Join(qdir, fmt.Sprintf("%s.%d", base, time.Now().UnixNano()))
-	}
-	if err := os.Rename(path, dst); err != nil {
-		w.quarantined++
-		return
-	}
-	size := int64(0)
-	if info != nil {
-		size = info.Size()
-	}
-	rec := quarantineRecord{
-		File:          base,
-		QuarantinedAs: filepath.Base(dst),
-		Size:          size,
-		DiscoveredAt:  time.Now().UTC(),
-		Reason:        reason,
-	}
-	if b, err := json.MarshalIndent(rec, "", "  "); err == nil {
-		_ = os.WriteFile(dst+".meta.json", b, 0o600)
 	}
 	w.quarantined++
 }
@@ -240,6 +209,13 @@ func (w *eventWAL) ensureIndexLocked() error {
 		w.entries[id] = &walEntry{id: id, path: p, size: info.Size(), createdAt: createdAt}
 		w.order = append(w.order, id)
 		w.bytes += info.Size()
+		// 重启后从已有 WAL 文件恢复最近写入时间（避免健康面板显示无成功写入时间）。
+		if mt := info.ModTime(); mt.After(w.lastWriteAt) {
+			w.lastWriteAt = mt
+		}
+		if createdAt.After(w.lastWriteAt) {
+			w.lastWriteAt = createdAt
+		}
 		if len(w.entries) > w.maxPending {
 			w.maxPending = len(w.entries)
 		}
@@ -571,6 +547,8 @@ func (w *eventWAL) LastWriteAt() time.Time {
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	// 首次访问时先建立索引：从已有 WAL 文件恢复最近写入时间，避免重启后显示为空。
+	_ = w.ensureIndexLocked()
 	return w.lastWriteAt
 }
 
@@ -594,17 +572,18 @@ func (w *eventWAL) Backlog() WALBacklog {
 	defer w.mu.Unlock()
 	_ = w.ensureIndexLocked()
 	b := WALBacklog{
-		Pending:     len(w.entries),
-		MaxPending:  w.maxPending,
-		Bytes:       w.bytes,
-		MaxBytes:    w.maxBytes,
-		ReadFailed:  w.readFailed,
-		Corrupted:   w.corrupted,
-		WriteFailed: w.writeFailed,
-		Quarantined: w.quarantined,
-		IndexFailed: w.indexFailed,
-		IndexError:  w.indexErr,
-		SyncFailed:  w.syncFailed,
+		Pending:          len(w.entries),
+		MaxPending:       w.maxPending,
+		Bytes:            w.bytes,
+		MaxBytes:         w.maxBytes,
+		ReadFailed:       w.readFailed,
+		Corrupted:        w.corrupted,
+		WriteFailed:      w.writeFailed,
+		Quarantined:      w.quarantined,
+		IndexFailed:      w.indexFailed,
+		IndexError:       w.indexErr,
+		SyncFailed:       w.syncFailed,
+		QuarantineFailed: w.quarantineFailed,
 	}
 	if w.maxBytes > 0 {
 		b.CapacityPercent = float64(w.bytes) * 100 / float64(w.maxBytes)

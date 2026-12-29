@@ -58,10 +58,19 @@ func TestProcStateResultTimestamps(t *testing.T) {
 	if res.LastSnapshotAt.IsZero() || res.LastMapsCheck.IsZero() || res.LastFDCheck.IsZero() {
 		t.Fatalf("应记录最近快照/maps/FD 检查时间: %+v", res)
 	}
-	// 深检暂停（critical）时保留上次时间，不清零。
+	if !res.LastSnapshotComplete {
+		t.Fatalf("完整枚举后 LastSnapshotComplete 应为 true: %+v", res)
+	}
+	// 深检暂停（critical）时保留上次时间，不清零；当前轮 SnapshotComplete=false 但最近一次快照仍完整。
 	_ = w.ObserveWithBudget(root, "h", now.Add(time.Minute), nil, false)
 	res = w.ScanResult()
 	if res.LastSnapshotAt.IsZero() || res.LastMapsCheck.IsZero() {
 		t.Fatalf("暂停深检时应保留最近一次检查时间: %+v", res)
+	}
+	if res.SnapshotComplete {
+		t.Fatalf("暂停深检轮次 SnapshotComplete 应为 false")
+	}
+	if !res.LastSnapshotComplete {
+		t.Fatalf("暂停深检不应改变最近一次实际快照的完整性: %+v", res)
 	}
 }

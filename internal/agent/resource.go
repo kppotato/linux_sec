@@ -132,28 +132,29 @@ func NewResourceManager(root *fsutil.Root, limits ResourceLimits, enabled bool) 
 
 // SampleProfile 补充本轮覆盖率、单轮最长耗时与高危可靠性统计。
 type SampleProfile struct {
-	Coverage         *model.ProcCoverage
-	MaxScanMS        int64
-	WALPending       int
-	WALMaxPending    int
-	WALBytes         int64
-	WALOldestWaitSec int64
-	WALFailed        int64
-	WALWriteFailed   int64
-	WALReadFailed    int64
-	WALCorrupted     int64
-	WALQuarantined   int64
-	WALIndexFailed   int64
-	WALSyncFailed    int64
-	WALRetry         int64
-	WALCapacityPct   float64
-	WALNearFull      bool
-	HighEnqueued     int64
-	HighPersisted    int64
-	HighReported     int64
-	HighAcked        int64
-	HighLost         int64
-	LowLost          int64
+	Coverage            *model.ProcCoverage
+	MaxScanMS           int64
+	WALPending          int
+	WALMaxPending       int
+	WALBytes            int64
+	WALOldestWaitSec    int64
+	WALFailed           int64
+	WALWriteFailed      int64
+	WALReadFailed       int64
+	WALCorrupted        int64
+	WALQuarantined      int64
+	WALQuarantineFailed int64
+	WALIndexFailed      int64
+	WALSyncFailed       int64
+	WALRetry            int64
+	WALCapacityPct      float64
+	WALNearFull         bool
+	HighEnqueued        int64
+	HighPersisted       int64
+	HighReported        int64
+	HighAcked           int64
+	HighLost            int64
+	LowLost             int64
 }
 
 // Sample 采集一次自身指标并更新三态模式（带滞回）。
@@ -210,6 +211,9 @@ func (rm *ResourceManager) SampleWithProfile(now time.Time, queueLen, queueCap i
 		QueueDropped:              queueDropped,
 		SpoolDropped:              SpoolDropped(),
 		SpoolHighDropped:          SpoolHighDropped(),
+		SpoolQuarantined:          SpoolQuarantined(),
+		SpoolQuarantineFailed:     SpoolQuarantineFailed(),
+		SpoolDeleteSyncFailed:     SpoolDeleteSyncFailed(),
 		WALPending:                profile.WALPending,
 		WALMaxPending:             profile.WALMaxPending,
 		WALBytes:                  profile.WALBytes,
@@ -219,6 +223,7 @@ func (rm *ResourceManager) SampleWithProfile(now time.Time, queueLen, queueCap i
 		WALReadFailed:             profile.WALReadFailed,
 		WALCorrupted:              profile.WALCorrupted,
 		WALQuarantined:            profile.WALQuarantined,
+		WALQuarantineFailed:       profile.WALQuarantineFailed,
 		WALIndexFailed:            profile.WALIndexFailed,
 		WALSyncFailed:             profile.WALSyncFailed,
 		WALRetry:                  profile.WALRetry,
@@ -624,7 +629,7 @@ func EvaluateCollectHealth(cs *model.CollectStatus, perf *model.PerfStatus, scan
 	}
 	if perf != nil && perf.Mode == string(ModeCritical) {
 		confidence = model.ConfidenceBudgetSkipped
-		if perf.WALPersistFailed > 0 || perf.HighEventLost > 0 || perf.WALCorrupted > 0 || perf.WALIndexFailed > 0 || perf.SpoolHighDropped > 0 {
+		if perf.WALPersistFailed > 0 || perf.HighEventLost > 0 || perf.WALCorrupted > 0 || perf.WALIndexFailed > 0 || perf.WALQuarantineFailed > 0 || perf.SpoolHighDropped > 0 || perf.SpoolQuarantined > 0 || perf.SpoolQuarantineFailed > 0 {
 			confidence = model.ConfidencePersistFailed
 		}
 		reasons = append(reasons, "严重资源压力：已暂停非关键深度检查，仅保留核心事件采集")
@@ -632,7 +637,7 @@ func EvaluateCollectHealth(cs *model.CollectStatus, perf *model.PerfStatus, scan
 	}
 	if cs.Degraded || cs.ProcessSource.State == "degraded" || (perf != nil && perf.Mode == string(ModePressure)) {
 		confidence = model.ConfidenceBudgetSkipped
-		if perf != nil && (perf.WALPersistFailed > 0 || perf.HighEventLost > 0 || perf.WALCorrupted > 0 || perf.WALIndexFailed > 0 || perf.SpoolHighDropped > 0) {
+		if perf != nil && (perf.WALPersistFailed > 0 || perf.HighEventLost > 0 || perf.WALCorrupted > 0 || perf.WALIndexFailed > 0 || perf.WALQuarantineFailed > 0 || perf.SpoolHighDropped > 0 || perf.SpoolQuarantined > 0 || perf.SpoolQuarantineFailed > 0) {
 			confidence = model.ConfidencePersistFailed
 		}
 		if perf != nil && perf.DegradeReason != "" {
@@ -668,11 +673,23 @@ func EvaluateCollectHealth(cs *model.CollectStatus, perf *model.PerfStatus, scan
 		if perf.SpoolHighDropped > 0 {
 			reasons = append(reasons, "高危事件 spool 持久化失败（高危 spool 已满或目录同步失败，未删除旧高危证据，需人工核查）")
 		}
+		if perf.SpoolQuarantined > 0 {
+			reasons = append(reasons, "spool 存在损坏/无法解析文件（已移入 quarantine 保留证据，需人工核查）")
+		}
+		if perf.SpoolQuarantineFailed > 0 {
+			reasons = append(reasons, "spool 隔离操作失败（原文件保留可恢复状态，需人工核查）")
+		}
+		if perf.SpoolDeleteSyncFailed > 0 {
+			reasons = append(reasons, "spool 删除后目录 fsync 失败（重启后可能重复上报，服务端需按事件/节点 ID 幂等）")
+		}
 		if perf.WALPersistFailed > 0 || perf.HighEventLost > 0 {
 			reasons = append(reasons, "高危事件 WAL 持久化失败（未提交对应 audit 游标，需人工核查）")
 		}
 		if perf.WALReadFailed > 0 || perf.WALCorrupted > 0 || perf.WALQuarantined > 0 {
 			reasons = append(reasons, "WAL 存在读取失败/损坏事件文件（已移入 quarantine 隔离并计数，原始证据保留，需人工核查）")
+		}
+		if perf.WALQuarantineFailed > 0 {
+			reasons = append(reasons, "WAL 隔离操作失败（rename/目录 fsync/meta 写入未全部成功，原文件保留可恢复状态）")
 		}
 		if perf.WALIndexFailed > 0 {
 			reasons = append(reasons, "WAL 索引初始化失败（未当作空 WAL，将持续重试扫描目录）")
@@ -699,7 +716,7 @@ func EvaluateCollectHealth(cs *model.CollectStatus, perf *model.PerfStatus, scan
 	if len(reasons) > 0 {
 		// 事件已发现但未可靠保存（WAL 持久化失败/损坏隔离/高危 spool 失败）优先标记为 persist_failed；
 		// 预算截断/深检跳过标记为 budget_skipped；其余局部降级为 partial。
-		if perf != nil && (perf.WALPersistFailed > 0 || perf.HighEventLost > 0 || perf.WALCorrupted > 0 || perf.WALIndexFailed > 0 || perf.SpoolHighDropped > 0) {
+		if perf != nil && (perf.WALPersistFailed > 0 || perf.HighEventLost > 0 || perf.WALCorrupted > 0 || perf.WALIndexFailed > 0 || perf.WALQuarantineFailed > 0 || perf.SpoolHighDropped > 0 || perf.SpoolQuarantined > 0 || perf.SpoolQuarantineFailed > 0) {
 			confidence = model.ConfidencePersistFailed
 		} else if scanTruncated || deepSkippedThisRound {
 			confidence = model.ConfidenceBudgetSkipped

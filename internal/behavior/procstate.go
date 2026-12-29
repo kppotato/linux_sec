@@ -156,8 +156,11 @@ type ProcScanResult struct {
 	Workers int
 	// LastSnapshotAt 最近一次进程枚举（/proc 快照）时间；LastMapsCheck / LastFDCheck 最近一次实际读取 maps / fd 的时间。
 	LastSnapshotAt time.Time
-	LastMapsCheck  time.Time
-	LastFDCheck    time.Time
+	// LastSnapshotComplete 最近一次实际完成的进程枚举是否完整（与 SnapshotComplete 区分：
+	// SnapshotComplete 仅表示当前轮次；深检暂停/未枚举轮次不改变 LastSnapshotComplete）。
+	LastSnapshotComplete bool
+	LastMapsCheck        time.Time
+	LastFDCheck          time.Time
 }
 
 // ProcStateWatcher 维护服务进程自身状态快照，diff 产生行为事件。
@@ -175,9 +178,10 @@ type ProcStateWatcher struct {
 	cursor      int                         // 服务进程轮转起点
 	lastRes     ProcScanResult
 	// 最近一次成功枚举/深检时间，用于 Agent 自身健康状态上报（深检暂停时仍保留上次时间）。
-	lastSnapshotAt time.Time
-	lastMapsAt     time.Time
-	lastFDAt       time.Time
+	lastSnapshotAt       time.Time
+	lastSnapshotComplete bool
+	lastMapsAt           time.Time
+	lastFDAt             time.Time
 }
 
 // NewProcStateWatcher 创建服务进程自身状态监测器（默认上限）。
@@ -241,7 +245,8 @@ func (w *ProcStateWatcher) ObserveWithBudget(root *fsutil.Root, hostID string, n
 		w.skipped += int64(len(w.prev))
 		w.lastRes = ProcScanResult{
 			Complete: false, SnapshotComplete: false, DeepScanComplete: false, Truncated: true, Skipped: len(w.prev),
-			LastSnapshotAt: w.lastSnapshotAt, LastMapsCheck: w.lastMapsAt, LastFDCheck: w.lastFDAt,
+			LastSnapshotAt: w.lastSnapshotAt, LastSnapshotComplete: w.lastSnapshotComplete,
+			LastMapsCheck: w.lastMapsAt, LastFDCheck: w.lastFDAt,
 		}
 		return nil
 	}
@@ -249,6 +254,9 @@ func (w *ProcStateWatcher) ObserveWithBudget(root *fsutil.Root, hostID string, n
 	if result.SnapshotComplete {
 		w.lastSnapshotAt = now
 	}
+	// 最近一次实际完成枚举的完整性：只要本轮执行了枚举就更新（即使不完整，也如实反映最近一次快照状态）。
+	w.lastSnapshotComplete = result.SnapshotComplete
+	result.LastSnapshotComplete = w.lastSnapshotComplete
 	if result.MapsScanned > 0 {
 		w.lastMapsAt = now
 	}

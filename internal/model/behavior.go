@@ -202,6 +202,9 @@ type PerfStatus struct {
 	QueueDropped          int64         `json:"event_queue_dropped_total"`
 	SpoolDropped          int64         `json:"spool_dropped_total,omitempty"`
 	SpoolHighDropped      int64         `json:"spool_high_dropped_total,omitempty"`
+	SpoolQuarantined      int64         `json:"spool_quarantined_total,omitempty"`
+	SpoolQuarantineFailed int64         `json:"spool_quarantine_failed_total,omitempty"`
+	SpoolDeleteSyncFailed int64         `json:"spool_delete_sync_failed_total,omitempty"`
 	WALPending            int           `json:"wal_pending_total,omitempty"`
 	WALMaxPending         int           `json:"wal_pending_max,omitempty"`
 	WALBytes              int64         `json:"wal_bytes,omitempty"`
@@ -211,6 +214,7 @@ type PerfStatus struct {
 	WALReadFailed         int64         `json:"wal_read_failed_total,omitempty"`
 	WALCorrupted          int64         `json:"wal_corrupted_total,omitempty"`
 	WALQuarantined        int64         `json:"wal_quarantined_total,omitempty"`
+	WALQuarantineFailed   int64         `json:"wal_quarantine_failed_total,omitempty"`
 	WALIndexFailed        int64         `json:"wal_index_failed_total,omitempty"`
 	WALSyncFailed         int64         `json:"wal_sync_failed_total,omitempty"`
 	WALRetry              int64         `json:"wal_retry_total,omitempty"`
@@ -305,6 +309,9 @@ type AgentHealth struct {
 	SpoolBytes               int64     `json:"spool_bytes,omitempty"`
 	SpoolHighBytes           int64     `json:"spool_high_bytes,omitempty"`
 	SpoolHighDropped         int64     `json:"spool_high_dropped_total,omitempty"`
+	SpoolQuarantined         int64     `json:"spool_quarantined_total,omitempty"`
+	SpoolQuarantineFailed    int64     `json:"spool_quarantine_failed_total,omitempty"`
+	SpoolDeleteSyncFailed    int64     `json:"spool_delete_sync_failed_total,omitempty"`
 	LastProcSnapshotAt       time.Time `json:"last_proc_snapshot_at,omitempty"`
 	LastProcSnapshotComplete bool      `json:"last_proc_snapshot_complete,omitempty"`
 	LastMapsCheckAt          time.Time `json:"last_maps_check_at,omitempty"`
