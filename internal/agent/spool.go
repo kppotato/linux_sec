@@ -31,7 +31,12 @@ const (
 	spoolCalibrateInterval = 5 * time.Minute
 	spoolCalibrateOps      = 1024
 	spoolMaxEvictPerWrite  = 32
+	// spoolQuarantinePerRound 单轮（启动校准/补发/重试）最多隔离的异常 spool 文件数。
+	spoolQuarantinePerRound = 8
 )
+
+// spoolQuarantineHashBudgetPerRound 单轮隔离 SHA256 读取总字节预算（测试可调）。
+var spoolQuarantineHashBudgetPerRound int64 = 8 << 20
 
 var (
 	errSpoolFull   = errors.New("本地 spool 已达容量上限，普通事件未持久化")
@@ -380,6 +385,9 @@ func (idx *spoolIndex) scanLocked(now time.Time) error {
 	}
 	files := map[string]spoolFile{}
 	var normalBytes, highBytes int64
+	// 启动/校准扫描与运行期间隔离重试共用同一预算：超出本轮数量/哈希预算的异常文件保留在容量索引中
+	// （按高危保护、不参与淘汰），由后续补发/校准轮次继续隔离，避免启动恢复阶段集中处理几千个异常文件。
+	budget := newQuarantineBudget(spoolQuarantinePerRound, spoolQuarantineHashBudgetPerRound)
 	for _, e := range entries {
 		if e.IsDir() {
 			continue
@@ -402,17 +410,14 @@ func (idx *spoolIndex) scanLocked(now time.Time) error {
 			// 超过单文件上限的异常文件：不读取内容，直接隔离（避免把超大文件读入内存）。
 			atomic.AddInt64(&spoolDropped, 1)
 			atomic.AddInt64(&spoolOversized, 1)
-			res := quarantineFile("spool", p, filepath.Join(idx.dir, "quarantine"),
-				"spool 文件超过单文件上限（oversized）", syncDirFn)
-			if res.Err != nil {
-				atomic.AddInt64(&spoolQuarantineFailed, 1)
-			}
-			if res.NotFound {
-				atomic.AddInt64(&spoolMissing, 1)
+			if !budget.allowFile() {
+				sf := spoolFile{path: p, size: info.Size(), modTime: info.ModTime(), highRisk: true}
+				files[p] = sf
+				highBytes += sf.size
 				continue
 			}
-			if res.Moved {
-				atomic.AddInt64(&spoolQuarantined, 1)
+			res := spoolQuarantineFile(idx.dir, p, "spool 文件超过单文件上限（oversized）", info.Size(), budget)
+			if res.NotFound || res.Moved {
 				continue
 			}
 			sf := spoolFile{path: p, size: info.Size(), modTime: info.ModTime(), highRisk: true}
@@ -425,18 +430,14 @@ func (idx *spoolIndex) scanLocked(now time.Time) error {
 			// 完整性校验失败或元数据损坏：移入 quarantine 保留证据（不直接删除），
 			// 尤其 incident spool 含入侵节点/进程链/关联信号，WAL 原始事件未必能完整重建。
 			atomic.AddInt64(&spoolDropped, 1)
-			res := quarantineFile("spool", p, filepath.Join(idx.dir, "quarantine"),
-				"spool 文件校验失败（JSON 损坏或 payload_hash 不匹配）", syncDirFn)
-			if res.Err != nil {
-				atomic.AddInt64(&spoolQuarantineFailed, 1)
-			}
-			if res.NotFound {
-				// 文件在校验期间被外部删除：从容量索引移除并记录外部缺失。
-				atomic.AddInt64(&spoolMissing, 1)
+			if !budget.allowFile() {
+				sf := spoolFile{path: p, size: info.Size(), modTime: info.ModTime(), highRisk: true}
+				files[p] = sf
+				highBytes += sf.size
 				continue
 			}
-			if res.Moved {
-				atomic.AddInt64(&spoolQuarantined, 1)
+			res := spoolQuarantineFile(idx.dir, p, "spool 文件校验失败（JSON 损坏或 payload_hash 不匹配）", info.Size(), budget)
+			if res.NotFound || res.Moved {
 				continue
 			}
 			// 隔离失败且原文件仍在原目录：不得当作不存在，保留在容量索引中
@@ -555,21 +556,56 @@ func spoolForget(dir, path string) {
 // 与 WAL 使用同一判断：只有文件确实已移离原目录才从容量索引移除；rename 失败时原文件仍在，
 // 保留索引与容量占用并累计 quarantine_failed，避免高估可用空间。
 func spoolQuarantine(dir, path, reason string) {
-	res := quarantineFile("spool", path, filepath.Join(dir, "quarantine"), reason, syncDirFn)
+	size := int64(0)
+	if info, err := os.Stat(path); err == nil {
+		size = info.Size()
+	}
+	res := spoolQuarantineFile(dir, path, reason, size, nil)
+	if res.NotFound || res.Moved {
+		spoolForget(dir, path)
+	}
+}
+
+// spoolQuarantineFile 按单轮预算执行隔离并计数（不更新容量索引，由调用方决定是否 forget）。
+// 哈希预算不足时仍移动隔离但跳过/截断 SHA256（标记 sha256_incomplete）。
+func spoolQuarantineFile(dir, path, reason string, size int64, budget *quarantineBudget) QuarantineResult {
+	maxHash := quarantineHashMaxBytes
+	if budget != nil {
+		maxHash = budget.hashLimit()
+	}
+	res := quarantineFileLimit("spool", path, filepath.Join(dir, "quarantine"), reason, syncDirFn, maxHash)
+	if budget != nil {
+		budget.spend(size)
+	}
 	if res.Err != nil {
 		atomic.AddInt64(&spoolQuarantineFailed, 1)
 	}
 	if res.NotFound {
-		// 文件已不存在（外部删除/并发删除）：从容量索引移除并记录外部缺失。
+		// 文件已不存在（外部删除/并发删除）：记录外部缺失。
 		atomic.AddInt64(&spoolMissing, 1)
+		return res
+	}
+	if res.Moved {
+		atomic.AddInt64(&spoolQuarantined, 1)
+	}
+	return res
+}
+
+// spoolQuarantineBudget 补发路径使用的预算化隔离：受单轮数量/哈希预算约束，
+// 返回是否已处理（移动/不存在/失败）。预算耗尽时返回 false，文件保留待下轮处理。
+func spoolQuarantineBudget(dir, path, reason string, budget *quarantineBudget) bool {
+	if budget != nil && !budget.allowFile() {
+		return false
+	}
+	size := int64(0)
+	if info, err := os.Stat(path); err == nil {
+		size = info.Size()
+	}
+	res := spoolQuarantineFile(dir, path, reason, size, budget)
+	if res.NotFound || res.Moved {
 		spoolForget(dir, path)
-		return
 	}
-	if !res.Moved {
-		return
-	}
-	atomic.AddInt64(&spoolQuarantined, 1)
-	spoolForget(dir, path)
+	return true
 }
 
 // syncSpoolDir 批量删除/变更后统一同步 spool 目录；失败计数并记录时间，

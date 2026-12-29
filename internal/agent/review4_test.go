@@ -38,11 +38,19 @@ func TestWALQuarantineFailureKeepsIndexOnPending(t *testing.T) {
 		t.Fatal(err)
 	}
 	blocker := blockQuarantineDir(t, dir)
+	// 第一次 Pending：正常读取循环发现损坏只标记 pendingQuarantine，不在本轮直接隔离。
 	if got := len(w.Pending(0, nil)); got != 0 {
 		t.Fatalf("损坏文件不应产出事件: %d", got)
 	}
 	pending, _, _, _, _ := w.Stats()
 	b := w.Backlog()
+	if pending != 1 || b.Bytes <= 0 || b.Quarantined != 0 {
+		t.Fatalf("损坏文件应标记待隔离并保留索引与容量占用: pending=%d bytes=%d %+v", pending, b.Bytes, b)
+	}
+	// 第二次 Pending：独立隔离重试调度器尝试隔离，但隔离目录被阻塞 → 失败保留索引。
+	_ = w.Pending(0, nil)
+	pending, _, _, _, _ = w.Stats()
+	b = w.Backlog()
 	if pending != 1 || b.Bytes <= 0 {
 		t.Fatalf("隔离失败（文件未移走）时应保留索引与容量占用: pending=%d bytes=%d", pending, b.Bytes)
 	}

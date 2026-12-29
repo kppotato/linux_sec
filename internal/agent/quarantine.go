@@ -20,6 +20,59 @@ var quarantineHashMaxBytes int64 = 8 << 20
 // quarantineSeq 隔离目标文件名冲突时的唯一序号（配合纳秒时间戳与存在性检查，不覆盖已有证据）。
 var quarantineSeq uint64
 
+// quarantineBudget 单轮隔离预算：限制每轮隔离文件数量与 SHA256 读取总字节，
+// 启动扫描与运行期间隔离重试统一使用，避免一次建立索引/补发顺带处理几千个异常文件。
+type quarantineBudget struct {
+	MaxFiles     int
+	MaxHashBytes int64
+	Files        int
+	HashBytes    int64
+}
+
+func newQuarantineBudget(maxFiles int, maxHashBytes int64) *quarantineBudget {
+	return &quarantineBudget{MaxFiles: maxFiles, MaxHashBytes: maxHashBytes}
+}
+
+// allowFile 本轮是否还允许执行下一个隔离操作。
+func (b *quarantineBudget) allowFile() bool {
+	if b == nil {
+		return true
+	}
+	return b.MaxFiles <= 0 || b.Files < b.MaxFiles
+}
+
+// hashLimit 返回本次隔离允许读取用于计算 SHA256 的最大字节数：
+// 剩余预算不足时返回较小值（0 表示跳过哈希并标记 sha256_incomplete，但仍移动隔离）。
+func (b *quarantineBudget) hashLimit() int64 {
+	if b == nil || b.MaxHashBytes <= 0 {
+		return quarantineHashMaxBytes
+	}
+	rem := b.MaxHashBytes - b.HashBytes
+	if rem <= 0 {
+		return 0
+	}
+	if quarantineHashMaxBytes > 0 && rem > quarantineHashMaxBytes {
+		return quarantineHashMaxBytes
+	}
+	return rem
+}
+
+// spend 记录一次隔离操作的消耗（文件数 + 哈希读取字节，按单文件上限封顶）。
+func (b *quarantineBudget) spend(fileSize int64) {
+	if b == nil {
+		return
+	}
+	b.Files++
+	cost := fileSize
+	if cost < 0 {
+		cost = 0
+	}
+	if quarantineHashMaxBytes > 0 && cost > quarantineHashMaxBytes {
+		cost = quarantineHashMaxBytes
+	}
+	b.HashBytes += cost
+}
+
 // quarantineMeta 隔离记录：记录来源、原始文件名、大小、SHA256、发现时间与原因，便于人工恢复与离线取证。
 type quarantineMeta struct {
 	Source           string    `json:"source"` // wal / spool
@@ -166,7 +219,19 @@ func quarantineFileLimit(source, srcPath, qdir, reason string, syncFn func(strin
 	}
 	// 仅隔离时流式计算一次 SHA256（限量读取）；哈希失败/超限不影响隔离结果，也不重新移动证据。
 	hashStart := time.Now()
-	hash, hashBytes, hashIncomplete, hashErr := hashFileLimited(dst, maxHash)
+	var hash string
+	var hashBytes int64
+	var hashIncomplete bool
+	var hashErr error
+	if maxHash == 0 {
+		// 本轮哈希预算已耗尽：仍移动隔离，但跳过哈希并标记不完整。
+		hashIncomplete = true
+	} else {
+		if maxHash < 0 {
+			maxHash = quarantineHashMaxBytes
+		}
+		hash, hashBytes, hashIncomplete, hashErr = hashFileLimited(dst, maxHash)
+	}
 	hashDur := time.Since(hashStart).Milliseconds()
 	if hashErr != nil {
 		errs = append(errs, fmt.Errorf("读取隔离文件计算 SHA256 失败: %w", hashErr))

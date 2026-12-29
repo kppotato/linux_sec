@@ -755,20 +755,28 @@ func drainSpoolWithAck(ctx context.Context, opt Options, maxFiles int) (int, []s
 	sent := 0
 	deleted := 0
 	var acked []string
+	// 损坏/超大文件的隔离同样受单轮数量与哈希预算约束，预算耗尽时文件留待下轮处理。
+	qBudget := newQuarantineBudget(spoolQuarantinePerRound, spoolQuarantineHashBudgetPerRound)
 	for _, name := range names {
 		if maxFiles > 0 && sent >= maxFiles {
 			break
 		}
 		path := filepath.Join(opt.SpoolDir, name)
 		if spoolFileOversized(path) {
-			// 超过单文件上限的异常文件：不读取内容，直接隔离。
-			spoolQuarantine(opt.SpoolDir, path, "spool 文件超过单文件上限（oversized）")
+			// 超过单文件上限的异常文件：不读取内容，直接隔离（受单轮隔离预算约束）。
+			if spoolQuarantineBudget(opt.SpoolDir, path, "spool 文件超过单文件上限（oversized）", qBudget) {
+				continue
+			}
+			// 隔离预算已用尽：保留文件待下轮处理，继续处理后续正常报告。
 			continue
 		}
 		_, data, ok := spoolRead(path)
 		if !ok {
 			// payload_hash 校验失败 / 文件损坏：移入 quarantine 保留证据，不直接删除也不无限重试。
-			spoolQuarantine(opt.SpoolDir, path, "spool 校验失败（JSON 损坏或 payload_hash 不匹配）")
+			if spoolQuarantineBudget(opt.SpoolDir, path, "spool 校验失败（JSON 损坏或 payload_hash 不匹配）", qBudget) {
+				continue
+			}
+			// 隔离预算已用尽：保留文件待下轮处理。
 			continue
 		}
 		if strings.HasPrefix(name, "anomaly-") {
@@ -872,7 +880,6 @@ func buildAgentHealth(now time.Time, opt Options, tailer *behavior.AuditTailer, 
 	ah.SpoolQuarantineFailed = st.QuarantineFailed
 	ah.SpoolDeleteSyncFailed = st.DeleteSyncFailed
 	ah.SpoolMissing = st.Missing
-	ah.SpoolOversized = st.Oversized
 	ah.SpoolOversized = st.Oversized
 	// 清理不确定是"当前状态"：最近一次删除目录同步失败后尚无成功同步才为 true，后续成功即恢复；
 	// 累计失败次数仅作历史指标，不代表当前仍未清理完成。

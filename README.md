@@ -186,11 +186,12 @@ install -m 640 deploy/sentinel-audit.rules /etc/audit/rules.d/sentinel.rules && 
    - WAL 是高危事件的唯一权威待发送来源：内存队列只是缓存，`Replay` / `Drain` / `pollOnce` 自动按写入顺序分页补充（`Pending(limit, skip)` 每次只读一页 ≤256 条）；队列满或重启时多出来的事件不会滞留。
    - 写入使用**增量索引 + 组提交**（批量写文件后统一一次目录 fsync，不再每次全目录扫描）；批量 ACK 删除后统一同步目录；容量独立于普通 spool（默认 64MB，超限返回 `errWALFull` 并背压，**绝不淘汰已落盘高危事件**）。
    - **目录 fsync 失败必须上报**：`syncDir()` 返回 error；目录同步失败时 `WriteBatch` 返回 `persisted=0` 与错误（文件保留在索引中并标记 `dirty`，下次重试重新执行目录 fsync），audit 游标不推进、事件进入重试队列。
-   - **损坏 WAL 不删除证据（统一隔离流程）**：`quarantine.go` 统一 WAL/spool 隔离：选择不冲突目标名（`Lstat` 检查，断开的符号链接也视为已存在；冲突时纳秒时间戳+原子序号+存在性检查循环）→ **原子 no-replace 移动**（Linux `renameat2(RENAME_NOREPLACE)`，其他平台硬链接降级，目标在检查后被并发创建时重新选名重试，绝不覆盖已有证据）→ fsync 原目录 → fsync quarantine 目录 → **流式限量 SHA256**（单次最多 8MB，超限标记 `sha256_incomplete`，不阻塞隔离；元数据记录 `sha256_bytes`/`sha256_duration_ms`）→ 写 `.meta.json`（临时文件 fsync + 原子 rename）→ fsync quarantine 目录。
+   - **损坏 WAL 不删除证据（统一隔离流程）**：`quarantine.go` 统一 WAL/spool 隔离：选择不冲突目标名（`Lstat` 检查，断开的符号链接也视为已存在；冲突时纳秒时间戳+原子序号+存在性检查循环）→ **原子 no-replace 移动**（Linux amd64/arm64 使用 `renameat2(RENAME_NOREPLACE)`；其他平台硬链接降级——目标存在时 Link 失败不覆盖，删除源文件失败时回滚隔离副本；不支持硬链接的文件系统直接返回失败保留源文件，**绝不退回有覆盖风险的 `os.Rename`**；目标在检查后被并发创建时重新选名重试）→ fsync 原目录 → fsync quarantine 目录 → **流式限量 SHA256**（单次最多 8MB，超限标记 `sha256_incomplete`，不阻塞隔离；元数据记录 `sha256_bytes`/`sha256_duration_ms`）→ 写 `.meta.json`（临时文件 fsync + 原子 rename）→ fsync quarantine 目录。
    - **隔离结果三态**（`QuarantineResult`）：`Moved=false, NotFound=false`（rename 前失败，文件仍在原目录）时**保留原索引与容量占用**、下轮/下次校准重试隔离；`Moved=true` 时从索引移除并保留隔离文件（后续 fsync/meta 失败计入 `*_quarantine_failed_total` 告警）；`NotFound=true`（文件已被外部/并发删除）时从索引移除并累计 `wal_missing_total` / `spool_missing_total`，不算隔离成功也不算正常 ACK。仅显式清理策略才删除隔离文件。
    - **重复 EventID 文件隔离失败**：不混入普通损坏事件逻辑，建立独立 `duplicate` 待重试索引项（计入实际容量、后续只重试隔离、**绝不作为正常事件输出**），隔离成功后释放容量。
    - **超大异常文件不读入内存**：WAL 启动扫描/读取前先按 `info.Size()` 判断，超过 `walMaxFileBytes` 标记 `oversized` 直接隔离；`spoolRead` 强制按 `DefaultSpoolMaxFileBytes` 限量读取（`LimitReader(max+1)`），spool 校准与补发同样先判大小；统计 `wal_oversized_total` / `spool_oversized_total`。
-   - **隔离重试独立预算与游标**：`Pending` 的正常事件分页（`limit`）与异常文件隔离重试分开：单轮最多重试 8 个（`walQuarantineRetryPerRound`）、SHA256 读取总字节 ≤8MB（`walQuarantineHashBudgetPerRound`）、独立游标 `qCursor` 轮转，避免异常积压时一次补发产生磁盘 I/O 峰值。
+   - **隔离预算统一覆盖启动扫描与运行重试**（`quarantineBudget`）：WAL 启动索引扫描、`Pending` 隔离重试、spool 启动/校准扫描与补发共用同一套预算——单轮最多隔离 8 个文件（`walQuarantineRetryPerRound` / `spoolQuarantinePerRound`）、SHA256 读取总字节 ≤8MB（`*QuarantineHashBudgetPerRound`）、单文件哈希上限 8MB；超预算文件仍移动隔离但跳过/截断哈希并标记 `sha256_incomplete`；超出数量预算的异常文件保留索引（计入容量），由后续轮次继续隔离，启动恢复优先保证 Agent 尽快可用。
+   - **正常读取路径不绕过隔离预算**：`Pending` 正常事件循环发现损坏/解析失败文件只标记 `pendingQuarantine`，不在本轮直接隔离，统一交给下一轮独立隔离调度器（受数量/哈希预算与独立游标 `qCursor` 约束）；正常事件分页（`limit`）与异常隔离重试彻底分开。
    - **索引初始化失败可重试**：只有 `ReadDir` 成功后才置 `indexed=true`；失败返回错误并累计 `wal_index_failed_total`，后续访问重新尝试，绝不把初始化失败当作空 WAL。
    - 上报与本地暂存均失败时调用 `ReleaseHigh` 释放内存去重，WAL 保留并在下轮重新取出，杜绝“失败仍 ACK”。
    - 指标：`wal_pending` / `wal_pending_max` / `wal_bytes` / `wal_oldest_wait_sec` / `wal_write_failed_total` / `wal_read_failed_total` / `wal_corrupted_total` / `wal_retry_total` / `wal_capacity_percent` / `wal_near_full`（≥80% 预警并进入健康原因）/ `high_event_persist_failed_total` / `high_event_acked_total` / `audit_cursor_save_failed_total`。
@@ -331,7 +332,7 @@ SENTINEL_SCALE_TEST=1 go test ./internal/behavior/ -run Scale   # 1000 进程真
 
 - 轮转相关测试依赖稳定 inode，在 Windows 上自动跳过；Linux 下补跑 `go test ./internal/behavior/ -run TestAuditRotation -v`。
 - `go test -race ./...` 需在 Linux 上执行（本机 Windows 环境启动失败 `0xc0000139`）。
-- 覆盖：游标提交失败与崩溃恢复、WAL 权威队列与容量/损坏指标、**目录 fsync 故障注入**、WAL/spool 损坏隔离（含元数据/SHA256/流式限量/同步失败）、超大异常文件直接隔离不读入内存、隔离失败保留索引与重试（Pending 与启动索引扫描）、隔离重试数量/哈希字节预算与独立游标、重复 EventID 隔离失败保留容量且不重复输出、WAL 文件外部缺失（`wal_missing_total`）、隔离目标名冲突与并发/断开符号链接不覆盖已有证据、spool 补发解析失败隔离、spool 删除目录同步与 `delivery_cleanup_uncertain` 恢复、WAL 写入/ACK 同步失败拆分、WAL 索引初始化重试与最近写入时间恢复、高危 spool 独立预算先检查不误淘汰普通事件、spool 增量索引校准与目录同步失败、普通队列满不阻塞高危读取、procstate 尝试次数上限与最近检查时间/快照完整性语义、Agent 自身健康状态与检测可信度、轮转多轮补读与缺口记录、PID 复用 Gone、失败分类与连续失败计数、宿主机压力降级、TLS/mTLS/Token 轮换、服务端证据裁剪与批量刷盘、worker 池等价性等。
+- 覆盖：游标提交失败与崩溃恢复、WAL 权威队列与容量/损坏指标、**目录 fsync 故障注入**、WAL/spool 损坏隔离（含元数据/SHA256/流式限量/同步失败）、超大异常文件不整体读入内存（哈希限量并标记不完整）、隔离失败保留索引与重试（Pending 与启动索引扫描）、启动扫描与运行重试统一隔离数量/哈希字节预算与独立游标、Pending 损坏文件延后至隔离调度器、硬链接降级删除源失败回滚副本、重复 EventID 隔离失败保留容量且不重复输出、WAL 文件外部缺失（`wal_missing_total`）、隔离目标名冲突与并发/断开符号链接不覆盖已有证据、spool 补发解析失败隔离、spool 删除目录同步与 `delivery_cleanup_uncertain` 恢复、WAL 写入/ACK 同步失败拆分、WAL 索引初始化重试与最近写入时间恢复、高危 spool 独立预算先检查不误淘汰普通事件、spool 增量索引校准与目录同步失败、普通队列满不阻塞高危读取、procstate 尝试次数上限与最近检查时间/快照完整性语义、Agent 自身健康状态与检测可信度、轮转多轮补读与缺口记录、PID 复用 Gone、失败分类与连续失败计数、宿主机压力降级、TLS/mTLS/Token 轮换、服务端证据裁剪与批量刷盘、worker 池等价性等。
 
 ## 目录结构
 

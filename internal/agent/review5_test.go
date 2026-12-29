@@ -117,6 +117,8 @@ func TestQuarantineNotFoundRemovesWALIndex(t *testing.T) {
 	if evs := w.Pending(0, nil); len(evs) != 0 {
 		t.Fatalf("文件已不存在不应产出事件: %d", len(evs))
 	}
+	// 第一轮仅标记待隔离；下一轮独立隔离调度器发现文件不存在后从索引移除并计外部缺失。
+	_ = w.Pending(0, nil)
 	pending, _, _, acked, _ := w.Stats()
 	b := w.Backlog()
 	if pending != 0 || b.Bytes != 0 {

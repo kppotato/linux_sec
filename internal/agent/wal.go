@@ -215,6 +215,9 @@ func (w *eventWAL) ensureIndexLocked() error {
 		return fmt.Errorf("WAL 目录读取失败: %w", err)
 	}
 	w.indexErr = ""
+	// 启动扫描同样受单轮隔离数量与哈希字节预算约束：超出预算的异常文件保留索引（计入容量），
+	// 交由后续 Pending 隔离重试调度器处理，优先保证 Agent 尽快可用。
+	budget := newQuarantineBudget(walQuarantineRetryPerRound, walQuarantineHashBudgetPerRound)
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
 	for _, e := range entries {
 		if e.IsDir() {
@@ -238,7 +241,11 @@ func (w *eventWAL) ensureIndexLocked() error {
 			// 超过单文件上限的异常文件：不读取内容（避免内存峰值），直接标记 oversized 并隔离。
 			w.failed++
 			w.oversized++
-			res := w.quarantineLocked(p, "WAL 文件超过单文件上限（oversized）")
+			if !budget.allowFile() {
+				w.trackUnquarantinedLocked("corrupt", name, p, info.Size(), info.ModTime())
+				continue
+			}
+			res := w.quarantineWithBudgetLocked(p, "WAL 文件超过单文件上限（oversized）", info.Size(), budget)
 			if !res.Moved && !res.NotFound {
 				w.trackUnquarantinedLocked("corrupt", name, p, info.Size(), info.ModTime())
 			}
@@ -249,7 +256,11 @@ func (w *eventWAL) ensureIndexLocked() error {
 			w.failed++
 			w.readFailed++
 			w.corrupted++
-			res := w.quarantineLocked(p, "WAL 文件校验失败（JSON 损坏或 payload_hash 不匹配）")
+			if !budget.allowFile() {
+				w.trackUnquarantinedLocked("corrupt", name, p, info.Size(), info.ModTime())
+				continue
+			}
+			res := w.quarantineWithBudgetLocked(p, "WAL 文件校验失败（JSON 损坏或 payload_hash 不匹配）", info.Size(), budget)
 			if !res.Moved && !res.NotFound {
 				// 隔离失败且原文件仍在 WAL 目录：不得静默跳过/当成不存在，
 				// 保留为待重试条目（计入容量占用），后续 Pending 会再次尝试隔离。
@@ -267,7 +278,11 @@ func (w *eventWAL) ensureIndexLocked() error {
 		if id == "" {
 			w.failed++
 			w.corrupted++
-			res := w.quarantineLocked(p, "WAL 文件缺少可用事件 ID")
+			if !budget.allowFile() {
+				w.trackUnquarantinedLocked("corrupt", name, p, info.Size(), info.ModTime())
+				continue
+			}
+			res := w.quarantineWithBudgetLocked(p, "WAL 文件缺少可用事件 ID", info.Size(), budget)
 			if !res.Moved && !res.NotFound {
 				w.trackUnquarantinedLocked("corrupt", name, p, info.Size(), info.ModTime())
 			}
@@ -277,7 +292,11 @@ func (w *eventWAL) ensureIndexLocked() error {
 			// 重复文件：保留先写入的一份，多余副本移入隔离目录（不删除原始证据）。
 			// 隔离失败时原文件仍在原目录：建立独立的 duplicate 待重试索引项计入实际容量，
 			// 绝不作为正常事件重复发送，后续 Pending 只重试隔离，成功移走后释放容量。
-			res := w.quarantineLocked(p, "重复事件 ID: "+id)
+			if !budget.allowFile() {
+				w.trackUnquarantinedLocked("duplicate", name, p, info.Size(), info.ModTime())
+				continue
+			}
+			res := w.quarantineWithBudgetLocked(p, "重复事件 ID: "+id, info.Size(), budget)
 			if !res.Moved && !res.NotFound {
 				w.trackUnquarantinedLocked("duplicate", name, p, info.Size(), info.ModTime())
 			}
@@ -317,6 +336,20 @@ func (w *eventWAL) syncDirLocked() error {
 	}
 	w.dirty = false
 	return nil
+}
+
+// quarantineWithBudgetLocked 按单轮隔离预算执行隔离：预算耗尽时调用方应保留索引延后处理。
+// 哈希预算不足时仍移动隔离，但跳过/截断 SHA256 并标记 sha256_incomplete。
+func (w *eventWAL) quarantineWithBudgetLocked(path, reason string, size int64, budget *quarantineBudget) QuarantineResult {
+	maxHash := quarantineHashMaxBytes
+	if budget != nil {
+		maxHash = budget.hashLimit()
+	}
+	res := w.quarantineLockedLimit(path, reason, maxHash)
+	if budget != nil {
+		budget.spend(size)
+	}
+	return res
 }
 
 // prepareWALEvent 序列化事件为 spool 信封格式（元数据 + payload_hash + payload）。
@@ -571,33 +604,19 @@ func (w *eventWAL) retryQuarantineLocked() {
 	if start < 0 {
 		start = 0
 	}
+	budget := newQuarantineBudget(walQuarantineRetryPerRound, walQuarantineHashBudgetPerRound)
 	done := 0
-	var hashSpent int64
-	for i := 0; i < len(ids) && done < walQuarantineRetryPerRound; i++ {
+	for i := 0; i < len(ids) && budget.allowFile(); i++ {
 		id := ids[(start+i)%len(ids)]
 		e, ok := w.entries[id]
 		if !ok || e.pendingQuarantine == "" {
 			continue
 		}
-		cost := e.size
-		if quarantineHashMaxBytes > 0 && cost > quarantineHashMaxBytes {
-			cost = quarantineHashMaxBytes
-		}
-		if done > 0 && walQuarantineHashBudgetPerRound > 0 && hashSpent+cost > walQuarantineHashBudgetPerRound {
-			break
-		}
 		reason := "读取 WAL 文件失败或校验不通过"
 		if e.pendingQuarantine == "duplicate" {
 			reason = "重复事件 ID（隔离重试）"
 		}
-		maxHash := quarantineHashMaxBytes
-		if walQuarantineHashBudgetPerRound > 0 && done > 0 {
-			if rem := walQuarantineHashBudgetPerRound - hashSpent; rem > 0 && (maxHash <= 0 || rem < maxHash) {
-				maxHash = rem
-			}
-		}
-		res := w.quarantineLockedLimit(e.path, reason, maxHash)
-		hashSpent += cost
+		res := w.quarantineWithBudgetLocked(e.path, reason, e.size, budget)
 		done++
 		if res.Moved || res.NotFound {
 			w.bytes -= e.size
@@ -643,42 +662,24 @@ func (w *eventWAL) Pending(limit int, skip map[string]struct{}) []model.Behavior
 		}
 		meta, payload, ok := spoolReadLimit(e.path, walMaxFileBytes)
 		if !ok {
-			// 损坏/读取失败文件：移入隔离目录并显式计数，不删除证据、不重复上报损坏内容。
+			// 正常事件读取循环只负责读取/输出正常事件：发现损坏文件仅标记 pendingQuarantine，
+			// 不在本轮直接隔离，统一交由下一轮 retryQuarantineLocked 按数量/哈希预算处理。
 			if e.pendingQuarantine == "" {
 				w.failed++
 				w.readFailed++
 				w.corrupted++
 				e.pendingQuarantine = "corrupt"
 			}
-			res := w.quarantineLocked(e.path, "读取 WAL 文件失败或校验不通过")
-			if !res.Moved && !res.NotFound {
-				// 隔离失败且原文件仍在原目录：保留索引与容量占用，下轮继续重试隔离，不当作不存在。
-				continue
-			}
-			w.bytes -= e.size
-			if w.bytes < 0 {
-				w.bytes = 0
-			}
-			delete(w.entries, id)
 			continue
 		}
 		var ev model.BehaviorEvent
 		if err := json.Unmarshal(payload, &ev); err != nil {
+			// 同损坏文件：只标记 pendingQuarantine，交由独立隔离重试调度器按预算处理。
 			if e.pendingQuarantine == "" {
 				w.failed++
 				w.corrupted++
 				e.pendingQuarantine = "corrupt"
 			}
-			res := w.quarantineLocked(e.path, "WAL payload JSON 解析失败")
-			if !res.Moved && !res.NotFound {
-				// 隔离失败且原文件仍在原目录：保留索引与容量占用，下轮继续重试隔离。
-				continue
-			}
-			w.bytes -= e.size
-			if w.bytes < 0 {
-				w.bytes = 0
-			}
-			delete(w.entries, id)
 			continue
 		}
 		if ev.EventID == "" {

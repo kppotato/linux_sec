@@ -10,9 +10,13 @@ import (
 	"testing"
 )
 
-// TestWALOversizedFileQuarantinedWithoutRead 验证 P1-1：启动扫描前按文件大小判断，
-// 超过 walMaxFileBytes 的异常文件不读取内容，直接标记 oversized 并隔离。
-func TestWALOversizedFileQuarantinedWithoutRead(t *testing.T) {
+// TestWALOversizedFileNotFullyRead 验证 P1-1：启动扫描前按文件大小判断，
+// 超过 walMaxFileBytes 的异常文件不会被整体读入内存，直接标记 oversized 并隔离；
+// 隔离阶段只按哈希上限限量读取（超出部分标记 sha256_incomplete）。
+func TestWALOversizedFileNotFullyRead(t *testing.T) {
+	oldHashMax := quarantineHashMaxBytes
+	quarantineHashMaxBytes = 1024
+	defer func() { quarantineHashMaxBytes = oldHashMax }()
 	dir := filepath.Join(t.TempDir(), "wal")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
@@ -33,6 +37,10 @@ func TestWALOversizedFileQuarantinedWithoutRead(t *testing.T) {
 	meta := readQuarantineMeta(t, qpath+".meta.json")
 	if meta.Size != int64(walMaxFileBytes)+4096 || !strings.Contains(meta.Reason, "oversized") {
 		t.Fatalf("隔离元数据应记录 oversized 与真实大小: %+v", meta)
+	}
+	// 哈希读取受单次上限约束：只读 1024 字节并标记不完整，证明没有把 260KB 全部读入计算。
+	if !meta.SHA256Incomplete || meta.SHA256Bytes != 1024 || meta.SHA256 != "" {
+		t.Fatalf("超大文件哈希应限量读取并标记不完整: %+v", meta)
 	}
 }
 
@@ -117,8 +125,25 @@ func TestWALQuarantineRetryBudgetAndCursor(t *testing.T) {
 	walQuarantineHashBudgetPerRound = 1000
 	defer func() { walQuarantineHashBudgetPerRound = oldBudget }()
 	_ = w2.Pending(0, nil)
-	if b := w2.Backlog(); b.Quarantined != 1 {
-		t.Fatalf("单轮隔离哈希字节预算应限制重试数量: quarantined=%d", b.Quarantined)
+	// 哈希预算不足时仍移动隔离（数量预算内），但超预算文件标记 sha256_incomplete。
+	if b := w2.Backlog(); b.Quarantined != 3 || b.Pending != 0 {
+		t.Fatalf("哈希预算不足仍应完成隔离移动: %+v", b)
+	}
+	incomplete := 0
+	entries, err := os.ReadDir(filepath.Join(dir2, "quarantine"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".meta.json") {
+			meta := readQuarantineMeta(t, filepath.Join(dir2, "quarantine", e.Name()))
+			if meta.SHA256Incomplete {
+				incomplete++
+			}
+		}
+	}
+	if incomplete < 2 {
+		t.Fatalf("超哈希预算的文件应标记 sha256_incomplete，实际 %d/3", incomplete)
 	}
 }
 
