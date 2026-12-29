@@ -202,6 +202,9 @@ type PerfStatus struct {
 	QueueDropped          int64         `json:"event_queue_dropped_total"`
 	SpoolDropped          int64         `json:"spool_dropped_total,omitempty"`
 	WALPending            int           `json:"wal_pending_total,omitempty"`
+	WALMaxPending         int           `json:"wal_pending_max,omitempty"`
+	WALBytes              int64         `json:"wal_bytes,omitempty"`
+	WALOldestWaitSec      int64         `json:"wal_oldest_wait_sec,omitempty"`
 	WALPersistFailed      int64         `json:"wal_persist_failed_total,omitempty"`
 	HighEventEnqueued     int64         `json:"high_event_enqueued_total,omitempty"`
 	HighEventPersisted    int64         `json:"high_event_persisted_total,omitempty"`
@@ -222,7 +225,15 @@ type PerfStatus struct {
 	ProcMapsReads         int64         `json:"proc_maps_reads_total,omitempty"`
 	ProcFDReads           int64         `json:"proc_fd_reads_total,omitempty"`
 	ProcCoverage          *ProcCoverage `json:"proc_scan,omitempty"`
-	DegradeReason         string        `json:"degrade_reason,omitempty"`
+	// 业务影响/宿主机压力指标：Agent 自身占用不高不代表宿主机没有压力。
+	MonitorOverheadRatio      float64 `json:"monitor_overhead_ratio,omitempty"`       // Agent CPU 占整机 CPU 容量比例（agent_cpu_percent / (100*NumCPU)）
+	HostCPUPercent            float64 `json:"host_cpu_percent,omitempty"`             // 宿主机 CPU 使用率（不含 iowait）
+	HostIOWaitPercent         float64 `json:"host_iowait_percent,omitempty"`          // 宿主机 I/O 等待占比
+	HostPressureCPUAvg10      float64 `json:"host_pressure_cpu_avg10,omitempty"`      // /proc/pressure/cpu some avg10
+	HostPressureIOAvg10       float64 `json:"host_pressure_io_avg10,omitempty"`       // /proc/pressure/io some avg10
+	CgroupCPUThrottledPercent float64 `json:"cgroup_cpu_throttled_percent,omitempty"` // cgroup CPU 限流时间占比
+	AgentDiskWriteBytes       int64   `json:"agent_disk_write_bytes,omitempty"`       // Agent 本轮磁盘写入字节增量
+	DegradeReason             string  `json:"degrade_reason,omitempty"`
 }
 
 // ProcCoverage 服务进程深度扫描覆盖率统计。

@@ -51,15 +51,15 @@ max_events_per_container_per_min: 20
 performance_enabled: true
 # 单轮 /proc 扫描时间预算（毫秒；触顶即停止本轮，保证不拖慢业务）
 max_proc_scan_ms: 150
-# 单轮 /proc 最多采集进程数
+# 单轮 /proc 轻量枚举 PID 上限（真正限制第一阶段枚举数量；超出标记快照不完整并保留历史基线）
 max_proc_scan: 2000
-# Agent 自身 RSS 压力阈值（MB；超过后暂停 maps/fd 深检并降频，保留核心事件采集）
+# Agent 自身 RSS 进入 pressure 的阈值（MB；受 max_memory_mb/max_memory_percent 硬上限约束，启动日志打印实际生效值）
 pressure_rss_mb: 120
-# Agent 自身 RSS 严重压力阈值（MB）
+# Agent 自身 RSS 进入 critical 的阈值（MB；不超过硬上限）
 critical_rss_mb: 200
 # 单轮最多补发的暂存上报文件数（避免积压恢复瞬间冲击服务端）
 max_spool_per_round: 64
-# Agent 内存限制：max_memory_mb 与主机总内存 * max_memory_percent% 取更严格者
+# Agent 内存硬上限：max_memory_mb、主机总内存 * max_memory_percent%、可用内存/4 取更严格者
 max_memory_mb: 128
 max_memory_percent: 2
 # 服务进程 maps/fd/fdinfo 深度检查上限（真正的限量读取）

@@ -18,6 +18,8 @@ const (
 	// defaultAuditRetryCap 高危事件 WAL 持久化失败后的内存重试队列上限。
 	// 达到上限后暂停读取 audit 日志（背压），不推进游标，避免丢失或内存无界增长。
 	defaultAuditRetryCap = 1024
+	// auditRefillBatch 单次从 WAL 分页补充到内存队列的最大条数，避免积压恢复时一次读入过多文件造成 I/O 尖峰。
+	auditRefillBatch = 256
 )
 
 // retryHighEvent 等待重试 WAL 持久化的高危事件。
@@ -36,6 +38,9 @@ type ReliabilityStats struct {
 	LowLost           int64 `json:"low_event_lost_total"`
 	QueueBacklog      int   `json:"event_queue_backlog"`
 	WALPending        int   `json:"wal_pending"`
+	WALMaxPending     int   `json:"wal_pending_max"`
+	WALBytes          int64 `json:"wal_bytes"`
+	WALOldestWaitSec  int64 `json:"wal_oldest_wait_sec"`
 	CursorSaveFailed  int64 `json:"audit_cursor_save_failed_total"`
 }
 
@@ -91,19 +96,52 @@ func (p *auditPump) run(ctx context.Context) {
 	}
 }
 
-// Replay 启动恢复：将 WAL 中未 ACK 的高危事件重新入队，避免 Agent 重启丢失。
+// Replay 启动恢复：从 WAL 分页补充最多一内存队列容量的未 ACK 高危事件，
+// 其余事件保留在 WAL，由后续 Drain 按顺序继续补充，避免一次性全部读入内存或永久滞留。
 func (p *auditPump) Replay() int {
-	if p == nil {
-		return 0
-	}
-	evs := p.wal.Replay()
-	if len(evs) == 0 {
+	if p == nil || p.wal == nil {
 		return 0
 	}
 	p.mu.Lock()
-	p.enqueueLocked(evs)
-	p.mu.Unlock()
-	return len(evs)
+	defer p.mu.Unlock()
+	return p.refillHighLocked()
+}
+
+// refillHighLocked 从 WAL 按写入顺序补充高危事件到内存队列（最多填满到 maxHigh）。
+// 已在队列/在途（highQueued）的事件跳过；WAL 是权威待发送队列，内存队列仅作缓存。
+func (p *auditPump) refillHighLocked() int {
+	if p == nil || p.wal == nil {
+		return 0
+	}
+	room := p.maxHigh - len(p.highQueue)
+	if room <= 0 {
+		return 0
+	}
+	if room > auditRefillBatch {
+		room = auditRefillBatch
+	}
+	evs := p.wal.Pending(room, p.highQueued)
+	added := 0
+	for _, ev := range evs {
+		before := len(p.highQueue)
+		p.enqueueHighLocked(ev)
+		if len(p.highQueue) > before {
+			added++
+		}
+	}
+	return added
+}
+
+// syncWALStatsLocked 同步 WAL 积压/容量/最老等待指标。
+func (p *auditPump) syncWALStatsLocked() {
+	if p == nil || p.wal == nil {
+		return
+	}
+	p.reliability.WALPending, _, _, _, _ = p.wal.Stats()
+	b := p.wal.Backlog()
+	p.reliability.WALMaxPending = b.MaxPending
+	p.reliability.WALBytes = b.Bytes
+	p.reliability.WALOldestWaitSec = int64(b.Oldest / time.Second)
 }
 
 // nearFull 判断普通事件队列是否接近容量上限（90%）。
@@ -150,12 +188,14 @@ func (p *auditPump) pollOnce() {
 
 	p.mu.Lock()
 	p.lastErr = ""
+	// 先把 WAL 中更早积压的事件补充进内存队列，再处理本轮新事件，尽量保持 FIFO 顺序。
+	p.refillHighLocked()
 	safe := p.processEventsLocked(events, starts)
 	p.eventsTotal += int64(len(events))
 	p.unsupported = p.tailer.Unsupported()
 	p.lostBytes = p.tailer.LostBytes()
 	p.reliability.QueueBacklog = len(p.highQueue) + len(p.lowQueue)
-	p.reliability.WALPending, _, _, _, _ = p.wal.Stats()
+	p.syncWALStatsLocked()
 	p.mu.Unlock()
 	// 游标仅在对应高危事件成功落盘后提交；部分失败时只提交安全前缀。
 	// 游标持久化失败时内存偏移不推进（下轮重读并幂等去重），同时计入可靠性统计与健康原因。
@@ -167,38 +207,15 @@ func (p *auditPump) pollOnce() {
 	}
 }
 
-// processEventsLocked 高危事件先写 WAL；任何持久化失败都限制游标只提交到失败事件的起始偏移之前，
-// 确保下轮重读该事件而不是越过它；失败事件进入有界内存重试队列。
+// processEventsLocked 高危事件先写 WAL（组提交：批量写文件后统一目录 fsync）；
+// 任何持久化失败都限制游标只提交到失败事件的起始偏移之前，确保下轮重读该事件而不是越过它；
+// 失败事件进入有界内存重试队列。普通事件队列独立有界。
 func (p *auditPump) processEventsLocked(events []model.BehaviorEvent, starts map[string]int64) int64 {
 	safe := p.tailer.ReadOffset()
+	var highs []model.BehaviorEvent
 	for _, ev := range events {
 		if isHighPriority(ev) {
-			p.reliability.HighEnqueued++
-			if err := p.wal.Write(ev); err != nil {
-				p.reliability.HighPersistFailed++
-				p.lastErr = "高危事件 WAL 持久化失败: " + err.Error()
-				// 游标最多提交到失败事件的起始偏移（未知时退回当前已提交偏移），
-				// 不能提交到事件结束偏移，否则崩溃/重启后会跳过该事件。
-				cut := p.tailer.CommittedOffset()
-				if st, ok := starts[ev.EventID]; ok && st >= 0 && st <= safe {
-					cut = st
-				}
-				if cut < safe {
-					safe = cut
-				}
-				if len(p.retryHigh) < defaultAuditRetryCap {
-					p.retryHigh = append(p.retryHigh, retryHighEvent{ev: ev})
-				} else {
-					// 重试队列也满：暂停后续读取（由 retryPendingWAL 背压），已读事件保留在游标之前，
-					// 进程崩溃后仍可从 audit 日志重读；此处仅记录显式统计，不静默丢弃。
-					p.reliability.HighLost++
-					p.droppedHigh++
-				}
-				continue
-			}
-			p.reliability.HighPersisted++
-			// WAL 已可靠落盘；内存队列满时仅溢出内存副本，不丢失事件（WAL 保留待重启补发）。
-			p.enqueueHighLocked(ev)
+			highs = append(highs, ev)
 			continue
 		}
 		if len(p.lowQueue) >= p.maxLow {
@@ -207,6 +224,42 @@ func (p *auditPump) processEventsLocked(events []model.BehaviorEvent, starts map
 			p.reliability.LowLost++
 		}
 		p.lowQueue = append(p.lowQueue, ev)
+	}
+	if len(highs) == 0 {
+		return safe
+	}
+	for range highs {
+		p.reliability.HighEnqueued++
+	}
+	persisted, err := p.wal.WriteBatch(highs)
+	for i := 0; i < persisted && i < len(highs); i++ {
+		p.reliability.HighPersisted++
+		// WAL 已可靠落盘；内存队列满时仅溢出内存副本，不丢失事件（WAL 保留，由 Drain 后分页补充）。
+		p.enqueueHighLocked(highs[i])
+	}
+	if err != nil {
+		p.lastErr = "高危事件 WAL 持久化失败: " + err.Error()
+		for i := persisted; i < len(highs); i++ {
+			ev := highs[i]
+			p.reliability.HighPersistFailed++
+			// 游标最多提交到失败事件的起始偏移（未知时退回当前已提交偏移），
+			// 不能提交到事件结束偏移，否则崩溃/重启后会跳过该事件。
+			cut := p.tailer.CommittedOffset()
+			if st, ok := starts[ev.EventID]; ok && st >= 0 && st <= safe {
+				cut = st
+			}
+			if cut < safe {
+				safe = cut
+			}
+			if len(p.retryHigh) < defaultAuditRetryCap {
+				p.retryHigh = append(p.retryHigh, retryHighEvent{ev: ev})
+			} else {
+				// 重试队列也满：暂停后续读取（由 retryPendingWAL 背压），已读事件保留在游标之前，
+				// 进程崩溃后仍可从 audit 日志重读；此处仅记录显式统计，不静默丢弃。
+				p.reliability.HighLost++
+				p.droppedHigh++
+			}
+		}
 	}
 	return safe
 }
@@ -219,19 +272,23 @@ func (p *auditPump) retryPendingWAL() bool {
 	if len(p.retryHigh) == 0 {
 		return true
 	}
-	kept := p.retryHigh[:0]
-	for _, r := range p.retryHigh {
-		if err := p.wal.Write(r.ev); err != nil {
-			p.lastErr = "高危事件 WAL 持久化失败: " + err.Error()
-			kept = append(kept, r)
-			continue
-		}
-		p.reliability.HighPersisted++
-		p.enqueueHighLocked(r.ev)
+	evs := make([]model.BehaviorEvent, len(p.retryHigh))
+	for i := range p.retryHigh {
+		evs[i] = p.retryHigh[i].ev
 	}
-	p.retryHigh = kept
-	p.reliability.WALPending, _, _, _, _ = p.wal.Stats()
-	return len(kept) == 0
+	persisted, err := p.wal.WriteBatch(evs)
+	for i := 0; i < persisted && i < len(evs); i++ {
+		p.reliability.HighPersisted++
+		p.enqueueHighLocked(evs[i])
+	}
+	if err != nil {
+		p.lastErr = "高危事件 WAL 持久化失败: " + err.Error()
+		p.retryHigh = append([]retryHighEvent(nil), p.retryHigh[persisted:]...)
+	} else {
+		p.retryHigh = nil
+	}
+	p.syncWALStatsLocked()
+	return len(p.retryHigh) == 0
 }
 
 func isHighPriority(ev model.BehaviorEvent) bool {
@@ -281,18 +338,35 @@ func (p *auditPump) AckReported(eventIDs []string) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	var ackIDs []string
 	for _, id := range eventIDs {
 		if id == "" {
 			continue
 		}
 		p.reliability.HighReported++
 		if p.wal.Has(id) {
-			p.wal.Ack(id)
-			p.reliability.HighAcked++
+			ackIDs = append(ackIDs, id)
 		}
 		delete(p.highQueued, id)
 	}
-	p.reliability.WALPending, _, _, _, _ = p.wal.Stats()
+	if n := p.wal.AckMany(ackIDs); n > 0 {
+		p.reliability.HighAcked += int64(n)
+	}
+	p.syncWALStatsLocked()
+}
+
+// ReleaseHigh 上报与本地暂存均失败时释放内存去重记录（WAL 保留），
+// 使事件在下一轮 Drain/refill 时仍能从 WAL 重新取出，不丢失发送机会。
+func (p *auditPump) ReleaseHigh(eventIDs []string) {
+	if p == nil || len(eventIDs) == 0 {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, id := range eventIDs {
+		delete(p.highQueued, id)
+	}
+	p.refillHighLocked()
 }
 
 func (p *auditPump) evaluate(execs []model.ExecEvent, files []model.FileEvent, nets []model.NetEvent, deep bool) []model.BehaviorEvent {
@@ -331,8 +405,9 @@ func (p *auditPump) Drain() []model.BehaviorEvent {
 	out = append(out, p.lowQueue...)
 	p.highQueue = nil
 	p.lowQueue = nil
-	// 队列已取空，去重记录随队列生命周期清空（WAL 仍保留至服务端 ACK）。
-	p.highQueued = nil
+	// 不清 highQueued：已交给调用方但尚未 ACK 的事件仍在途，refill 需跳过它们避免重复上报；
+	// 服务端 ACK 或上报彻底失败调用 ReleaseHigh 后才释放。随后立即从 WAL 补充下一批。
+	p.refillHighLocked()
 	return out
 }
 
@@ -369,9 +444,9 @@ func (p *auditPump) ReliabilityStats() ReliabilityStats {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.syncWALStatsLocked()
 	st := p.reliability
 	st.QueueBacklog = len(p.highQueue) + len(p.lowQueue)
-	st.WALPending, _, _, _, _ = p.wal.Stats()
 	return st
 }
 

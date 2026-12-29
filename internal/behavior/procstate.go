@@ -292,6 +292,17 @@ func (w *ProcStateWatcher) SetMaxProcs(n int) {
 	w.opt.MaxProcs = n
 }
 
+// SetPartIntervals 按资源模式动态调整 maps / FD 独立检查周期（压力下降频，0 表示每轮深检都读取）。
+func (w *ProcStateWatcher) SetPartIntervals(maps, fd time.Duration) {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.opt.MapsInterval = maps
+	w.opt.FDInterval = fd
+}
+
 // SetMaxWorkers 按当前资源模式动态调整并发深检 worker 数（1 表示串行）。
 func (w *ProcStateWatcher) SetMaxWorkers(n int) {
 	if w == nil || n <= 0 {
@@ -738,6 +749,10 @@ func (p *procScanPool) mergeLocked(c procCandidate, checkMaps, checkFD bool, cr 
 		p.failReasons[c.key] = "单进程深度检查超时"
 		return
 	}
+	if cr.Gone {
+		// 进程已退出或 PID 被复用：跳过本轮状态更新，不覆盖旧基线、不产生事件、不计失败。
+		return
+	}
 	if !cr.OK {
 		if cr.FailReason != "" {
 			p.failed++
@@ -901,35 +916,55 @@ func procPartDue(last map[string]time.Time, key string, now time.Time, interval 
 	return now.Sub(at) >= interval
 }
 
-// readProcIdentityBrief 轻量限量读取 comm 与 stat 的 StartTime，用于服务角色识别。
+// readProcIdentityBrief 轻量限量读取 stat 的 comm 与 StartTime，用于服务角色识别。
+// 身份必须来自可解析的 stat；解析失败时不得回退为 StartTime=0 的“有效身份”，
+// 否则 PID 复用时会与旧基线混淆。stat 不存在表示进程已退出（ok=false, readErr=nil）。
 func readProcIdentityBrief(root *fsutil.Root, pid int, opt ProcStateOptions) (comm string, start uint64, ok bool, readErr error) {
 	base := "/proc/" + strconv.Itoa(pid)
 	data, trunc, err := root.ReadBytesLimit(base+"/stat", procStateStatMaxBytes)
-	if err == nil {
-		if trunc {
-			return "", 0, false, errors.New("stat 超过轻量读取上限")
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "", 0, false, nil
 		}
-		if c, _, _, _, st, parsed := parseStatFields(string(data)); parsed {
-			return strings.TrimSpace(c), st, true, nil
-		}
-	} else if !os.IsNotExist(err) {
-		readErr = err
+		return "", 0, false, err
 	}
-	if cData, cTrunc, cErr := root.ReadBytesLimit(base+"/comm", procStateCommMaxBytes); cErr == nil && !cTrunc {
-		return strings.TrimSpace(string(cData)), 0, true, readErr
-	} else if cErr != nil && !os.IsNotExist(cErr) && readErr == nil {
-		readErr = cErr
+	if trunc {
+		return "", 0, false, errors.New("stat 超过轻量读取上限")
 	}
-	return "", 0, false, readErr
+	c, _, _, _, st, parsed := parseStatFields(string(data))
+	if !parsed {
+		return "", 0, false, errors.New("解析 stat 失败，无法确认进程身份")
+	}
+	return strings.TrimSpace(c), st, true, nil
+}
+
+// readProcStartTime 读取并解析 /proc/<pid>/stat 的 StartTime，用于深检前后复验进程身份。
+// 返回 os.ErrNotExist 表示进程已退出；解析失败返回明确错误，绝不伪造 StartTime=0。
+func readProcStartTime(root *fsutil.Root, pid int) (uint64, error) {
+	base := "/proc/" + strconv.Itoa(pid)
+	data, trunc, err := root.ReadBytesLimit(base+"/stat", procStateStatMaxBytes)
+	if err != nil {
+		return 0, err
+	}
+	if trunc {
+		return 0, errors.New("stat 超过读取上限")
+	}
+	_, _, _, _, st, parsed := parseStatFields(string(data))
+	if !parsed {
+		return 0, errors.New("解析 stat 失败")
+	}
+	return st, nil
 }
 
 // procCollectResult 单进程深度检查结果。
 // MapsChecked/FDChecked 仅表示对应部分“到期且读取完整成功”；
 // 未到期（deferred）或超限（Incomplete）均为 false，由调用方沿用旧基线并跳过对应 diff。
 type procCollectResult struct {
-	State       *model.ProcState
-	OK          bool
-	TimedOut    bool
+	State    *model.ProcState
+	OK       bool
+	TimedOut bool
+	// Gone 表示进程在深检前/中已退出或 PID 被复用：本次结果不得更新旧基线、不得产生事件。
+	Gone        bool
 	FailReason  string
 	MapsChecked bool
 	FDChecked   bool
@@ -945,9 +980,21 @@ func collectProcState(root *fsutil.Root, pid int, comm string, start uint64, now
 	fail := func(reason string) procCollectResult {
 		return procCollectResult{FailReason: reason}
 	}
+	gone := func(reason string) procCollectResult {
+		return procCollectResult{Gone: true, FailReason: reason}
+	}
 	timedOut := procCollectResult{TimedOut: true}
 	if !budget.Allow() {
 		return timedOut
+	}
+	// 深检开始前复验 StartTime：防止第一阶段识别后 PID 被复用，把新进程数据归到旧进程基线下。
+	if cur, err := readProcStartTime(root, pid); err != nil {
+		if os.IsNotExist(err) {
+			return gone("深检前进程已退出")
+		}
+		return fail("深检前复验 stat 失败: " + err.Error())
+	} else if cur != start {
+		return gone("深检前 PID 已被复用（StartTime 变化）")
 	}
 	if lines, trunc, err := root.ReadBytesLimit(base+"/status", procStateStatusMaxBytes); err == nil {
 		if trunc {
@@ -967,7 +1014,10 @@ func collectProcState(root *fsutil.Root, pid int, comm string, start uint64, now
 				st.CapEff = strings.TrimSpace(strings.TrimPrefix(l, "CapEff:"))
 			}
 		}
-	} else if !os.IsNotExist(err) {
+	} else if os.IsNotExist(err) {
+		// status 不存在表示进程已退出：不得继续生成 UID/EUID=0 的空状态覆盖旧基线或误报权限变化。
+		return gone("读取 status 时进程已退出")
+	} else {
 		return fail("读取 status 失败: " + err.Error())
 	}
 	if !budget.Allow() {
@@ -988,6 +1038,8 @@ func collectProcState(root *fsutil.Root, pid int, comm string, start uint64, now
 	mapsChecked := false
 	if checkMaps {
 		mapped, anon, mapsTrunc, mapsErr := readProcMaps(root, base+"/maps", budget, opt)
+		// maps 不存在时继续读取其余部分，最终由深检后的 StartTime 复验判定进程是否已退出/被复用，
+		// 避免把“进程已退出”与“无法读取”混为一谈，也兼容精简测试夹具。
 		if mapsErr != nil && !os.IsNotExist(mapsErr) {
 			return fail("读取 maps 失败: " + mapsErr.Error())
 		}
@@ -1016,6 +1068,15 @@ func collectProcState(root *fsutil.Root, pid int, comm string, start uint64, now
 		if budget.Expired() {
 			return timedOut
 		}
+	}
+	// 深检完成后再次复验 StartTime：防止扫描过程中 PID 被复用，导致新进程数据写入旧进程基线。
+	if cur, err := readProcStartTime(root, pid); err != nil {
+		if os.IsNotExist(err) {
+			return gone("深检后进程已退出")
+		}
+		return fail("深检后复验 stat 失败: " + err.Error())
+	} else if cur != start {
+		return gone("深检后 PID 已被复用（StartTime 变化）")
 	}
 	st.Container = containers.ResolveContainer(root, pid)
 	return procCollectResult{State: st, OK: true, MapsChecked: mapsChecked, FDChecked: fdChecked}

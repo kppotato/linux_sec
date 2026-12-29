@@ -39,6 +39,8 @@ func TestAuditPumpPriorityQueue(t *testing.T) {
 			t.Fatalf("高优先级事件应排在前面且不被低优先级挤出: %+v", drained[i])
 		}
 	}
+	// 已 Drain 交给上报层的事件在 ACK 前仍处于在途状态，先模拟服务端 ACK 再复用相同 EventID。
+	p.AckReported([]string{"A", "B", "C"})
 	// 高危队列满时不得静默淘汰高危事件：enqueueLocked 不写入 WAL，仅用于内存恢复入队；
 	// WAL 可靠性由 processEventsLocked 保证，这里校验内存队列本身不会删除已有高危事件。
 	for i := 0; i < 4; i++ {

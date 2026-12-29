@@ -40,6 +40,13 @@ type ResourceLimits struct {
 	// NormalDeepProcs / PressureDeepProcs 不同模式下单轮服务进程深检上限。
 	NormalDeepProcs   int
 	PressureDeepProcs int
+	// 宿主机压力阈值：Agent 自身占用不高但宿主机 CPU/I/O 繁忙时也应主动降级。
+	PressureHostCPUPercent    float64
+	CriticalHostCPUPercent    float64
+	PressureHostIOWaitPercent float64
+	CriticalHostIOWaitPercent float64
+	PressureHostPSIAvg10      float64 // /proc/pressure/{cpu,io} some avg10
+	CriticalHostPSIAvg10      float64
 	// EnterStreak 连续多少次采样超限才进入降级；RecoverStreak 连续多少次正常才恢复（滞回）。
 	EnterStreak   int
 	RecoverStreak int
@@ -49,19 +56,25 @@ type ResourceLimits struct {
 // 初始工程目标为常驻内存 30~50MB、正常 CPU <1% 单核；压力阈值留出余量，避免短时抖动误降级。
 func DefaultResourceLimits() ResourceLimits {
 	return ResourceLimits{
-		PressureRSSBytes:   120 << 20,
-		CriticalRSSBytes:   200 << 20,
-		PressureCPUPercent: 5,
-		CriticalCPUPercent: 12,
-		MaxWorkers:         2,
-		NormalScanBudget:   150 * time.Millisecond,
-		PressureScanBudget: 40 * time.Millisecond,
-		MaxMemoryMB:        128,
-		MaxMemoryPercent:   2,
-		NormalDeepProcs:    64,
-		PressureDeepProcs:  16,
-		EnterStreak:        3,
-		RecoverStreak:      6,
+		PressureRSSBytes:          120 << 20,
+		CriticalRSSBytes:          200 << 20,
+		PressureCPUPercent:        5,
+		CriticalCPUPercent:        12,
+		MaxWorkers:                2,
+		NormalScanBudget:          150 * time.Millisecond,
+		PressureScanBudget:        40 * time.Millisecond,
+		MaxMemoryMB:               128,
+		MaxMemoryPercent:          2,
+		NormalDeepProcs:           64,
+		PressureDeepProcs:         16,
+		PressureHostCPUPercent:    85,
+		CriticalHostCPUPercent:    95,
+		PressureHostIOWaitPercent: 20,
+		CriticalHostIOWaitPercent: 40,
+		PressureHostPSIAvg10:      30,
+		CriticalHostPSIAvg10:      60,
+		EnterStreak:               3,
+		RecoverStreak:             6,
 	}
 }
 
@@ -79,6 +92,10 @@ type ResourceManager struct {
 	prevSystem uint64
 	prevAt     time.Time
 	prevIO     fsutil.IOStats
+	prevHost   hostCPUSample
+	prevHostAt time.Time
+	prevCG     cgroupThrottle
+	prevDiskW  uint64
 	effLimit   int64 // 有效内存上限（结合配置与主机可用内存）
 	last       *model.PerfStatus
 	degraded   int64
@@ -108,16 +125,19 @@ func NewResourceManager(root *fsutil.Root, limits ResourceLimits, enabled bool) 
 
 // SampleProfile 补充本轮覆盖率、单轮最长耗时与高危可靠性统计。
 type SampleProfile struct {
-	Coverage      *model.ProcCoverage
-	MaxScanMS     int64
-	WALPending    int
-	WALFailed     int64
-	HighEnqueued  int64
-	HighPersisted int64
-	HighReported  int64
-	HighAcked     int64
-	HighLost      int64
-	LowLost       int64
+	Coverage         *model.ProcCoverage
+	MaxScanMS        int64
+	WALPending       int
+	WALMaxPending    int
+	WALBytes         int64
+	WALOldestWaitSec int64
+	WALFailed        int64
+	HighEnqueued     int64
+	HighPersisted    int64
+	HighReported     int64
+	HighAcked        int64
+	HighLost         int64
+	LowLost          int64
 }
 
 // Sample 采集一次自身指标并更新三态模式（带滞回）。
@@ -140,6 +160,11 @@ func (rm *ResourceManager) SampleWithProfile(now time.Time, queueLen, queueCap i
 	rss := readSelfRSS(rm.root)
 	pressureRSS, criticalRSS, effLimit := rm.effectiveRSSLimits()
 	rm.effLimit = effLimit
+	host := rm.sampleHostLocked(now)
+	overhead := 0.0
+	if n := runtime.NumCPU(); n > 0 {
+		overhead = cpu / (100 * float64(n))
+	}
 	backlog, limit, kernelLost := readAuditKernelStats(rm.root)
 	if auditLost > 0 {
 		kernelLost += auditLost
@@ -155,40 +180,50 @@ func (rm *ResourceManager) SampleWithProfile(now time.Time, queueLen, queueCap i
 	rm.prevIO = ioNow
 
 	st := &model.PerfStatus{
-		Mode:                  string(rm.mode),
-		AgentCPUPercent:       cpu,
-		AgentUserCPUPercent:   userCPU,
-		AgentSystemCPUPercent: sysCPU,
-		AgentMemoryRSSBytes:   rss,
-		AgentMemoryLimitBytes: effLimit,
-		AgentGoroutines:       runtime.NumGoroutine(),
-		AgentNice:             rm.nice,
-		MaxWorkers:            rm.limits.MaxWorkers,
-		QueueLength:           queueLen,
-		QueueCapacity:         queueCap,
-		QueueDropped:          queueDropped,
-		SpoolDropped:          SpoolDropped(),
-		WALPending:            profile.WALPending,
-		WALPersistFailed:      profile.WALFailed,
-		HighEventEnqueued:     profile.HighEnqueued,
-		HighEventPersisted:    profile.HighPersisted,
-		HighEventReported:     profile.HighReported,
-		HighEventAcked:        profile.HighAcked,
-		HighEventLost:         profile.HighLost,
-		LowEventLost:          profile.LowLost,
-		AuditBacklog:          backlog,
-		AuditBacklogLimit:     limit,
-		AuditLost:             kernelLost,
-		ProcScanDurationMS:    scanDur.Milliseconds(),
-		ProcScanMaxMS:         profile.MaxScanMS,
-		ProcScanCount:         scanCount,
-		DeepScanSkipped:       deepSkipped,
-		ProcfsBytesRead:       ioDelta.BytesRead,
-		ProcfsReadCalls:       ioDelta.ReadCalls,
-		ProcfsReadlinkCalls:   ioDelta.ReadlinkCalls,
-		ProcMapsReads:         ioDelta.MapsReads,
-		ProcFDReads:           ioDelta.FDReads,
-		ProcCoverage:          profile.Coverage,
+		Mode:                      string(rm.mode),
+		AgentCPUPercent:           cpu,
+		AgentUserCPUPercent:       userCPU,
+		AgentSystemCPUPercent:     sysCPU,
+		AgentMemoryRSSBytes:       rss,
+		AgentMemoryLimitBytes:     effLimit,
+		AgentGoroutines:           runtime.NumGoroutine(),
+		AgentNice:                 rm.nice,
+		MaxWorkers:                rm.limits.MaxWorkers,
+		QueueLength:               queueLen,
+		QueueCapacity:             queueCap,
+		QueueDropped:              queueDropped,
+		SpoolDropped:              SpoolDropped(),
+		WALPending:                profile.WALPending,
+		WALMaxPending:             profile.WALMaxPending,
+		WALBytes:                  profile.WALBytes,
+		WALOldestWaitSec:          profile.WALOldestWaitSec,
+		WALPersistFailed:          profile.WALFailed,
+		HighEventEnqueued:         profile.HighEnqueued,
+		HighEventPersisted:        profile.HighPersisted,
+		HighEventReported:         profile.HighReported,
+		HighEventAcked:            profile.HighAcked,
+		HighEventLost:             profile.HighLost,
+		LowEventLost:              profile.LowLost,
+		AuditBacklog:              backlog,
+		AuditBacklogLimit:         limit,
+		AuditLost:                 kernelLost,
+		ProcScanDurationMS:        scanDur.Milliseconds(),
+		ProcScanMaxMS:             profile.MaxScanMS,
+		ProcScanCount:             scanCount,
+		DeepScanSkipped:           deepSkipped,
+		ProcfsBytesRead:           ioDelta.BytesRead,
+		ProcfsReadCalls:           ioDelta.ReadCalls,
+		ProcfsReadlinkCalls:       ioDelta.ReadlinkCalls,
+		ProcMapsReads:             ioDelta.MapsReads,
+		ProcFDReads:               ioDelta.FDReads,
+		ProcCoverage:              profile.Coverage,
+		MonitorOverheadRatio:      overhead,
+		HostCPUPercent:            host.CPUPercent,
+		HostIOWaitPercent:         host.IOWaitPercent,
+		HostPressureCPUAvg10:      host.PSICPU,
+		HostPressureIOAvg10:       host.PSIIO,
+		CgroupCPUThrottledPercent: host.CgroupThrottledPercent,
+		AgentDiskWriteBytes:       host.DiskWriteBytes,
 	}
 
 	if !rm.enabled {
@@ -197,11 +232,13 @@ func (rm *ResourceManager) SampleWithProfile(now time.Time, queueLen, queueCap i
 		return st
 	}
 
-	// 判定压力等级：CPU / 有效内存 RSS / 队列接近满载 / 扫描耗时超预算。
+	// 判定压力等级：Agent 自身 CPU/RSS、队列/扫描耗时，以及宿主机 CPU/I/O 竞争。
 	queuePressure := queueCap > 0 && queueLen*4 >= queueCap*3
 	scanPressure := scanDur > rm.limits.NormalScanBudget*2
-	critical := rss >= criticalRSS || cpu >= rm.limits.CriticalCPUPercent || (queueCap > 0 && queueLen >= queueCap)
-	pressure := rss >= pressureRSS || cpu >= rm.limits.PressureCPUPercent || queuePressure || scanPressure
+	hostPressure := hostExceeded(host, rm.limits.PressureHostCPUPercent, rm.limits.PressureHostIOWaitPercent, rm.limits.PressureHostPSIAvg10)
+	hostCritical := hostExceeded(host, rm.limits.CriticalHostCPUPercent, rm.limits.CriticalHostIOWaitPercent, rm.limits.CriticalHostPSIAvg10)
+	critical := rss >= criticalRSS || cpu >= rm.limits.CriticalCPUPercent || (queueCap > 0 && queueLen >= queueCap) || hostCritical
+	pressure := rss >= pressureRSS || cpu >= rm.limits.PressureCPUPercent || queuePressure || scanPressure || hostPressure
 
 	prev := rm.mode
 	switch {
@@ -243,13 +280,13 @@ func (rm *ResourceManager) SampleWithProfile(now time.Time, queueLen, queueCap i
 	}
 	st.Mode = string(rm.mode)
 	if rm.mode != ModeNormal {
-		st.DegradeReason = rm.degradeReason(rss, cpu, queueLen, queueCap, scanDur)
+		st.DegradeReason = rm.degradeReason(rss, cpu, queueLen, queueCap, scanDur, host)
 	}
 	rm.last = st
 	return st
 }
 
-func (rm *ResourceManager) degradeReason(rss int64, cpu float64, queueLen, queueCap int, scanDur time.Duration) string {
+func (rm *ResourceManager) degradeReason(rss int64, cpu float64, queueLen, queueCap int, scanDur time.Duration, host hostSample) string {
 	var parts []string
 	pressureRSS, _, _ := rm.effectiveRSSLimits()
 	if rss >= pressureRSS {
@@ -264,10 +301,25 @@ func (rm *ResourceManager) degradeReason(rss int64, cpu float64, queueLen, queue
 	if scanDur > rm.limits.NormalScanBudget*2 {
 		parts = append(parts, "扫描耗时超预算")
 	}
+	if host.CPUPercent > 0 && host.CPUPercent >= rm.limits.PressureHostCPUPercent {
+		parts = append(parts, "宿主机 CPU 繁忙")
+	}
+	if host.IOWaitPercent > 0 && host.IOWaitPercent >= rm.limits.PressureHostIOWaitPercent {
+		parts = append(parts, "宿主机 I/O 等待升高")
+	}
+	if host.PSICPU > 0 && host.PSICPU >= rm.limits.PressureHostPSIAvg10 {
+		parts = append(parts, "宿主机 CPU 竞争压力(PSI)")
+	}
+	if host.PSIIO > 0 && host.PSIIO >= rm.limits.PressureHostPSIAvg10 {
+		parts = append(parts, "宿主机 I/O 竞争压力(PSI)")
+	}
+	if host.CgroupThrottledPercent > 0 {
+		parts = append(parts, "cgroup CPU 限流")
+	}
 	if len(parts) == 0 {
 		return "资源压力保护"
 	}
-	return "资源压力：" + strings.Join(parts, "、") + "；暂停非关键深度检查，保留核心事件采集"
+	return "资源压力：" + strings.Join(parts, "、") + "；保留核心事件采集与高危事件持久化，降低非关键扫描频率"
 }
 
 // Mode 返回当前监控模式。
@@ -344,44 +396,67 @@ func (rm *ResourceManager) MaxWorkers() int {
 	return n
 }
 
-// effectiveRSSLimits 结合配置 RSS 阈值、max_memory_mb、max_memory_percent 与主机可用内存，
-// 返回更严格的压力/严重阈值及有效内存上限。调用方需持有 rm.mu。
+// effectiveRSSLimits 统一 RSS 配置语义：
+//   - max_memory_mb / max_memory_percent / 可用内存 1/4：Agent 内存硬上限，取最严格者；
+//   - pressure_rss_mb：进入 pressure 的阈值（不超过硬上限）；
+//   - critical_rss_mb：进入 critical 的阈值（不超过硬上限）。
+//
+// 返回值中的 pressureRSS 保证严格小于 criticalRSS，便于按等级逐级降级。调用方需持有 rm.mu。
 func (rm *ResourceManager) effectiveRSSLimits() (pressureRSS, criticalRSS, effectiveMax int64) {
-	pressureRSS = rm.limits.PressureRSSBytes
-	criticalRSS = rm.limits.CriticalRSSBytes
-	effectiveMax = criticalRSS
-	if effectiveMax <= 0 {
-		effectiveMax = 128 << 20
+	pressureCfg := rm.limits.PressureRSSBytes
+	criticalCfg := rm.limits.CriticalRSSBytes
+	if criticalCfg <= 0 {
+		criticalCfg = 128 << 20
 	}
-	total, avail := readHostMemory(rm.root)
-	if total > 0 && rm.limits.MaxMemoryPercent > 0 {
-		pct := int64(float64(total) * rm.limits.MaxMemoryPercent / 100.0)
-		if pct > 0 && pct < effectiveMax {
-			effectiveMax = pct
+	if pressureCfg <= 0 {
+		pressureCfg = criticalCfg * 6 / 10
+	}
+	hard := int64(0)
+	setHard := func(v int64) {
+		if v > 0 && (hard == 0 || v < hard) {
+			hard = v
 		}
 	}
 	if rm.limits.MaxMemoryMB > 0 {
-		abs := int64(rm.limits.MaxMemoryMB) << 20
-		if abs < effectiveMax {
-			effectiveMax = abs
-		}
+		setHard(int64(rm.limits.MaxMemoryMB) << 20)
+	}
+	total, avail := readHostMemory(rm.root)
+	if total > 0 && rm.limits.MaxMemoryPercent > 0 {
+		setHard(int64(float64(total) * rm.limits.MaxMemoryPercent / 100.0))
 	}
 	if avail > 0 {
-		// 可用内存保护：Agent 内存上限不超过当前可用内存的 1/4。
-		availCap := avail / 4
-		if availCap > 0 && availCap < effectiveMax {
-			effectiveMax = availCap
+		setHard(avail / 4)
+	}
+	effectiveMax = criticalCfg
+	if hard > 0 && hard < effectiveMax {
+		effectiveMax = hard
+	}
+	criticalRSS = criticalCfg
+	if criticalRSS > effectiveMax {
+		criticalRSS = effectiveMax
+	}
+	pressureRSS = pressureCfg
+	if pressureRSS > criticalRSS {
+		pressureRSS = criticalRSS
+	}
+	if pressureRSS >= criticalRSS {
+		if criticalRSS > 1<<20 {
+			pressureRSS = criticalRSS - 1<<20
+		} else if criticalRSS > 1 {
+			pressureRSS = criticalRSS - 1
 		}
 	}
-	criticalRSS = effectiveMax
-	pressureRSS = effectiveMax * 6 / 10
-	if pressureRSS < 1<<20 {
-		pressureRSS = 1 << 20
-	}
-	if criticalRSS <= pressureRSS {
-		criticalRSS = pressureRSS + (1 << 20)
-	}
 	return pressureRSS, criticalRSS, effectiveMax
+}
+
+// EffectiveRSSLimits 返回实际生效的压力阈值、严重阈值与内存硬上限（字节），供启动日志与测试使用。
+func (rm *ResourceManager) EffectiveRSSLimits() (pressureRSS, criticalRSS, effectiveMax int64) {
+	if rm == nil {
+		return 0, 0, 0
+	}
+	rm.mu.Lock()
+	defer rm.mu.Unlock()
+	return rm.effectiveRSSLimits()
 }
 
 // DegradedTotal / RecoveryTotal 返回累计降级与恢复次数。
@@ -560,6 +635,209 @@ func reasonSuffix(reason string) string {
 		return ""
 	}
 	return "：" + reason
+}
+
+type hostCPUSample struct {
+	total  uint64
+	idle   uint64
+	iowait uint64
+	ok     bool
+}
+
+type cgroupThrottle struct {
+	periods       uint64
+	throttled     uint64
+	throttledUsec uint64
+	ok            bool
+}
+
+type hostSample struct {
+	CPUPercent             float64
+	IOWaitPercent          float64
+	PSICPU                 float64
+	PSIIO                  float64
+	CgroupThrottledPercent float64
+	DiskWriteBytes         int64
+}
+
+func hostExceeded(h hostSample, cpuThr, ioWaitThr, psiThr float64) bool {
+	ge := func(v, thr float64) bool { return thr > 0 && v >= thr }
+	return ge(h.CPUPercent, cpuThr) || ge(h.IOWaitPercent, ioWaitThr) || ge(h.PSICPU, psiThr) || ge(h.PSIIO, psiThr)
+}
+
+// sampleHostLocked 采样宿主机 CPU/IO 压力与 Agent 磁盘写入增量。调用方需持有 rm.mu。
+func (rm *ResourceManager) sampleHostLocked(now time.Time) hostSample {
+	var h hostSample
+	if rm.root != nil {
+		prevAt := rm.prevHostAt
+		cur, ok := readHostCPUStat(rm.root)
+		if ok && rm.prevHost.ok && cur.total > rm.prevHost.total {
+			dTotal := cur.total - rm.prevHost.total
+			dIdle := cur.idle - rm.prevHost.idle
+			dIOWait := cur.iowait - rm.prevHost.iowait
+			if dTotal > 0 {
+				busy := int64(dTotal) - int64(dIdle) - int64(dIOWait)
+				if busy < 0 {
+					busy = 0
+				}
+				h.CPUPercent = float64(busy) * 100 / float64(dTotal)
+				h.IOWaitPercent = float64(dIOWait) * 100 / float64(dTotal)
+			}
+		}
+		if ok {
+			rm.prevHost = cur
+		}
+		if v, ok := readPSI(rm.root, "/proc/pressure/cpu"); ok {
+			h.PSICPU = v
+		}
+		if v, ok := readPSI(rm.root, "/proc/pressure/io"); ok {
+			h.PSIIO = v
+		}
+		if cur, ok := readCgroupThrottle(rm.root); ok {
+			if rm.prevCG.ok && cur.throttledUsec >= rm.prevCG.throttledUsec && !prevAt.IsZero() {
+				dUsec := cur.throttledUsec - rm.prevCG.throttledUsec
+				elapsedUsec := float64(now.Sub(prevAt).Microseconds())
+				if elapsedUsec > 0 {
+					pct := float64(dUsec) * 100 / elapsedUsec
+					if pct > 100 {
+						pct = 100
+					}
+					h.CgroupThrottledPercent = pct
+				}
+			}
+			rm.prevCG = cur
+		}
+		if cur := readSelfWriteBytes(rm.root); cur >= rm.prevDiskW {
+			h.DiskWriteBytes = int64(cur - rm.prevDiskW)
+			rm.prevDiskW = cur
+		}
+		rm.prevHostAt = now
+	}
+	return h
+}
+
+// readHostCPUStat 读取 /proc/stat 第一行 cpu 汇总（jiffies）。
+func readHostCPUStat(root *fsutil.Root) (hostCPUSample, bool) {
+	if root == nil {
+		return hostCPUSample{}, false
+	}
+	data, err := root.ReadString("/proc/stat")
+	if err != nil {
+		return hostCPUSample{}, false
+	}
+	for _, line := range strings.Split(data, "\n") {
+		fs := strings.Fields(line)
+		if len(fs) < 6 || fs[0] != "cpu" {
+			continue
+		}
+		vals := make([]uint64, 0, len(fs)-1)
+		for _, f := range fs[1:] {
+			v, err := strconv.ParseUint(f, 10, 64)
+			if err != nil {
+				v = 0
+			}
+			vals = append(vals, v)
+		}
+		if len(vals) < 4 {
+			return hostCPUSample{}, false
+		}
+		var total uint64
+		limit := len(vals)
+		if limit > 8 { // user..steal
+			limit = 8
+		}
+		for i := 0; i < limit; i++ {
+			total += vals[i]
+		}
+		s := hostCPUSample{total: total, idle: vals[3], ok: true}
+		if len(vals) > 4 {
+			s.iowait = vals[4]
+		}
+		return s, true
+	}
+	return hostCPUSample{}, false
+}
+
+// readPSI 读取 /proc/pressure/* 的 some avg10（0~100）。
+func readPSI(root *fsutil.Root, p string) (float64, bool) {
+	if root == nil {
+		return 0, false
+	}
+	data, err := root.ReadString(p)
+	if err != nil {
+		return 0, false
+	}
+	for _, line := range strings.Split(data, "\n") {
+		if !strings.HasPrefix(line, "some ") {
+			continue
+		}
+		for _, f := range strings.Fields(line) {
+			if strings.HasPrefix(f, "avg10=") {
+				v, err := strconv.ParseFloat(strings.TrimPrefix(f, "avg10="), 64)
+				if err == nil {
+					return v, true
+				}
+			}
+		}
+	}
+	return 0, false
+}
+
+// readCgroupThrottle 读取 cgroup v2/v1 的 CPU 限流统计。
+func readCgroupThrottle(root *fsutil.Root) (cgroupThrottle, bool) {
+	if root == nil {
+		return cgroupThrottle{}, false
+	}
+	for _, p := range []string{"/sys/fs/cgroup/cpu.stat", "/sys/fs/cgroup/cpu/cpu.stat"} {
+		data, err := root.ReadString(p)
+		if err != nil {
+			continue
+		}
+		c := cgroupThrottle{ok: true}
+		for _, line := range strings.Split(data, "\n") {
+			fs := strings.Fields(line)
+			if len(fs) != 2 {
+				continue
+			}
+			v, err := strconv.ParseUint(fs[1], 10, 64)
+			if err != nil {
+				continue
+			}
+			switch fs[0] {
+			case "nr_periods":
+				c.periods = v
+			case "nr_throttled":
+				c.throttled = v
+			case "throttled_usec":
+				c.throttledUsec = v
+			}
+		}
+		return c, true
+	}
+	return cgroupThrottle{}, false
+}
+
+// readSelfWriteBytes 读取 /proc/self/io 的 write_bytes（磁盘写入累计字节）。
+func readSelfWriteBytes(root *fsutil.Root) uint64 {
+	if root == nil {
+		return 0
+	}
+	data, err := root.ReadString("/proc/self/io")
+	if err != nil {
+		return 0
+	}
+	for _, line := range strings.Split(data, "\n") {
+		if !strings.HasPrefix(line, "write_bytes:") {
+			continue
+		}
+		fs := strings.Fields(line)
+		if len(fs) >= 2 {
+			if v, err := strconv.ParseUint(fs[1], 10, 64); err == nil {
+				return v
+			}
+		}
+	}
+	return 0
 }
 
 // readSelfRSS 读取 /proc/self/status 的 VmRSS（字节）；非 Linux 或不可读返回 0。

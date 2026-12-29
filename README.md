@@ -92,7 +92,7 @@ Linux 主机安全巡检平台：**Agent（虚机 / 容器 / 数据库服务器�
 
 ### 性能优先 P0 保护（资源预算与自适应降级）
 
-- **统一 ResourceManager**（`internal/agent/resource.go`）：周期性采集 Agent 自身 CPU（`/proc/self/stat`）、RSS（`/proc/self/status`）、Goroutine 数、队列长度/丢弃数、扫描耗时、内核 `audit_backlog` / `audit_lost`，按 `normal / pressure / critical` 三态管理；进入降级需连续 3 次超限、恢复需连续 6 次正常（滞回，且 `critical → pressure → normal` 逐级恢复）。
+- **统一 ResourceManager**（`internal/agent/resource.go`）：周期性采集 Agent 自身 CPU（`/proc/self/stat`）、RSS（`/proc/self/status`）、Goroutine 数、队列长度/丢弃数、扫描耗时、内核 `audit_backlog` / `audit_lost`，以及**宿主机业务压力指标**（`/proc/stat` 宿主机 CPU 使用率与 iowait、`/proc/pressure/{cpu,io}` PSI avg10、cgroup v1/v2 CPU 限流、`/proc/self/io` Agent 磁盘写入增量、`monitor_overhead_ratio`），按 `normal / pressure / critical` 三态管理；进入降级需连续 3 次超限、恢复需连续 6 次正常（滞回，且 `critical → pressure → normal` 逐级恢复）。Agent 自身占用不高但宿主机 CPU/I/O 繁忙时同样触发压力降级；`pressure` 降低深检并发与 `maps/FD` 检查频率（周期翻倍），`critical` 暂停非关键深检但**绝不停止 audit 高危事件采集与 WAL 持久化**。
 - **按需深检**：`maps/fd/fdinfo` 只在 `NORMAL/PRESSURE` 下按预算执行，`CRITICAL` 暂停并保留已有基线（恢复后不会误报为新增映射）；`--proc-state-interval` 可独立降低深检频率，`--maps-interval` / `--fd-interval` 可分别控制 maps 与 FD/fdinfo 的检查周期（未到期部分沿用旧基线、不读取、不误判消失）。
 - **有界扫描预算**（`internal/behavior/budget.go`）：`/proc` 快照与容器归属解析受时间 + 条目双上限约束；同 cgroup 进程的 `ContainerRef` 按 cgroup 内容缓存，避免逐进程重复读 `root/etc/hostname`；巡检目录遍历 `WalkOptions.MaxEntries` 默认 20000。
 - **服务进程自身状态两阶段深检**（`internal/behavior/procstate.go`）：阶段一只读 `comm/stat` 轻量筛选服务角色，普通进程不消耗深检预算；阶段二仅对服务角色做 `maps/fd/fdinfo/status` 深检，使用 `budget.Deadline()` 逐阶段检查截止时间、单进程最多 100ms、maps 上限 1MB、FD 上限 512、单轮最多深检 64 个服务进程；单进程深检由有界 worker 池并发执行（默认 2 个 worker，可配置 `max_workers`，上限 8；压力模式自动减半，critical 暂停深检），预算与 `MaxProcs` 名额在锁内按串行语义领取，并发不突破资源上限。调度按「新启动高危服务 → 历史高危服务插队 → 新启动普通服务 → 长期未检查服务」分层并受名额与总预算约束，轮转起点持续推进，避免高 PID 服务进程长期饿死。Go 普通文件读取无法强制中断，因此以“分阶段截止时间 + 读取大小/条目上限”控制实际耗时，并记录 `TimedOut` 与 `Truncated`。**只有 `Complete=true` 的完整扫描才清理历史基线**；被预算/数量截断时保留未检查进程的旧基线，避免误判退出后下轮重新“首次观察”造成重复告警。
@@ -118,10 +118,10 @@ Linux 主机安全巡检平台：**Agent（虚机 / 容器 / 数据库服务器�
 
 - **真正的限量读取与两阶段扫描**（`internal/behavior/procstate.go`、`internal/fsutil/root.go`）：阶段一只读 `comm/stat` 识别服务角色，普通进程不消耗深度预算；阶段二仅对服务角色按轮转起点 + 新进程优先顺序深检。`maps` 通过 `ReadBytesLimit(max+1)` 限量读取（默认 1MB），FD 目录通过 `ReadDirNamesLimit(max+1)` 限量遍历（默认 512），`fdinfo` 独立上限 8KB，各阶段与 `readlink`/容器归属解析前均检查截止时间与单进程预算。不完整快照标记 `MapsIncomplete` / `FDIncomplete` 并沿用旧基线，绝不据半份快照判定映射/FD 消失。
 - **扫描完整性与覆盖率**（`ProcScanResult` / `collect_status.perf.proc_scan`）：区分 `Complete` / `Truncated` / `Partial`，统计 `total_processes`、`service_processes`、`deep_scanned`、`skipped`、`failed`、`max_unchecked_sec`、`fail_reasons`。**只有 `Complete=true` 的完整扫描才清理未出现进程的历史基线**；预算耗尽或读取失败时保留未检查进程基线。覆盖率口径仅指服务进程 `maps/fd/fdinfo` 深度检查，不代表整体安全覆盖率。
-- **高危事件可靠落盘后再提交游标**（`internal/agent/auditpump.go`、`internal/agent/wal.go`）：高危队列溢出不再淘汰旧高危事件；每条高危事件先写入 `<state-dir>/wal/`（结构化元数据 + sha256 + fsync + 原子 rename），持久化成功后才按事件结束偏移提交 audit 游标；部分持久化失败只提交安全前缀——游标退到失败事件的**起始偏移**（不能提交结束偏移，否则重启后会跳过该事件），失败事件进入有界内存重试队列（1024），WAL 仍不可写时下一轮直接背压暂停读取、不推进游标并通过 `lastErr` 上报降级；重试成功后按 `EventID` 去重入队，避免重读导致重复上报。记录 `wal_persist_failed_total` / `high_event_lost_total`，重启时从 WAL 恢复未 ACK 事件并按 `event_id` 去重，服务端确认后清理。普通事件队列独立有界，拥堵只影响普通事件，不阻塞高危读取与持久化；心跳上报高危入队/持久化/上报/ACK/失败/丢失、普通丢失与当前积压共 8 项可靠性统计。
+- **高危事件可靠落盘后再提交游标**（`internal/agent/auditpump.go`、`internal/agent/wal.go`）：高危队列溢出不再淘汰旧高危事件；每条高危事件先写入 `<state-dir>/wal/`（结构化元数据 + sha256 + fsync + 原子 rename），持久化成功后才按事件结束偏移提交 audit 游标；部分持久化失败只提交安全前缀——游标退到失败事件的**起始偏移**（不能提交结束偏移，否则重启后会跳过该事件），失败事件进入有界内存重试队列（1024），WAL 仍不可写时下一轮直接背压暂停读取、不推进游标并通过 `lastErr` 上报降级；重试成功后按 `EventID` 去重入队，避免重读导致重复上报。**WAL 是高危事件的权威待发送队列**：内存队列只做缓存，每次 `Drain` 后自动按顺序从 WAL 分页补充下一批（`Pending(limit, skip)` 每次只把一页 payload 读入内存），启动 `Replay` 也分页恢复，队列满或重启时多出来的事件不会永久滞留；WAL 写入使用**增量索引 + 组提交**（不再每次扫描整个目录并逐文件校验 SHA256；批量写文件后统一一次目录 fsync），容量独立于普通 spool（默认 64MB，超限返回 `errWALFull` 并背压，不淘汰已落盘高危事件）；服务端 ACK 批量删除后统一同步目录；上报与本地暂存都失败时调用 `ReleaseHigh` 释放内存去重，WAL 保留并在下轮重新取出。记录 `wal_persist_failed_total` / `high_event_lost_total` 与 `wal_pending_max` / `wal_bytes` / `wal_oldest_wait_sec` 积压指标，重启时从 WAL 恢复未 ACK 事件并按 `event_id` 去重，服务端确认后清理。普通事件队列独立有界，拥堵只影响普通事件，不阻塞高危读取与持久化。
 - **audit 跨批组装可配置与统计**（`internal/behavior/audit.go`）：`pending ≤256`、`emitted ≤4096`、`TTL 30s`、单轮读取 1MB 均可通过 `config.yaml` 配置；启用 EOE 时等 EOE 到达才输出完整事件，轮转不清空 pending，超长行、缓存淘汰、超时不完整事件均计数并计入 `lost_events` / `health_reasons`，不静默丢弃。
 - **spool 可靠落盘与容量保护**（`internal/agent/spool.go`）：写入结构化元数据（`event_id`、`severity`、`event_type`、`created_at`、`payload_hash`、`delivery_status`），恢复时按真实等级而非文件名判断优先级；临时文件写入 → `fsync` → 原子 `rename` → 目录 `fsync`，启动清理遗留 `.tmp` 并校验 `payload_hash`。总容量 100MB、单文件 256KB、普通事件 7 天，高危优先保留；**磁盘耗尽时高危事件也可能无法保存，此时通过 `spool_dropped_total` 与 `health_reasons` 显式告警，不声称绝对不丢失**。
-- **业务影响监控与有效内存限制**（`internal/agent/resource.go`）：心跳新增用户态/系统态 CPU、procfs 读取字节/读取调用/readlink/maps/FD 遍历工作量、单轮最长耗时、扫描覆盖率与失败原因。`max_memory_mb` 与 `max_memory_percent` 同时配置时取更严格者，并考虑主机可用内存（不超过当前可用内存的 1/4）；`normal` 全量预算、`pressure` 缩小预算与深检进程数并优先检查新进程、`critical` 暂停非必要深检但保留轻量监控与高危事件采集/持久化，并明确上报 `overloaded`。
+- **业务影响监控与有效内存限制**（`internal/agent/resource.go`）：心跳新增用户态/系统态 CPU、procfs 读取字节/读取调用/readlink/maps/FD 遍历工作量、单轮最长耗时、扫描覆盖率与失败原因，以及宿主机 CPU/iowait、PSI CPU/IO avg10、cgroup CPU 限流、Agent 磁盘写入增量与 `monitor_overhead_ratio`（Agent CPU 占整机 CPU 容量比例）。**RSS 配置语义统一**：`max_memory_mb` / `max_memory_percent` / 可用内存 1/4 取最严格者为硬上限；`pressure_rss_mb` / `critical_rss_mb` 为压力/严重阈值并受硬上限约束（`pressure < critical` 保证逐级降级），启动时打印实际生效阈值。`normal` 全量预算、`pressure` 缩小预算/深检进程数/并发并降低 maps/FD 频率、`critical` 暂停非必要深检但保留轻量监控与高危事件采集/持久化，并明确上报 `overloaded`。
 - **新增配置**（`config.yaml`）：`max_memory_mb`、`max_memory_percent`、`max_proc_state_procs`、`max_proc_maps_bytes`、`max_proc_fds`、`max_workers`、`audit_max_pending`、`audit_max_emitted`、`audit_pending_ttl_sec`、`audit_max_bytes_per_poll`、`spool_max_bytes`、`spool_max_file_bytes`、`spool_max_age_days`。
 
 ### 第二轮任务书补齐（快照/深检分离、事件完整性、游标可靠性与批量持久化）
@@ -135,6 +135,16 @@ Linux 主机安全巡检平台：**Agent（虚机 / 容器 / 数据库服务器�
 - **服务端入侵节点持久化批量化**（`internal/server/incident_store.go`）：`Apply` 改为脏标记 + 后台每 500ms 合并刷盘（同一主机多次上报合并为一次整文件写入），人工关闭（`Close`）同步落盘；`Flush()` / `Close()` 在测试与服务端优雅退出时兜底刷盘。
 - **采集状态字段补充**：`ProcCoverage` 新增 `snapshot_complete`、`deep_scan_complete`、`deep_coverage`（深检覆盖率 = deep_scanned / service_processes，口径仍仅指服务进程深度检查）。
 - **测试**：新增 `internal/behavior/taskbook_test.go`（游标提交失败与重试、超时事件完整性、快照/深检分离与基线清理、枚举截断保留基线、入侵节点 pending 持久化与 ACK）、`scale_taskbook_test.go`（10000 进程内存调度规模测试 + `SENTINEL_SCALE_TEST=1` 开启的 1000 进程真实文件系统测试）、`internal/server/incident_sanitize_test.go`（字段/体积裁剪、单次节点上限、批量刷盘与同步关闭）。
+
+### 第三轮代码评审修复（PID 复用、WAL 权威队列、宿主机压力与配置生效）
+
+- **Audit 高危游标安全与崩溃恢复**：`audit.go` 同时记录事件起始/结束绝对偏移（`EventStartOffsets()` / `EventOffsets()`），修复增量解析重复叠加 `baseOffset` 导致偏移翻倍；WAL 失败时游标退到失败事件起始偏移，新增崩溃恢复测试模拟“WAL 失败 → 进程退出 → 重启后从游标重读并重新采集”。
+- **WAL 权威队列与分页补充**：`eventWAL` 改为目录索引 + 按需读取，`Pending(limit, skip)` 分页恢复，`Drain`/`pollOnce` 自动从 WAL 补充内存队列；启动恢复超过内存容量的事件不再滞留；新增 WAL 独立容量、组提交（`WriteBatch` 批量写文件后统一目录 fsync）、批量 ACK 同步目录与积压指标。
+- **进程 PID 复用防护**：`readProcIdentityBrief` 不再在 `stat` 解析失败时回退为 `StartTime=0` 身份；深检前后各复验一次 `StartTime`，深检前发现变化、`status` 不存在或复验发现进程退出/PID 复用均返回 `Gone`，跳过状态更新、不覆盖旧基线、不产生身份变化告警。
+- **max_proc_scan 真正生效**：`buildProcStateOptions` 将 `max_proc_scan` 映射到 `LightMaxProcs`，同时限制 `/proc` 轻量枚举数量与轻量预算条目数；与 `max_proc_scan_ms`（时间预算）、`max_proc_state_procs`（深检数量）、`max_workers`（并发）职责分离。
+- **宿主机压力降级**：新增宿主机 CPU/iowait、PSI、cgroup 限流、Agent 磁盘写入与 `monitor_overhead_ratio` 指标，纳入 `pressure/critical` 判定；`pressure` 下 maps/FD 周期翻倍、并发减半；`critical` 仍保留 audit 高危采集与 WAL 持久化（有专项测试）。
+- **RSS 阈值语义统一**：硬上限与压力/严重阈值分层并在启动日志打印实际生效值。
+- **测试**：新增 `internal/agent/audit_reliability_test.go`、`internal/agent/resource_pressure_test.go`、`internal/behavior/procstate_identity_test.go`；全量 `go test ./...`、`go vet ./...`、Linux amd64/arm64 交叉编译通过。
 
 ### 传输安全（原生 HTTPS / mTLS / Token 轮换）
 

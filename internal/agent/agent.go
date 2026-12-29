@@ -218,9 +218,13 @@ func Execute(args []string) int {
 	}
 	rm := NewResourceManager(root, limits, opt.Performance)
 	if opt.Performance {
-		fmt.Printf("[agent] 性能保护: 开启（扫描预算 %s，RSS 压力 %dMB / 严重 %dMB，内存上限 %dMB / %.1f%%）\n",
-			limits.NormalScanBudget, scanCfg.Performance.PressureRSSMB, scanCfg.Performance.CriticalRSSMB,
-			limits.MaxMemoryMB, limits.MaxMemoryPercent)
+		effPressure, effCritical, effMax := rm.EffectiveRSSLimits()
+		fmt.Printf("[agent] 性能保护: 开启（扫描预算 %s，RSS 压力 %.0fMB / 严重 %.0fMB（配置 %dMB / %dMB），有效内存上限 %.0fMB（max_memory_mb=%d，max_memory_percent=%.1f%%），宿主机压力阈值 CPU %.0f%%/%.0f%% I/O等待 %.0f%%/%.0f%%）\n",
+			limits.NormalScanBudget, float64(effPressure)/(1<<20), float64(effCritical)/(1<<20),
+			scanCfg.Performance.PressureRSSMB, scanCfg.Performance.CriticalRSSMB,
+			float64(effMax)/(1<<20), limits.MaxMemoryMB, limits.MaxMemoryPercent,
+			limits.PressureHostCPUPercent, limits.CriticalHostCPUPercent,
+			limits.PressureHostIOWaitPercent, limits.CriticalHostIOWaitPercent)
 	}
 	// 本地 spool 参数可由配置覆盖。
 	if scanCfg.Performance.SpoolMaxBytes > 0 {
@@ -238,21 +242,7 @@ func Execute(args []string) int {
 		PendingTTL:      time.Duration(scanCfg.Performance.AuditPendingTTL) * time.Second,
 		MaxBytesPerPoll: scanCfg.Performance.AuditMaxBytesPerPoll,
 	}.Normalized()
-	procOpt := behavior.DefaultProcStateOptions()
-	if scanCfg.Performance.MaxProcStateProcs > 0 {
-		procOpt.MaxProcs = scanCfg.Performance.MaxProcStateProcs
-	}
-	if scanCfg.Performance.MaxProcMapsBytes > 0 {
-		procOpt.MaxMapsBytes = scanCfg.Performance.MaxProcMapsBytes
-	}
-	if scanCfg.Performance.MaxProcFDs > 0 {
-		procOpt.MaxFDs = scanCfg.Performance.MaxProcFDs
-	}
-	// maps 与 FD/fdinfo 各自独立周期（<=0 表示每轮深检都读取，兼容旧行为）。
-	procOpt.MapsInterval = opt.MapsInterval
-	procOpt.FDInterval = opt.FDInterval
-	// 并发深检 worker 上限（资源模式变化时每轮由 rm.MaxWorkers() 动态调整）。
-	procOpt.MaxWorkers = limits.MaxWorkers
+	procOpt := buildProcStateOptions(scanCfg, opt, limits)
 
 	// 进程树实时监控：周期快照 + 差分 + 父子链规则，事件仅在命中异常时随下次上报发送。
 	var eng *behavior.Engine
@@ -352,6 +342,8 @@ func Execute(args []string) int {
 			lastProcStateAt = now
 			procWatcher.SetMaxProcs(rm.DeepMaxProcs())
 			procWatcher.SetMaxWorkers(rm.MaxWorkers())
+			mapsIv, fdIv := effectivePartIntervals(opt, rm.Mode(), procStateInterval)
+			procWatcher.SetPartIntervals(mapsIv, fdIv)
 			rep.Events = append(rep.Events, procWatcher.ObserveWithBudget(
 				root, agentID, now, rm.ScanBudget(), rm.AllowDeepScan())...)
 		}
@@ -396,16 +388,19 @@ func Execute(args []string) int {
 		}
 		perf := rm.SampleWithProfile(now, queueLen, queueCap, queueDropped, 0, auditLost,
 			scanDur, scanCount, deepSkipped, SampleProfile{
-				Coverage:      coverage,
-				MaxScanMS:     scanDur.Milliseconds(),
-				WALPending:    rel.WALPending,
-				WALFailed:     rel.HighPersistFailed,
-				HighEnqueued:  rel.HighEnqueued,
-				HighPersisted: rel.HighPersisted,
-				HighReported:  rel.HighReported,
-				HighAcked:     rel.HighAcked,
-				HighLost:      rel.HighLost,
-				LowLost:       rel.LowLost,
+				Coverage:         coverage,
+				MaxScanMS:        scanDur.Milliseconds(),
+				WALPending:       rel.WALPending,
+				WALMaxPending:    rel.WALMaxPending,
+				WALBytes:         rel.WALBytes,
+				WALOldestWaitSec: rel.WALOldestWaitSec,
+				WALFailed:        rel.HighPersistFailed,
+				HighEnqueued:     rel.HighEnqueued,
+				HighPersisted:    rel.HighPersisted,
+				HighReported:     rel.HighReported,
+				HighAcked:        rel.HighAcked,
+				HighLost:         rel.HighLost,
+				LowLost:          rel.LowLost,
 			})
 		status.Perf = perf
 		EvaluateCollectHealth(&status, perf, scanTruncated,
@@ -442,14 +437,17 @@ func Execute(args []string) int {
 		// 5) 异常事件：有新增/恢复才上报，相同异常不重复报。
 		if len(events) > 0 {
 			ar := &model.AnomalyReport{AgentID: agentID, SentAt: now, Events: events}
+			delivered := false
 			if err := pushAnomalies(ctx, opt, ar); err != nil {
 				path, serr := spoolAnomalies(opt.SpoolDir, ar)
 				if serr != nil {
 					fmt.Fprintf(os.Stderr, "[agent] 异常上报失败(%v)，暂存也失败: %v\n", err, serr)
 				} else {
+					delivered = true
 					fmt.Fprintf(os.Stderr, "[agent] 异常上报失败(%v)，已暂存到 %s，下个周期重试\n", err, path)
 				}
 			} else {
+				delivered = true
 				opened, resolved := 0, 0
 				for _, ev := range events {
 					if ev.Action == "resolve" {
@@ -460,7 +458,12 @@ func Execute(args []string) int {
 				}
 				fmt.Printf("[agent] 异常上报成功 open=%d resolve=%d 活动异常=%d\n", opened, resolved, activeCount)
 			}
-			pump.AckReported(highEventIDs(rep.Events))
+			if delivered {
+				pump.AckReported(highEventIDs(rep.Events))
+			} else {
+				// 上报与本地暂存都失败：保留 WAL 并释放内存去重，下轮从 WAL 重新取出，不丢发送机会。
+				pump.ReleaseHigh(highEventIDs(rep.Events))
+			}
 		}
 
 		// 6) 入侵节点：本轮新增/变化 + 上次未确认（上报失败或崩溃遗留）的节点一起上报。
@@ -533,6 +536,54 @@ func effectiveProcStateInterval(opt Options) time.Duration {
 		d = opt.FDInterval
 	}
 	return d
+}
+
+// buildProcStateOptions 将配置映射到服务进程深检参数：
+// max_proc_scan 控制每轮轻量枚举的 PID 数量（LightMaxProcs），
+// max_proc_state_procs 控制每轮深检数量，max_workers 控制并发，max_proc_scan_ms 由 ScanBudget 控制时间预算。
+func buildProcStateOptions(scanCfg *config.Config, opt Options, limits ResourceLimits) behavior.ProcStateOptions {
+	procOpt := behavior.DefaultProcStateOptions()
+	if scanCfg == nil {
+		return procOpt
+	}
+	if scanCfg.Performance.MaxProcScan > 0 {
+		procOpt.LightMaxProcs = scanCfg.Performance.MaxProcScan
+	}
+	if scanCfg.Performance.MaxProcStateProcs > 0 {
+		procOpt.MaxProcs = scanCfg.Performance.MaxProcStateProcs
+	}
+	if scanCfg.Performance.MaxProcMapsBytes > 0 {
+		procOpt.MaxMapsBytes = scanCfg.Performance.MaxProcMapsBytes
+	}
+	if scanCfg.Performance.MaxProcFDs > 0 {
+		procOpt.MaxFDs = scanCfg.Performance.MaxProcFDs
+	}
+	// maps 与 FD/fdinfo 各自独立周期（<=0 表示每轮深检都读取，兼容旧行为）。
+	procOpt.MapsInterval = opt.MapsInterval
+	procOpt.FDInterval = opt.FDInterval
+	// 并发深检 worker 上限（资源模式变化时每轮由 rm.MaxWorkers() 动态调整）。
+	procOpt.MaxWorkers = limits.MaxWorkers
+	return procOpt
+}
+
+// effectivePartIntervals 按资源模式调整 maps/FD 独立周期：
+// pressure 下周期翻倍（降低深检频率），critical 进一步降低（实际已暂停深检）；
+// normal 保持配置值（<=0 表示每轮深检都读取）。
+func effectivePartIntervals(opt Options, mode MonitorMode, base time.Duration) (maps, fd time.Duration) {
+	maps, fd = opt.MapsInterval, opt.FDInterval
+	if mode == ModeNormal {
+		return maps, fd
+	}
+	scale := func(d time.Duration) time.Duration {
+		if d <= 0 {
+			d = base
+		}
+		if mode == ModeCritical {
+			return d * 4
+		}
+		return d * 2
+	}
+	return scale(maps), scale(fd)
 }
 
 func collectOnce(root *fsutil.Root, scanCfg *config.Config, agentID, trigger string, tags []string, noDockerAPI, noContainerScan bool, eng *behavior.Engine) *model.AgentReport {
