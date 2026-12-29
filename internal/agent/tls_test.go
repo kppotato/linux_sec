@@ -15,6 +15,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -236,9 +237,32 @@ func TestBuildHTTPClientValidationAndTokenFallback(t *testing.T) {
 	if hc, err := buildHTTPClient(Options{}); err != nil || hc != nil {
 		t.Fatalf("无 TLS 参数应返回 nil,nil: hc=%v err=%v", hc, err)
 	}
-	// Token 文件不存在时回退到 --token。
-	opt := Options{Token: "fallback", TokenFile: filepath.Join(t.TempDir(), "missing")}
-	if got := resolveToken(opt); got != "fallback" {
-		t.Fatalf("Token 文件缺失应回退 --token，实际 %q", got)
+	// 未配置 Token 文件时可保留本机开发模式的 Token 值。
+	if got, err := resolveToken(Options{Token: "fallback"}); err != nil || got != "fallback" {
+		t.Fatalf("开发模式 Token 读取错误: got=%q err=%v", got, err)
+	}
+	// 一旦配置 Token 文件，缺失或不安全时不得回退到 --token。
+	missing := Options{Token: "fallback", TokenFile: filepath.Join(t.TempDir(), "missing")}
+	if got, err := resolveToken(missing); err == nil || got != "" {
+		t.Fatalf("Token 文件缺失不得回退到明文 Token: got=%q err=%v", got, err)
+	}
+	if err := validateAgentTokenSource(Options{Server: "https://sentinel.example", Token: "inline-secret"}); err == nil {
+		t.Fatal("HTTPS Agent 不得通过命令行/环境变量传入 Token")
+	}
+
+	path := filepath.Join(t.TempDir(), "agent.token")
+	if err := os.WriteFile(path, []byte("file-token-0123456789\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := resolveToken(Options{Server: "https://sentinel.example", TokenFile: path}); err != nil || got != "file-token-0123456789" {
+		t.Fatalf("安全 Token 文件应可读取: got=%q err=%v", got, err)
+	}
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(path, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := resolveToken(Options{TokenFile: path}); err == nil {
+			t.Fatal("权限过宽的 Token 文件必须拒绝")
+		}
 	}
 }

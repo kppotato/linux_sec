@@ -63,24 +63,28 @@ make build-linux                          # 交叉编译 linux amd64 / arm64
 install -m 755 bin/linux_Sentinel_Sec_linux_amd64 /usr/local/bin/sentinel
 ```
 
-### 启动服务端（生产默认强制 HTTPS + 全量鉴权）
+### 启动服务端（production 模式默认强制 HTTPS + mTLS + 全量鉴权）
 
 ```bash
-# 1) 准备 0600 凭据文件
+# 1) 准备 0600 凭据文件（普通文件、非符号链接、所有者为运行用户、父目录不可被组/其他用户写）
 printf 'web-01:web-secret-token-0123456789\ndb-01:db-secret-token-0123456789\n' > /etc/sentinel/agents.txt
 printf 'analyst:admin:admin-secret-token-0123456789\n' > /etc/sentinel/admins.txt
 printf 'root:superadmin:super-secret-token-0123456789\n' > /etc/sentinel/superadmins.txt
 chmod 600 /etc/sentinel/agents.txt /etc/sentinel/admins.txt /etc/sentinel/superadmins.txt
 
-# 2) 启动（生产强制 TLS；无凭据或无 TLS 将拒绝启动）
-sentinel server --listen :8443 --data /var/lib/sentinel \
+# 2) 证书要求：客户端证书 CN 必须等于 AgentID（Agent）或管理员用户名（管理端）
+#    生产必须配置由客户端证书签发 CA 签名、未过期的 client.crl
+
+# 3) 启动（production 缺凭据、TLS、--client-ca 或 --client-crl 均拒绝启动）
+sentinel server --mode production --listen :8443 --data /var/lib/sentinel \
   --agent-credentials /etc/sentinel/agents.txt \
   --admin-token-file /etc/sentinel/admins.txt \
   --superadmin-token-file /etc/sentinel/superadmins.txt \
   --tls-cert /etc/sentinel/server.pem --tls-key /etc/sentinel/server-key.pem \
-  --client-ca /etc/sentinel/agent-ca.pem
+  --client-ca /etc/sentinel/agent-ca.pem --client-crl /etc/sentinel/client.crl
 
-# 浏览器打开 https://<服务端IP>:8443/，用 Basic Auth 输入 用户名:管理员Token 登录
+# 浏览器打开 https://<服务端IP>:8443/，导入 CN=管理员用户名 的客户端证书，
+# 再用 Basic Auth 输入 用户名:管理员Token 登录
 ```
 
 ### 启动 Agent（装在宿主机，容器内不装）
@@ -102,11 +106,11 @@ sentinel agent --server https://10.0.0.5:8443 --token-file /etc/sentinel/agent.t
 
 ### 身份分离、传输安全与凭据轮换
 
-- **身份严格分离**：Agent Token 只能访问 `/api/v1/agent/*`，永远无法访问管理端 API 或 Web 页面；管理端凭据（`admin` / `superadmin`）不能用于上报。服务端只保存 Token 的 SHA-256 哈希，不保存明文。
+- **身份严格分离**：Agent Token 只能访问 `/api/v1/agent/*`，永远无法访问管理端 API 或 Web 页面；管理端凭据（`admin` / `superadmin`）不能用于上报。服务端只保存 Token 的 SHA-256 哈希，不保存明文。production 禁止从命令行参数或对应环境变量传递服务端明文 Token；HTTPS Agent 拒绝 `--token` / `SENTINEL_TOKEN`，只从 Unix 权限受控的普通 `--token-file` 读取（权限过宽、符号链接、特殊文件、空文件、读取失败均拒绝且不回退）。
 - **AgentID 绑定**：`--agent-credentials` 为每台 Agent 独立凭据并绑定 `agent_id`，修改请求体 `agent_id` 冒充其他主机直接 403。仅兼容旧部署的 `--token` / `--token-file` 模式在首次上报时自动绑定该 Token 与 `agent_id`，此后同样禁止改绑。
-- **凭据生命周期**：`GET /api/v1/admin/credentials`、`POST /api/v1/admin/credentials/{register|rotate|disable|enable|revoke}`（仅 `superadmin`）。禁用/撤销立即生效；轮换保留旧 Token 5 分钟宽限期，保证 WAL 在途重试不丢事件；新 Token 仅在响应中返回一次，绝不写入日志或审计。凭据库落盘为 `0600`。
-- **独立安全审计**：`data/security-audit.jsonl`（`0600`、append-only、逐条 fsync），记录事件关闭的操作人/角色/时间/原因/前后状态/来源/结果，以及全部凭据管理操作与拒绝的伪造上报；`GET /api/v1/admin/audit` 仅 `superadmin` 可读。事件关闭操作人强制取已认证主体，忽略请求体 `by` 字段。
-- **生产强制 HTTPS / mTLS**：最低 TLS 1.2；配置 `--client-ca` 后要求并校验 Agent 客户端证书。仅本机开发/演示可显式传 `--allow-insecure-http`。Agent `--token-file` 每周期重读，改文件即可不重启轮换；`--tls-insecure` 仅用于测试并启动告警。上报内容含命令行、进程链与内网地址，跨不可信网络必须启用 HTTPS。
+- **凭据生命周期**：`GET /api/v1/admin/credentials`、`POST /api/v1/admin/credentials/{register|rotate|disable|enable|revoke}`（仅 `superadmin`）。`data/agent-credentials.json`（`0600`）是唯一权威数据源，初始 `--agent-credentials` 仅在首次初始化生效，重启绝不复活已撤销/禁用 Token；所有变更采用事务式持久化（副本写入临时文件 → `0600` → fsync → 原子 rename → 目录 fsync → 成功后才提交内存），任一失败返回明确错误且内存不提交；禁用/撤销立即生效；轮换保留旧 Token 5 分钟宽限期，保证 WAL 在途重试不丢事件；过期/撤销 Token 不允许通过 Enable 或重复 Register 恢复；新 Token 仅在响应中返回一次，绝不写入日志或审计；动态注册同样校验与管理员 Token 不冲突。若注册/轮换已提交但审计 complete 写入失败，接口返回 500 与 `op_id`（需恢复核对），仍在该响应中返回新 Token 一次，调用方需先安全保存该 Token 后再处理恢复状态。
+- **独立安全审计**：`data/security-audit.jsonl` + `data/security-audit.jsonl.state`（均 `0600`、append-only、逐条 fsync），包含递增序号、前序哈希与当前哈希链；事件关闭与凭据管理采用两阶段审计（先写 `intent` 且不成功即拒绝执行业务 → 执行业务 → 写 `complete`），进程中断时启动必须成功完成 `Reconcile`，否则服务拒绝启动；审计链损坏、重复序号、内容变化、尾部截断或替换明确报错，绝不当成空日志；`GET /api/v1/admin/audit` 仅 `superadmin` 可读。哈希链可检测未同步篡改，但不能阻止拥有审计文件与状态文件控制权的 root 重写整条链；`RemoteAuditSink` 是外接远端追加存储扩展点，本仓库未内置远端服务实现。
+- **生产强制 HTTPS / mTLS + CRL**：`--mode production`（默认）强制 TLS 1.2+、必须配置 `--client-ca` 与 `--client-crl`，要求客户端证书并校验 CN 与 Token 所属 AgentID / 管理员 Subject 一致；证书过期、签发机构不可信、证书列入有效 CRL 均拒绝。CRL 到期或尚未生效会拒绝请求；生产环境需定期更新 CRL 并重启服务加载。`--allow-insecure-http` 仅允许 `--mode development` 且只绑定 `127.0.0.1` / `::1`，生产模式禁止使用。`--mode development` 允许普通 HTTPS（不校验证书身份）与 loopback 明文 HTTP，但不允许自动降级生产。Agent `--token-file` 每周期重读，改文件即可不重启轮换；`--tls-insecure` 仅用于测试并启动告警。上报内容含命令行、进程链与内网地址，跨不可信网络必须启用 HTTPS。
 
 ### 本机演示（无需真实主机）
 
@@ -114,8 +118,8 @@ sentinel agent --server https://10.0.0.5:8443 --token-file /etc/sentinel/agent.t
 go run ./tools/genfixture -preset all -out ./testdata/fixtures
 go build -o bin/linux_Sentinel_Sec .
 
-# 终端 A（本机演示显式允许明文 HTTP，仍强制管理端与 Agent 鉴权；每台 Agent 独立 Token）
-./bin/linux_Sentinel_Sec server --listen 127.0.0.1:18080 --data ./testdata/server-data \
+# 终端 A（本机演示显式 development + loopback 明文 HTTP，仍强制管理端与 Agent 鉴权；每台 Agent 独立 Token）
+./bin/linux_Sentinel_Sec server --mode development --listen 127.0.0.1:18080 --data ./testdata/server-data \
   --token web-demo-token-0123456789,tidb-demo-token-0123456789,app-demo-token-0123456789 \
   --admin-token admin-demo-token-0123456789 \
   --superadmin-token super-demo-token-0123456789 --allow-insecure-http
@@ -255,7 +259,7 @@ install -m 640 deploy/sentinel-audit.rules /etc/audit/rules.d/sentinel.rules && 
 - `data/anomalies/<agent>.json`：异常记录（每台 ≤200 条，优先淘汰已恢复/超 30 天）+ 最近 300 个 `event_id` 幂等记录。
 - `data/incidents/<agent>.json`：入侵节点时间线，单次上报 ≤100 节点、单节点证据序列化 ≤64KB（保证 UTF-8 完整，超限裁剪最旧证据）、后台 500ms 批量刷盘、人工关闭同步落盘。
 - 可选旧报告存储：`data/agents.json`、`data/index.json`、`data/reports/<agent>/<reportID>.json`（仅 `--full-report` 时产生）。
-- 安全凭据与审计：`data/agent-credentials.json`（`0600`，仅存 TokenHash / Enabled / CreatedAt / UpdatedAt / LastSeen / RevokedAt / ExpiresAt）、`data/security-audit.jsonl`（`0600`、append-only、逐条 fsync，记录事件关闭与凭据管理操作）。
+- 安全凭据与审计：`data/agent-credentials.json`（`0600`，仅存 TokenHash / Enabled / CreatedAt / UpdatedAt / LastSeen / RevokedAt / ExpiresAt）、`data/security-audit.jsonl` + `data/security-audit.jsonl.state`（均 `0600`、哈希链、逐条 fsync，记录事件关闭与凭据管理操作；哈希链不等同于 root 不可篡改，远端存储需外接实现）。
 
 ## 服务端 API
 
@@ -288,7 +292,7 @@ install -m 640 deploy/sentinel-audit.rules /etc/audit/rules.d/sentinel.rules && 
 | 参数 | 环境变量 | 默认值 | 说明 |
 |---|---|---|---|
 | `--server` | `SENTINEL_SERVER` | `http://127.0.0.1:8080` | 服务端地址 |
-| `--token` / `--token-file` | `SENTINEL_TOKEN` / `SENTINEL_TOKEN_FILE` | 空 | 鉴权 Token / Token 文件（每周期重读，优先于 `--token`） |
+| `--token` / `--token-file` | `SENTINEL_TOKEN` / `SENTINEL_TOKEN_FILE` | 空 | HTTP 仅开发可使用 `--token`；HTTPS 必须使用普通文件 `--token-file`（Unix 权限 0600，每次请求重读，读取失败不回退） |
 | `--tls-ca` | `SENTINEL_TLS_CA` | 空 | 校验服务端证书的私有 CA（PEM） |
 | `--tls-cert` / `--tls-key` | `SENTINEL_TLS_CERT` / `SENTINEL_TLS_KEY` | 空 | 客户端证书/私钥（mTLS，必须成对） |
 | `--tls-insecure` | - | false | 跳过证书校验（仅测试） |
@@ -309,19 +313,21 @@ install -m 640 deploy/sentinel-audit.rules /etc/audit/rules.d/sentinel.rules && 
 | `--perf` | - | true | 资源预算与三态自适应降级 |
 | `--verbose` / `--no-color` / `--print` | - | false / false / true | 本地输出控制 |
 
-服务端参数（生产强制凭据与 TLS，长度 ≥16 字节，不允许弱口令或无鉴权）：
+服务端参数（production 强制凭据、TLS/mTLS 与 CRL；Token 长度 ≥16 字节，不允许弱口令、无鉴权或通过命令行/环境变量传递明文 Token；凭据必须从受控文件加载）：
 
 | 参数 | 环境变量 | 默认值 | 说明 |
 |---|---|---|---|
 | `--listen` | `SENTINEL_LISTEN` | `:8443` | 监听地址 |
 | `--data` | `SENTINEL_DATA` | `./data` | 数据目录（含 `0600` 凭据库与 `0600` 安全审计日志） |
 | `--agent-credentials` | `SENTINEL_AGENT_CREDENTIALS` | 空 | 独立 Agent 凭据文件（每行 `agentID:token`，0600；启用后严格绑定） |
-| `--token` / `--token-file` | `SENTINEL_TOKEN` / `SENTINEL_TOKEN_FILE` | 空 | 兼容模式 Agent Token（首次上报自动绑定 AgentID） |
-| `--admin-token` / `--admin-token-file` | `SENTINEL_ADMIN_TOKEN` / `SENTINEL_ADMIN_TOKEN_FILE` | 空 | 普通管理员凭据（`token` / `user:token` / `user:admin:token`） |
-| `--superadmin-token` / `--superadmin-token-file` | `SENTINEL_SUPERADMIN_TOKEN` / `SENTINEL_SUPERADMIN_TOKEN_FILE` | 空 | 超级管理员凭据（`user:superadmin:token`） |
+| `--token` / `--token-file` | `SENTINEL_TOKEN` / `SENTINEL_TOKEN_FILE` | 空 | HTTP 开发模式可用 `--token`；production 用普通文件 `--token-file`（首次上报自动绑定 AgentID） |
+| `--admin-token` / `--admin-token-file` | `SENTINEL_ADMIN_TOKEN` / `SENTINEL_ADMIN_TOKEN_FILE` | 空 | HTTP development 可用 `--admin-token`；production 仅可用 `--admin-token-file`（0600） |
+| `--superadmin-token` / `--superadmin-token-file` | `SENTINEL_SUPERADMIN_TOKEN` / `SENTINEL_SUPERADMIN_TOKEN_FILE` | 空 | HTTP development 可用 `--superadmin-token`；production 仅可用 `--superadmin-token-file`（0600） |
 | `--tls-cert` / `--tls-key` | `SENTINEL_TLS_CERT` / `SENTINEL_TLS_KEY` | 空 | 生产必填，HTTPS 服务端证书与私钥（PEM） |
-| `--client-ca` | `SENTINEL_CLIENT_CA` | 空 | 配置后开启 mTLS，校验 Agent 客户端证书 |
-| `--allow-insecure-http` | - | false | 仅本机开发/演示允许明文 HTTP |
+| `--mode` | `SENTINEL_MODE` | `production` | `production` 强制 HTTPS+mTLS；`development` 仅本机开发测试 |
+| `--client-ca` | `SENTINEL_CLIENT_CA` | 空 | production 必填，开启 mTLS 并校验客户端证书 CN 与 Token 身份一致 |
+| `--client-crl` | `SENTINEL_CLIENT_CRL` | 空 | production 必填：客户端证书吊销列表（PEM，校验签名与有效期；需同时配置 `--client-ca`） |
+| `--allow-insecure-http` | - | false | 仅 `development` 模式且仅绑定 `127.0.0.1` / `::1` 时允许明文 HTTP |
 | `--max-reports` / `--online-window` | - | `50` / `15m` | 历史报告保留数 / 离线判定窗口 |
 
 ### config.yaml
@@ -340,6 +346,16 @@ install -m 640 deploy/sentinel-audit.rules /etc/audit/rules.d/sentinel.rules && 
 
 - systemd：`deploy/sentinel-server.service`、`deploy/sentinel-agent.service`
 - Docker / Compose：`deploy/Dockerfile`、`deploy/docker-compose.yml`（只部署服务端；Agent 直接装在物理机/虚拟机，不进入业务容器）
+
+### 安全整改升级注意事项
+
+1. 升级前备份服务端 `data/`（包含 `agent-credentials.json`、审计 JSONL 与 `.state` 文件）以及 Agent 的 `state-dir`；不要删除或重置权威凭据库。
+2. production 使用权限受控的 Agent、admin、superadmin 凭据文件（普通文件；Unix 权限建议 `0600` 或更严格；文件和父目录由 root 或运行用户拥有，父目录不可被组/其他用户写）。服务端不再接受 production 明文 Token 参数或对应环境变量。
+3. production 必须准备服务端证书、客户端 CA 与由客户端证书签发 CA 签名且当前有效的 `client.crl`；更新 systemd/Compose 参数，Compose 额外设置 `SENTINEL_CLIENT_CRL`。缺 CRL、CRL 过期或尚未生效时服务启动/客户端连接将失败，不会降级成普通 HTTPS。
+4. Agent 连接 HTTPS 时必须改用 `--token-file`，Unix 文件权限需 `0600` 或更严格；命令行 `--token` / `SENTINEL_TOKEN` 被拒绝。凭据文件读取失败、为空、权限过宽或为符号链接时不会回退到明文 Token。
+5. 重启后核对服务日志中的 `mode=production`、`HTTPS+mTLS`、`crl_revocation=true`；若审计 intent 恢复核对失败，服务会拒绝启动，先检查业务文件与 `security-audit.jsonl`/`.state`，不要手工清空审计文件。
+
+兼容性变化：仅本机 development 模式可继续用 inline Token 与 loopback HTTP；原先 production 使用 raw Token 参数、普通 HTTPS（无 mTLS/CRL）或仅 HTTPS Agent Token 参数的部署必须迁移到凭据文件 + mTLS + CRL。
 
 单机 CLI（不依赖服务端）：
 
@@ -365,6 +381,7 @@ SENTINEL_SCALE_TEST=1 go test ./internal/behavior/ -run Scale   # 1000 进程真
 - 轮转相关测试依赖稳定 inode，在 Windows 上自动跳过；Linux 下补跑 `go test ./internal/behavior/ -run TestAuditRotation -v`。
 - `go test -race ./...` 需在 Linux 上执行（本机 Windows 环境启动失败 `0xc0000139`）。
 - 覆盖：游标提交失败与崩溃恢复、WAL 权威队列与容量/损坏指标、**目录 fsync 故障注入**、WAL/spool 损坏隔离（含元数据/SHA256/流式限量/同步失败）、超大异常文件不整体读入内存（哈希限量并标记不完整）、隔离失败保留索引与重试（Pending 与启动索引扫描）、启动扫描与运行重试统一隔离数量/哈希字节预算与独立游标、Pending 损坏文件延后至隔离调度器、硬链接降级删除源失败回滚副本、重复 EventID 隔离失败保留容量且不重复输出、WAL 文件外部缺失（`wal_missing_total`）、隔离目标名冲突与并发/断开符号链接不覆盖已有证据、spool 补发解析失败隔离、spool 删除目录同步与 `delivery_cleanup_uncertain` 恢复、WAL 写入/ACK 同步失败拆分、WAL 索引初始化重试与最近写入时间恢复、高危 spool 独立预算先检查不误淘汰普通事件、spool 增量索引校准与目录同步失败、普通队列满不阻塞高危读取、procstate 尝试次数上限与最近检查时间/快照完整性语义、Agent 自身健康状态与检测可信度、轮转多轮补读与缺口记录、PID 复用 Gone、失败分类与连续失败计数、宿主机压力降级、TLS/mTLS/Token 轮换、服务端证据裁剪与批量刷盘、worker 池等价性等。
+- 安全专项：seed 不覆盖已撤销/禁用凭据、并发重复注册、临时文件创建/写入/fsync/rename/目录 fsync 故障注入、启用不复活过期 Token、管理员/Agent Token 冲突、敏感文件无符号链接与权限校验、事件关闭持久化失败回滚、intent 超过 500 条后仍可完成、审计失败拒绝关键操作、重启 Reconcile、审计哈希链篡改/截断检测、production 强制 mTLS + 有效 CRL、客户端证书身份绑定、HTTPS Agent Token-file 安全读取与禁止明文参数。
 
 ## 目录结构
 

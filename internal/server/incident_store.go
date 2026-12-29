@@ -2,6 +2,8 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"log"
 	"os"
 	"path/filepath"
@@ -12,6 +14,8 @@ import (
 
 	"mtime.com/linux_Sentinel_Sec/internal/model"
 )
+
+var errIncidentPersistenceIndeterminate = errors.New("事件状态持久化结果不确定，需要恢复核对")
 
 const (
 	incidentMaxPerAgent = 200
@@ -29,6 +33,7 @@ type incidentStore struct {
 	dir           string
 	nodes         map[string][]*model.IntrusionNode // agentID -> nodes
 	dirty         map[string]bool                   // 待刷盘的主机
+	writeSnapshot func(path string, data []byte) error
 	flushInterval time.Duration
 	stopCh        chan struct{}
 	doneCh        chan struct{}
@@ -48,6 +53,7 @@ func newIncidentStoreWithInterval(dir string, interval time.Duration) (*incident
 		dir:           dir,
 		nodes:         map[string][]*model.IntrusionNode{},
 		dirty:         map[string]bool{},
+		writeSnapshot: atomicWritePrivate,
 		flushInterval: interval,
 		stopCh:        make(chan struct{}),
 		doneCh:        make(chan struct{}),
@@ -166,7 +172,11 @@ func (s *incidentStore) flushLocked(agentID string) error {
 	if err := os.MkdirAll(s.dir, 0o755); err != nil {
 		return err
 	}
-	return atomicWrite(s.path(agentID), data)
+	write := s.writeSnapshot
+	if write == nil {
+		write = atomicWritePrivate
+	}
+	return write(s.path(agentID), data)
 }
 
 // Apply 应用一批入侵节点增量（新建/追加信号/状态变化），返回处理的节点数。
@@ -484,8 +494,8 @@ func (s *incidentStore) Get(agentID, id string) (model.IntrusionNode, bool) {
 	return model.IntrusionNode{}, false
 }
 
-// Close 人工关闭入侵节点，返回更新后的节点。
-func (s *incidentStore) Close(agentID, id, by, reason string, now time.Time) (model.IntrusionNode, bool) {
+// Close 人工关闭入侵节点。关闭状态必须以 0600 原子写、文件 fsync、rename 与目录 fsync 持久化成功后才提交；失败时回滚内存并返回错误。
+func (s *incidentStore) Close(agentID, id, by, reason string, now time.Time) (model.IntrusionNode, bool, error) {
 	if now.IsZero() {
 		now = time.Now()
 	}
@@ -502,23 +512,40 @@ func (s *incidentStore) Close(agentID, id, by, reason string, now time.Time) (mo
 			if n.IncidentID != id {
 				continue
 			}
-			if n.State != model.StateClosed {
-				n.State = model.StateClosed
-				n.ClosedBy = by
-				n.ClosedAt = now
-				n.StateReason = reason
-				n.StateHistory = append(n.StateHistory, model.StateChange{State: model.StateClosed, Reason: reason, At: now})
-				// 人工关闭属于用户操作，同步落盘，避免进程退出时丢失关闭状态。
-				if err := s.flushLocked(aid); err == nil {
-					delete(s.dirty, aid)
-				} else {
-					s.dirty[aid] = true
-				}
+			if n.State == model.StateClosed {
+				return *n, true, nil
 			}
-			return *n, true
+			before := *n
+			wasDirty := s.dirty[aid]
+			n.State = model.StateClosed
+			n.ClosedBy = by
+			n.ClosedAt = now
+			n.StateReason = reason
+			n.StateHistory = append(n.StateHistory, model.StateChange{State: model.StateClosed, Reason: reason, At: now})
+			if err := s.flushLocked(aid); err != nil {
+				*n = before
+				if wasDirty {
+					s.dirty[aid] = true
+				} else {
+					delete(s.dirty, aid)
+				}
+				if errors.Is(err, errDirSync) {
+					// rename 已生效但目录 fsync 失败：尽力把磁盘恢复为原状态。
+					if rollbackErr := s.flushLocked(aid); rollbackErr != nil {
+						s.dirty[aid] = true
+						log.Printf("[server][SECURITY] 事件关闭持久化回滚失败，需恢复核对 agent=%s incident=%s: %v", aid, id, rollbackErr)
+						return model.IntrusionNode{}, false, fmt.Errorf("%w: 原始错误=%v；回滚错误=%v", errIncidentPersistenceIndeterminate, err, rollbackErr)
+					} else if !wasDirty {
+						delete(s.dirty, aid)
+					}
+				}
+				return model.IntrusionNode{}, false, err
+			}
+			delete(s.dirty, aid)
+			return *n, true, nil
 		}
 	}
-	return model.IntrusionNode{}, false
+	return model.IntrusionNode{}, false, nil
 }
 
 // Stats 返回某主机活动/未知入侵节点数。

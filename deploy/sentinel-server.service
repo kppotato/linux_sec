@@ -9,13 +9,13 @@ Type=simple
 #   /etc/sentinel/agents.txt       每行 agentID:token
 #   /etc/sentinel/admins.txt       每行 user:admin:token
 #   /etc/sentinel/superadmins.txt  每行 user:superadmin:token
-#   /etc/sentinel/server.pem、server-key.pem、agent-ca.pem
-ExecStart=/usr/local/bin/sentinel server --listen :8443 --data /var/lib/sentinel \
+#   /etc/sentinel/server.pem、server-key.pem、agent-ca.pem、client.crl（签名有效且定期更新）
+ExecStart=/usr/local/bin/sentinel server --mode production --listen :8443 --data /var/lib/sentinel \
   --agent-credentials /etc/sentinel/agents.txt \
   --admin-token-file /etc/sentinel/admins.txt \
   --superadmin-token-file /etc/sentinel/superadmins.txt \
   --tls-cert /etc/sentinel/server.pem --tls-key /etc/sentinel/server-key.pem \
-  --client-ca /etc/sentinel/agent-ca.pem
+  --client-ca /etc/sentinel/agent-ca.pem --client-crl /etc/sentinel/client.crl
 Restart=always
 RestartSec=3
 LimitNOFILE=65535

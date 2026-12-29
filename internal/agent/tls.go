@@ -5,9 +5,11 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
+	"runtime"
 	"strings"
 	"time"
 )
@@ -60,15 +62,52 @@ func buildHTTPClient(opt Options) (*http.Client, error) {
 }
 
 // resolveToken 返回本次请求使用的 Token：
-// 配置了 --token-file 时每次请求实时读取文件，支持不重启 Agent 轮换 Token；
-// 文件不存在/为空时回退到 --token。
-func resolveToken(opt Options) string {
-	if opt.TokenFile != "" {
-		if b, err := os.ReadFile(opt.TokenFile); err == nil {
-			if t := strings.TrimSpace(string(b)); t != "" {
-				return t
-			}
-		}
+// 配置 --token-file 时每次请求安全重读（拒绝链接、特殊文件、权限过宽及超大文件），
+// 文件有误时返回错误且绝不回退到可能暴露在 argv 中的 --token。
+func resolveToken(opt Options) (string, error) {
+	if opt.TokenFile == "" {
+		return strings.TrimSpace(opt.Token), nil
 	}
-	return opt.Token
+	f, err := openNoFollow(opt.TokenFile)
+	if err != nil {
+		return "", fmt.Errorf("安全打开 --token-file 失败: %w", err)
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return "", fmt.Errorf("检查 --token-file 失败: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return "", errors.New("--token-file 必须是普通文件")
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
+		return "", fmt.Errorf("--token-file 权限过宽（需 0600，当前 %04o）", info.Mode().Perm())
+	}
+	const maxTokenFileBytes = 4096
+	data, err := io.ReadAll(io.LimitReader(f, maxTokenFileBytes+1))
+	if err != nil {
+		return "", fmt.Errorf("读取 --token-file 失败: %w", err)
+	}
+	if len(data) > maxTokenFileBytes {
+		return "", fmt.Errorf("--token-file 超过 %d 字节上限", maxTokenFileBytes)
+	}
+	token := strings.TrimSpace(string(data))
+	if token == "" {
+		return "", errors.New("--token-file 为空")
+	}
+	return token, nil
+}
+
+func validateAgentTokenSource(opt Options) error {
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(opt.Server)), "https://") && strings.TrimSpace(opt.Token) != "" {
+		return errors.New("HTTPS Agent 禁止通过 --token 或 SENTINEL_TOKEN 传递明文凭据，请使用 0600 --token-file")
+	}
+	token, err := resolveToken(opt)
+	if err != nil {
+		return err
+	}
+	if token == "" {
+		return errors.New("必须配置 Agent Token（生产 HTTPS 使用 --token-file）")
+	}
+	return nil
 }

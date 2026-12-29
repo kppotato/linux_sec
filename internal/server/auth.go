@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"os"
 	"strings"
 	"sync"
 	"time"
@@ -33,9 +32,29 @@ type Principal struct {
 
 // AuthManager 统一身份认证：Agent 凭据与管理端凭据分表存储，均只保存 Token 哈希。
 type AuthManager struct {
-	mu         sync.RWMutex
-	agentCreds *CredentialStore
-	adminCreds map[string]Principal // hash -> Principal(RoleAdmin/RoleSuperAdmin)
+	mu          sync.RWMutex
+	agentCreds  *CredentialStore
+	adminCreds  map[string]Principal // hash -> Principal(RoleAdmin/RoleSuperAdmin)
+	enforceMTLS bool                 // 生产模式强制客户端证书身份与 Token 身份一致
+}
+
+// SetEnforceMTLS 开启 mTLS 证书身份绑定：证书 CN 必须等于 AgentID 或管理员 Subject。
+func (am *AuthManager) SetEnforceMTLS(v bool) {
+	if am == nil {
+		return
+	}
+	am.mu.Lock()
+	am.enforceMTLS = v
+	am.mu.Unlock()
+}
+
+func (am *AuthManager) mtlsEnabled() bool {
+	if am == nil {
+		return false
+	}
+	am.mu.RLock()
+	defer am.mu.RUnlock()
+	return am.enforceMTLS
 }
 
 // parseAgentTokens 沿用既有 --token / --token-file 解析（仅用于 Agent 上报身份）。
@@ -59,6 +78,7 @@ func NewAuthManager(agentCreds *CredentialStore, adminSpecs []string) (*AuthMana
 			agentHashes[h] = true
 		}
 	}
+	adminHashes := map[string]string{}
 	for _, spec := range adminSpecs {
 		spec = strings.TrimSpace(spec)
 		if spec == "" {
@@ -72,7 +92,20 @@ func NewAuthManager(agentCreds *CredentialStore, adminSpecs []string) (*AuthMana
 		if agentHashes[h] {
 			return nil, fmt.Errorf("管理端凭据不得与 Agent 凭据复用（主体 %q）", subject)
 		}
+		if prev, exists := adminHashes[h]; exists {
+			return nil, fmt.Errorf("管理员与超级管理员不得使用相同 Token（主体 %q 与 %q）", prev, subject)
+		}
+		adminHashes[h] = subject
 		am.adminCreds[h] = Principal{Subject: subject, Role: role, TokenHash: h}
+	}
+	// 动态注册/自动绑定时同样禁止与管理员 Token 冲突。
+	if agentCreds != nil {
+		agentCreds.SetTokenGuard(func(h string) error {
+			if subject, exists := adminHashes[h]; exists {
+				return fmt.Errorf("Token 与管理员凭据 %q 冲突", subject)
+			}
+			return nil
+		})
 	}
 	return am, nil
 }
@@ -121,7 +154,7 @@ func parseAdminSpecs(adminToken, adminFile, superToken, superFile string) ([]str
 		if path == "" {
 			return nil
 		}
-		data, err := os.ReadFile(path)
+		data, err := readPrivateFile(path)
 		if err != nil {
 			return fmt.Errorf("读取管理端凭据文件 %s 失败: %w", path, err)
 		}
@@ -159,6 +192,12 @@ func hashToken(tok string) string {
 func (am *AuthManager) AuthenticateAgent(r *http.Request, bodyAgentID string) (Principal, AuthResult) {
 	if am == nil || am.agentCreds == nil {
 		return Principal{}, AuthInvalidToken
+	}
+	if am.mtlsEnabled() {
+		cert, ok := verifiedClientCert(r)
+		if !ok || cert.Subject.CommonName != bodyAgentID {
+			return Principal{}, AuthCertMismatch
+		}
 	}
 	return am.agentCreds.Authenticate(requestToken(r), bodyAgentID, time.Now())
 }
@@ -241,6 +280,13 @@ func (am *AuthManager) requireRole(min Role, next http.HandlerFunc) http.Handler
 		if !roleAtLeast(p.Role, min) {
 			writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
 			return
+		}
+		if am.mtlsEnabled() {
+			cert, ok := verifiedClientCert(r)
+			if !ok || cert.Subject.CommonName != p.Subject {
+				writeJSON(w, http.StatusForbidden, map[string]string{"error": "certificate_identity_mismatch"})
+				return
+			}
 		}
 		next(w, withPrincipal(r, p))
 	}

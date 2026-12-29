@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -255,23 +256,24 @@ func (s *AnomalyStore) GetIncident(agentID, id string) (model.IntrusionNode, boo
 	return s.inc.Get(agentID, id)
 }
 
-// CloseIncident 人工关闭入侵节点。
-func (s *AnomalyStore) CloseIncident(agentID, id, by, reason string) (model.IntrusionNode, bool) {
+// CloseIncident 人工关闭入侵节点。持久化失败时返回错误，不报告成功。
+func (s *AnomalyStore) CloseIncident(agentID, id, by, reason string) (model.IntrusionNode, bool, error) {
 	if s.inc == nil {
-		return model.IntrusionNode{}, false
+		return model.IntrusionNode{}, false, errors.New("入侵节点存储不可用")
 	}
-	n, ok := s.inc.Close(agentID, id, by, reason, time.Now())
-	if ok {
-		active, unknown := s.inc.Stats(n.AgentID)
-		s.mu.Lock()
-		if h, ok2 := s.hosts[n.AgentID]; ok2 {
-			h.ActiveIncidents = active
-			h.UnknownIncidents = unknown
-			_ = s.flushHostLocked(n.AgentID)
-		}
-		s.mu.Unlock()
+	n, ok, err := s.inc.Close(agentID, id, by, reason, time.Now())
+	if err != nil || !ok {
+		return n, ok, err
 	}
-	return n, ok
+	active, unknown := s.inc.Stats(n.AgentID)
+	s.mu.Lock()
+	if h, ok2 := s.hosts[n.AgentID]; ok2 {
+		h.ActiveIncidents = active
+		h.UnknownIncidents = unknown
+		_ = s.flushHostLocked(n.AgentID)
+	}
+	s.mu.Unlock()
+	return n, true, nil
 }
 
 // ApplyAnomalies 应用异常事件（open/resolve），按 event_id 幂等去重。

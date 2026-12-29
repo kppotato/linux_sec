@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -40,11 +41,15 @@ type Options struct {
 	// 配置后启用严格 AgentID 绑定，不再自动登记未知 Token。
 	AgentCredentialFile string
 
-	// 生产强制 HTTPS / mTLS；仅显式 --allow-insecure-http 允许明文 HTTP（本机开发/测试）。
+	// 运行模式：production（默认，强制 HTTPS+mTLS） / development（仅本机开发测试）。
+	Mode string
+
+	// 传输安全：生产强制 HTTPS / mTLS；仅 development 模式允许 --allow-insecure-http 且仅 loopback。
 	AllowInsecureHTTP bool
 	TLSCert           string // --tls-cert：服务端证书（PEM）
 	TLSKey            string // --tls-key：服务端私钥（PEM）
 	ClientCA          string // --client-ca：开启 mTLS 并校验客户端证书的 CA（PEM）
+	ClientCRL         string // --client-crl：可选客户端证书吊销列表（PEM）
 }
 
 // Execute 解析参数并启动服务端。
@@ -62,8 +67,10 @@ func Execute(args []string) int {
 	fs.StringVar(&opt.SuperAdminTokenFile, "superadmin-token-file", envOr("SENTINEL_SUPERADMIN_TOKEN_FILE", ""), "超级管理员凭据文件（每行一条，0600）")
 	fs.StringVar(&opt.TLSCert, "tls-cert", envOr("SENTINEL_TLS_CERT", ""), "启用 HTTPS 的服务端证书文件（PEM），需与 --tls-key 同时配置")
 	fs.StringVar(&opt.TLSKey, "tls-key", envOr("SENTINEL_TLS_KEY", ""), "启用 HTTPS 的服务端私钥文件（PEM）")
-	fs.StringVar(&opt.ClientCA, "client-ca", envOr("SENTINEL_CLIENT_CA", ""), "客户端 CA 文件（PEM）：配置后开启 mTLS，要求并校验 Agent 客户端证书")
-	fs.BoolVar(&opt.AllowInsecureHTTP, "allow-insecure-http", false, "仅本机开发/测试允许明文 HTTP；生产环境禁止使用")
+	fs.StringVar(&opt.ClientCA, "client-ca", envOr("SENTINEL_CLIENT_CA", ""), "客户端 CA 文件（PEM）：开启 mTLS，要求并校验客户端证书")
+	fs.StringVar(&opt.ClientCRL, "client-crl", envOr("SENTINEL_CLIENT_CRL", ""), "客户端证书吊销列表（PEM，可选；需同时配置 --client-ca）")
+	fs.StringVar(&opt.Mode, "mode", envOr("SENTINEL_MODE", "production"), "运行模式：production（强制 HTTPS+mTLS）或 development（仅本机开发测试）")
+	fs.BoolVar(&opt.AllowInsecureHTTP, "allow-insecure-http", false, "仅 development 模式且绑定 127.0.0.1/::1 时允许明文 HTTP")
 	fs.IntVar(&opt.MaxReports, "max-reports", 50, "每个 Agent 保留的历史报告数")
 	fs.DurationVar(&opt.OnlineWindow, "online-window", 15*time.Minute, "超过该时间未上报视为离线")
 	fs.Usage = func() {
@@ -77,6 +84,10 @@ func Execute(args []string) int {
 		}
 		return 2
 	}
+	if err := validateProductionCredentialSources(opt); err != nil {
+		fmt.Fprintf(os.Stderr, "[server] 凭据来源错误: %v\n", err)
+		return 2
+	}
 
 	// 生产强制鉴权：Agent 凭据与管理端凭据均必须显式配置，不允许弱口令或无鉴权运行。
 	agentTokens, err := parseAgentTokens(opt.Token, opt.TokenFile)
@@ -86,7 +97,7 @@ func Execute(args []string) int {
 	}
 	var seedLines []string
 	if opt.AgentCredentialFile != "" {
-		data, err := os.ReadFile(opt.AgentCredentialFile)
+		data, err := readPrivateFile(opt.AgentCredentialFile)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "[server] 读取 --agent-credentials 失败: %v\n", err)
 			return 2
@@ -122,22 +133,10 @@ func Execute(args []string) int {
 		}
 	}
 
-	useTLS := opt.TLSCert != "" || opt.TLSKey != "" || opt.ClientCA != ""
-	if !useTLS && !opt.AllowInsecureHTTP {
-		fmt.Fprintln(os.Stderr, "[server] 生产环境强制 HTTPS/mTLS：请配置 --tls-cert/--tls-key（可选 --client-ca）；仅本机开发测试可显式使用 --allow-insecure-http")
+	tlsCfg, useTLS, err := validateTransportOptions(&opt)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[server] %v\n", err)
 		return 2
-	}
-	var tlsCfg *tls.Config
-	if useTLS {
-		if opt.TLSCert == "" || opt.TLSKey == "" {
-			fmt.Fprintln(os.Stderr, "[server] TLS 配置错误: --client-ca/HTTPS 需要同时配置 --tls-cert 与 --tls-key")
-			return 2
-		}
-		tlsCfg, err = buildServerTLSConfig(opt.TLSCert, opt.TLSKey, opt.ClientCA)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "[server] TLS 配置错误: %v\n", err)
-			return 2
-		}
 	}
 
 	store, err := NewStore(opt.DataDir, opt.MaxReports, opt.OnlineWindow)
@@ -152,11 +151,8 @@ func Execute(args []string) int {
 	}
 	defer astore.Close()
 
+	// 权威凭据库统一落在受控 0700 数据目录；--agent-credentials 仅作首次初始化种子。
 	credPath := filepath.Join(opt.DataDir, "agent-credentials.json")
-	if opt.AgentCredentialFile != "" {
-		// 显式独立凭据文件作为初始种子，统一落盘到受控 0600 凭据库，支持后续 API 轮换/撤销。
-		credPath = opt.AgentCredentialFile + ".json"
-	}
 	creds, err := NewCredentialStore(credPath, seedLines, opt.AgentCredentialFile == "")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[server] 初始化 Agent 凭据库失败: %v\n", err)
@@ -167,10 +163,41 @@ func Execute(args []string) int {
 		fmt.Fprintf(os.Stderr, "[server] 初始化认证管理器失败: %v\n", err)
 		return 1
 	}
+	mtlsOn := useTLS && opt.ClientCA != ""
+	am.SetEnforceMTLS(mtlsOn)
+	log.Printf("[server] 安全配置状态: mode=%s transport=%s mtls_identity_binding=%t crl_revocation=%t allow_insecure_http=%t",
+		opt.Mode, securityTransportName(useTLS, mtlsOn, opt.AllowInsecureHTTP), mtlsOn, opt.ClientCRL != "", opt.AllowInsecureHTTP)
 	audit, err := NewAuditLog(filepath.Join(opt.DataDir, "security-audit.jsonl"))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[server] 初始化安全审计日志失败: %v\n", err)
 		return 1
+	}
+	// 启动恢复核对：对进程中断时仅写入 intent 的关键操作补写 recovered 记录，
+	// 确保业务状态与审计证据可恢复、可核对。
+	recovered, err := audit.Reconcile(func(op AuditEvent) (after, status string, err error) {
+		switch {
+		case op.Action == "incident.close":
+			n, ok := astore.GetIncident(op.Target, op.IncidentID)
+			if !ok {
+				return "", "unknown", nil
+			}
+			if n.State == model.StateClosed {
+				return n.State, "consistent", nil
+			}
+			return n.State, "mismatch", nil
+		case strings.HasPrefix(op.Action, "credential."):
+			after, status = reconcileCredentialState(am.agentCreds, op)
+			return after, status, nil
+		default:
+			return "", "unknown", nil
+		}
+	})
+	if err != nil {
+		warnSecurity("审计恢复核对失败，拒绝启动以避免关键操作处于未核实状态: %v", err)
+		return 1
+	}
+	if recovered > 0 {
+		log.Printf("[server] 审计恢复核对完成: 补写 %d 条 recovered 记录", recovered)
 	}
 
 	srv := &http.Server{
@@ -268,7 +295,7 @@ func NewHandlerWithAuth(store *Store, astore *AnomalyStore, am *AuthManager, aud
 			if res != AuthOK {
 				code := http.StatusUnauthorized
 				switch res {
-				case AuthAgentMismatch, AuthDisabled, AuthRevoked, AuthExpired:
+				case AuthAgentMismatch, AuthDisabled, AuthRevoked, AuthExpired, AuthTokenConflict, AuthCertMismatch:
 					code = http.StatusForbidden
 				}
 				if audit != nil && (res == AuthAgentMismatch || res == AuthDisabled || res == AuthRevoked) {
@@ -368,32 +395,40 @@ func NewHandlerWithAuth(store *Store, astore *AnomalyStore, am *AuthManager, aud
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": "incident not found"})
 			return
 		}
-		// 操作人强制取已认证主体，忽略请求体中的 by 字段，防止伪造审计记录。
-		n, ok := astore.CloseIncident(agentID, id, actor.Subject, body.Reason)
+		// 审计 intent 必须先落盘；审计不可写时绝不允许修改业务状态。
+		opID, ok := auditBegin(w, audit, AuditEvent{
+			Actor: actor.Subject, Role: actor.Role, Action: "incident.close",
+			Target: agentID, IncidentID: id, Before: before.State, Reason: body.Reason,
+			Source: r.Method + " " + r.URL.Path, RemoteAddr: r.RemoteAddr,
+		})
 		if !ok {
-			writeAudit(audit, AuditEvent{
-				Actor: actor.Subject, Role: actor.Role, Action: "incident.close",
-				Target: agentID, IncidentID: id, Before: before.State, Reason: body.Reason,
-				Result: "failed", Source: r.Method + " " + r.URL.Path, RemoteAddr: r.RemoteAddr,
-			})
+			return
+		}
+		// 操作人强制取已认证主体，忽略请求体中的 by 字段，防止伪造审计记录。
+		n, closed, closeErr := astore.CloseIncident(agentID, id, actor.Subject, body.Reason)
+		if closeErr != nil {
+			warnSecurity("事件关闭持久化失败: agent=%s incident=%s err=%v", agentID, id, closeErr)
+			if errors.Is(closeErr, errIncidentPersistenceIndeterminate) {
+				// 保留未完成 intent，启动时依据磁盘状态执行 Reconcile。
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "incident persistence outcome unknown; reconcile required", "op_id": opID})
+				return
+			}
+			if auditCompleteQuiet(audit, opID, before.State, "failed", "incident state persistence failed") != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "incident persistence and audit completion failed; reconcile required", "op_id": opID})
+				return
+			}
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "incident state persistence failed"})
+			return
+		}
+		if !closed {
+			if auditCompleteQuiet(audit, opID, before.State, "failed", "incident not found") != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "audit completion failed; reconcile required", "op_id": opID})
+				return
+			}
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": "incident not found"})
 			return
 		}
-		if audit == nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "audit log unavailable"})
-			return
-		}
-		if _, err := audit.Append(AuditEvent{
-			Actor: actor.Subject, Role: actor.Role, Action: "incident.close",
-			Target: agentID, IncidentID: id, Before: before.State, After: n.State,
-			Reason: body.Reason, Result: "success",
-			Source: r.Method + " " + r.URL.Path, RemoteAddr: r.RemoteAddr,
-		}); err != nil {
-			log.Printf("[server] 写入事件关闭审计失败: %v", err)
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "audit write failed"})
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "incident": n})
+		auditFinish(w, audit, opID, n.State, "success", "", map[string]any{"ok": true, "incident": n})
 	}))
 
 	// ---- 旧版全量报告查询（调试/兼容保留） ----
@@ -435,7 +470,12 @@ func NewHandlerWithAuth(store *Store, astore *AnomalyStore, am *AuthManager, aud
 		if v := q.Get("limit"); v != "" {
 			fmt.Sscanf(v, "%d", &limit)
 		}
-		list := audit.List(limit, q.Get("action"), q.Get("actor"))
+		list, err := audit.ListWithError(limit, q.Get("action"), q.Get("actor"))
+		if err != nil {
+			warnSecurity("审计查询失败（不将损坏日志视为空日志）: %v", err)
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "audit log unavailable"})
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"events": list, "total": len(list)})
 	}))
 
@@ -454,8 +494,47 @@ func writeAudit(audit *AuditLog, ev AuditEvent) {
 		return
 	}
 	if _, err := audit.Append(ev); err != nil {
-		log.Printf("[server] 写入安全审计失败: %v", err)
+		warnSecurity("写入安全审计失败: %v", err)
 	}
+}
+
+// auditBegin 写入关键操作的 intent 记录；失败时拒绝执行业务操作。
+func auditBegin(w http.ResponseWriter, audit *AuditLog, base AuditEvent) (string, bool) {
+	if audit == nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "audit log unavailable"})
+		return "", false
+	}
+	opID, err := audit.Begin(base)
+	if err != nil {
+		warnSecurity("审计 intent 写入失败，拒绝执行关键操作: %v", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "audit intent failed"})
+		return "", false
+	}
+	return opID, true
+}
+
+func auditCompleteQuiet(audit *AuditLog, opID, after, result, detail string) error {
+	if audit == nil {
+		return nil
+	}
+	if err := audit.Complete(opID, after, result, detail); err != nil {
+		warnSecurity("审计 complete 写入失败（操作需启动恢复核对）: op=%s err=%v", opID, err)
+		return err
+	}
+	return nil
+}
+
+// auditFinish 写入完成审计；若完成审计失败则明确告知操作已提交且需核对，绝不静默返回成功。
+func auditFinish(w http.ResponseWriter, audit *AuditLog, opID, after, result, detail string, okBody any) {
+	if err := auditCompleteQuiet(audit, opID, after, result, detail); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{
+			"error":  "audit completion failed; operation committed, reconcile required",
+			"op_id":  opID,
+			"status": after,
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, okBody)
 }
 
 func registerCredentialAction(w http.ResponseWriter, r *http.Request, am *AuthManager, audit *AuditLog, action string) {
@@ -473,44 +552,72 @@ func registerCredentialAction(w http.ResponseWriter, r *http.Request, am *AuthMa
 	}
 	body.AgentID = strings.TrimSpace(body.AgentID)
 	actor := currentPrincipal(r)
+	opID, ok := auditBegin(w, audit, AuditEvent{
+		Actor: actor.Subject, Role: actor.Role, Action: "credential." + action,
+		Target: body.AgentID, Before: am.agentCreds.Fingerprint(body.AgentID),
+		Source: r.Method + " " + r.URL.Path, RemoteAddr: r.RemoteAddr,
+	})
+	if !ok {
+		return
+	}
 	now := time.Now()
-	var result, tok string
+	var result, tok, after string
 	var err error
 	switch action {
 	case "register", "rotate":
 		tok, err = am.agentCreds.Register(body.AgentID, strings.TrimSpace(body.Token), now, 5*time.Minute)
 		result = action + "_success"
+		if err == nil {
+			after = "credential_active"
+		}
 	case "disable":
 		err = am.agentCreds.SetEnabled(body.AgentID, false, now)
 		result = "disable_success"
+		if err == nil {
+			after = "disabled"
+		}
 	case "enable":
 		err = am.agentCreds.SetEnabled(body.AgentID, true, now)
 		result = "enable_success"
+		if err == nil {
+			after = "enabled"
+		}
 	case "revoke":
 		err = am.agentCreds.Revoke(body.AgentID, now)
 		result = "revoke_success"
+		if err == nil {
+			after = "revoked"
+		}
 	default:
+		if auditCompleteQuiet(audit, opID, "", "failed", "unknown action") != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "audit completion failed; reconcile required", "op_id": opID})
+			return
+		}
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "unknown action"})
 		return
 	}
 	if err != nil {
-		writeAudit(audit, AuditEvent{
-			Actor: actor.Subject, Role: actor.Role, Action: "credential." + action,
-			Target: body.AgentID, Result: "failed", Detail: err.Error(),
-			Source: r.Method + " " + r.URL.Path, RemoteAddr: r.RemoteAddr,
-		})
+		if auditCompleteQuiet(audit, opID, "", "failed", err.Error()) != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "credential operation failed and audit completion failed; reconcile required", "op_id": opID})
+			return
+		}
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	writeAudit(audit, AuditEvent{
-		Actor: actor.Subject, Role: actor.Role, Action: "credential." + action,
-		Target: body.AgentID, Result: result,
-		Source: r.Method + " " + r.URL.Path, RemoteAddr: r.RemoteAddr,
-	})
 	resp := map[string]any{"ok": true, "agent_id": body.AgentID, "action": action}
 	if tok != "" {
-		// 明文 Token 仅在本响应返回一次，不写入任何日志或审计记录。
+		// 明文 Token 仅通过本次 API 响应返回，不写入日志或审计记录。
 		resp["token"] = tok
+	}
+	if err := auditCompleteQuiet(audit, opID, after, result, ""); err != nil {
+		// 注册/轮换已提交时，即使 complete 落盘失败也必须把一次性 Token 交还调用方，
+		// 否则该凭据会永久不可知；HTTP 仍返回 500 并明确标注需 Reconcile，绝不伪报成功。
+		resp["ok"] = false
+		resp["error"] = "audit completion failed; credential committed, reconcile required"
+		resp["op_id"] = opID
+		resp["status"] = after
+		writeJSON(w, http.StatusInternalServerError, resp)
+		return
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -639,6 +746,109 @@ type statusWriter struct {
 func (s *statusWriter) WriteHeader(code int) {
 	s.status = code
 	s.ResponseWriter.WriteHeader(code)
+}
+
+// validateProductionCredentialSources 禁止 production 通过命令行参数/环境变量直接传递明文 Token；必须使用受控凭据文件。
+func validateProductionCredentialSources(opt Options) error {
+	if opt.Mode != "production" {
+		return nil
+	}
+	if strings.TrimSpace(opt.Token) != "" || strings.TrimSpace(opt.AdminToken) != "" || strings.TrimSpace(opt.SuperAdminToken) != "" {
+		return errors.New("production 禁止通过 --token/--admin-token/--superadmin-token 或对应环境变量传递明文凭据，请使用权限受控的凭据文件")
+	}
+	if opt.AgentCredentialFile != "" && opt.TokenFile != "" {
+		return errors.New("production 请在 --agent-credentials 与 --token-file 中仅选择一种 Agent 凭据源")
+	}
+	return nil
+}
+
+// validateTransportOptions 校验运行模式、TLS/mTLS 与明文 HTTP 监听限制，并构建 TLS 配置。
+func validateTransportOptions(opt *Options) (*tls.Config, bool, error) {
+	if opt.Mode != "production" && opt.Mode != "development" {
+		return nil, false, fmt.Errorf("未知运行模式 %q（仅支持 production / development）", opt.Mode)
+	}
+	production := opt.Mode == "production"
+	if opt.AllowInsecureHTTP {
+		if production {
+			return nil, false, errors.New("production 模式禁止 --allow-insecure-http，不允许自动降级为明文 HTTP")
+		}
+		if !isLoopbackListen(opt.Listen) {
+			return nil, false, fmt.Errorf("--allow-insecure-http 仅允许绑定 127.0.0.1 或 ::1，拒绝绑定 %s", opt.Listen)
+		}
+		warnSecurity("明文 HTTP 仅允许本机 loopback 开发测试，管理员与 Agent Token 存在被窃取风险")
+	}
+	useTLS := opt.TLSCert != "" || opt.TLSKey != "" || opt.ClientCA != "" || opt.ClientCRL != ""
+	if production {
+		if !useTLS || opt.ClientCA == "" || opt.ClientCRL == "" {
+			return nil, false, errors.New("production 模式强制 HTTPS + mTLS + 客户端证书吊销校验：必须配置 --tls-cert、--tls-key、--client-ca 与 --client-crl，不允许降级")
+		}
+	} else if !useTLS && !opt.AllowInsecureHTTP {
+		return nil, false, errors.New("未配置 TLS 且未显式允许 --allow-insecure-http（仅 loopback）")
+	}
+	if !useTLS {
+		return nil, false, nil
+	}
+	if opt.TLSCert == "" || opt.TLSKey == "" {
+		return nil, false, errors.New("TLS 配置错误: --client-ca/HTTPS 需要同时配置 --tls-cert 与 --tls-key")
+	}
+	cfg, err := buildServerTLSConfigWithCRL(opt.TLSCert, opt.TLSKey, opt.ClientCA, opt.ClientCRL)
+	if err != nil {
+		return nil, false, fmt.Errorf("TLS 配置错误: %w", err)
+	}
+	return cfg, true, nil
+}
+
+func reconcileCredentialState(creds *CredentialStore, op AuditEvent) (string, string) {
+	if creds == nil {
+		return "", "unknown"
+	}
+	// intent 中只保存快照指纹（非 TokenHash），验证操作确实提交了状态变化；
+	// 单纯存在某个 active credential 不能证明本次 register/rotate 已执行。
+	if op.Before == "" || creds.Fingerprint(op.Target) == op.Before {
+		return "", "mismatch"
+	}
+	var active, revoked, disabled int
+	for _, c := range creds.List() {
+		if c.AgentID != op.Target {
+			continue
+		}
+		switch {
+		case !c.RevokedAt.IsZero():
+			revoked++
+		case !c.Enabled:
+			disabled++
+		default:
+			active++
+		}
+	}
+	switch op.Action {
+	case "credential.revoke":
+		if revoked > 0 && active == 0 {
+			return "revoked", "consistent"
+		}
+	case "credential.disable":
+		if disabled+revoked > 0 && active == 0 {
+			return "disabled", "consistent"
+		}
+	case "credential.enable", "credential.register", "credential.rotate":
+		if active > 0 {
+			return "credential_active", "consistent"
+		}
+	}
+	return "", "mismatch"
+}
+
+func securityTransportName(useTLS, mtls, insecureHTTP bool) string {
+	switch {
+	case mtls:
+		return "HTTPS+mTLS"
+	case useTLS:
+		return "HTTPS(无客户端证书校验)"
+	case insecureHTTP:
+		return "HTTP(仅loopback开发)"
+	default:
+		return "none"
+	}
 }
 
 func displayAddr(listen string) string {

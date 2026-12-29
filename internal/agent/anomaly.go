@@ -470,7 +470,11 @@ func postJSON(ctx context.Context, opt Options, path string, v any) error {
 		req.Header.Set("Content-Encoding", "gzip")
 	}
 	req.Header.Set("User-Agent", "sentinel-agent/"+scan.Version)
-	if tok := resolveToken(opt); tok != "" {
+	tok, err := resolveToken(opt)
+	if err != nil {
+		return fmt.Errorf("读取 Agent 凭据失败: %w", err)
+	}
+	if tok != "" {
 		req.Header.Set("Authorization", "Bearer "+tok)
 	}
 	client := opt.HTTPClient

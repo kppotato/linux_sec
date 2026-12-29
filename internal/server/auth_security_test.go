@@ -197,10 +197,21 @@ func TestCloseIncidentIndependentAudit(t *testing.T) {
 	}
 	_ = json.NewDecoder(resp.Body).Decode(&al)
 	resp.Body.Close()
-	if al.Total != 1 || len(al.Events) != 1 {
-		t.Fatalf("应有一条关闭审计，实际 %+v", al)
+	if al.Total != 2 || len(al.Events) != 2 {
+		t.Fatalf("应有一条 intent + 一条 complete 审计，实际 %+v", al)
 	}
-	ev := al.Events[0]
+	var ev, intent AuditEvent
+	for _, x := range al.Events {
+		switch x.Phase {
+		case auditPhaseDone:
+			ev = x
+		case auditPhaseIntent:
+			intent = x
+		}
+	}
+	if intent.OpID == "" || ev.OpID != intent.OpID || ev.Seq != intent.Seq+1 || ev.PrevHash != intent.Hash {
+		t.Fatalf("两阶段审计链不一致: intent=%+v complete=%+v", intent, ev)
+	}
 	if ev.Actor != testSuperAdminName || ev.Role != RoleSuperAdmin || ev.Result != "success" ||
 		ev.IncidentID != "inc-audit-1" || ev.Before != model.StateOpen || ev.After != model.StateClosed ||
 		ev.Reason != "已确认误报并处置" || ev.Timestamp.IsZero() ||

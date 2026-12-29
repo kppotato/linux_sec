@@ -86,7 +86,7 @@ func Execute(args []string) int {
 	fs := flag.NewFlagSet("sentinel agent", flag.ContinueOnError)
 	var opt Options
 	fs.StringVar(&opt.Server, "server", envOr("SENTINEL_SERVER", "http://127.0.0.1:8080"), "服务端地址，如 http://10.0.0.5:8080")
-	fs.StringVar(&opt.Token, "token", envOr("SENTINEL_TOKEN", ""), "上报鉴权 Token（服务端 --token 配置）")
+	fs.StringVar(&opt.Token, "token", envOr("SENTINEL_TOKEN", ""), "仅本机开发/HTTP 使用；HTTPS 必须使用 0600 --token-file")
 	fs.StringVar(&opt.AgentID, "id", envOr("SENTINEL_AGENT_ID", ""), "Agent 唯一 ID，默认自动生成并持久化")
 	fs.StringVar(&opt.Root, "root", "", "扫描根目录，默认 /（容器内即容器根文件系统；离线分析可指向采集包）")
 	fs.DurationVar(&opt.Interval, "interval", 5*time.Minute, "采集上报周期")
@@ -116,16 +116,20 @@ func Execute(args []string) int {
 	fs.StringVar(&opt.TLSCert, "tls-cert", envOr("SENTINEL_TLS_CERT", ""), "客户端证书文件（服务端开启 mTLS 时使用）")
 	fs.StringVar(&opt.TLSKey, "tls-key", envOr("SENTINEL_TLS_KEY", ""), "客户端私钥文件（与 --tls-cert 成对）")
 	fs.BoolVar(&opt.TLSInsecure, "tls-insecure", false, "跳过服务端 HTTPS 证书校验（仅测试用，不推荐生产）")
-	fs.StringVar(&opt.TokenFile, "token-file", envOr("SENTINEL_TOKEN_FILE", ""), "从文件读取上报 Token（每周期重新读取，支持不重启轮换；优先于 --token）")
+	fs.StringVar(&opt.TokenFile, "token-file", envOr("SENTINEL_TOKEN_FILE", ""), "从普通文件读取 Token（Unix 权限必须为 0600；每次请求重读；配置后读取失败不回退）")
 	fs.Usage = func() {
 		fmt.Fprintf(os.Stderr, "sentinel agent —— Linux 主机安全巡检采集 Agent（支持虚机 / 容器 / 数据库服务器）\n\n用法:\n  sentinel agent [参数]\n\n参数:\n")
 		fs.PrintDefaults()
-		fmt.Fprintln(os.Stderr, "\n示例:\n  sentinel agent --server http://10.0.0.5:8080 --token secret --interval 5m\n  sentinel agent --once --root ./testdata/fixture-root --server http://127.0.0.1:8080")
+		fmt.Fprintln(os.Stderr, "\n示例:\n  sentinel agent --server https://10.0.0.5:8443 --token-file /etc/sentinel/agent.token --interval 5m\n  sentinel agent --server http://127.0.0.1:8080 --token <仅本机开发 Token>")
 	}
 	if err := fs.Parse(args); err != nil {
 		if err == flag.ErrHelp {
 			return 0
 		}
+		return 2
+	}
+	if err := validateAgentTokenSource(opt); err != nil {
+		fmt.Fprintf(os.Stderr, "[agent] 凭据配置错误: %v\n", err)
 		return 2
 	}
 	if opt.SpoolDir == "" {

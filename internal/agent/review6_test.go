@@ -150,6 +150,8 @@ func TestWALQuarantineRetryBudgetAndCursor(t *testing.T) {
 // TestQuarantineNoReplaceAtomic 验证 P2：隔离移动不覆盖已有目标（含断开的符号链接），
 // 并发隔离同名文件全部保留且内容不丢失。
 func TestQuarantineNoReplaceAtomic(t *testing.T) {
+	// 隔离冷却表是包级状态；其他用例可能已为同一文件系统设置冷却，测试必须自包含。
+	resetQuarantineCooldowns()
 	dir := t.TempDir()
 	qdir := filepath.Join(dir, "quarantine")
 	if err := os.MkdirAll(qdir, 0o755); err != nil {
@@ -193,6 +195,7 @@ func TestQuarantineNoReplaceAtomic(t *testing.T) {
 	}
 	// 并发隔离：8 个同名源文件同时移入同一 quarantine 目录，全部保留且内容互不覆盖。
 	const n = 8
+	sem := make(chan struct{}, defaultBackgroundMaxInFlight)
 	var wg sync.WaitGroup
 	errs := make([]error, n)
 	paths := make([]string, n)
@@ -208,6 +211,8 @@ func TestQuarantineNoReplaceAtomic(t *testing.T) {
 		wg.Add(1)
 		go func(i int, p string) {
 			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
 			res := quarantineFile("wal", p, qdir, "并发测试", syncDirFn)
 			if !res.Moved || res.Err != nil {
 				errs[i] = fmt.Errorf("move failed: %+v", res)

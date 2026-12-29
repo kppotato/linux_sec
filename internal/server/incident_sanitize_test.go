@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -158,8 +159,8 @@ func TestIncidentCloseFlushesSynchronously(t *testing.T) {
 	if _, err := st.Apply(rep); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := st.Close("web-01", "inc-c1", "admin", "已处置", now.Add(time.Second)); !ok {
-		t.Fatalf("关闭节点失败")
+	if _, ok, err := st.Close("web-01", "inc-c1", "admin", "已处置", now.Add(time.Second)); err != nil || !ok {
+		t.Fatalf("关闭节点失败: ok=%v err=%v", ok, err)
 	}
 	st2, err := newIncidentStoreWithInterval(dir, 0)
 	if err != nil {
@@ -169,5 +170,73 @@ func TestIncidentCloseFlushesSynchronously(t *testing.T) {
 	n, ok := st2.Get("web-01", "inc-c1")
 	if !ok || n.State != model.StateClosed || n.ClosedBy != "admin" {
 		t.Fatalf("人工关闭应同步落盘: ok=%v state=%s by=%s", ok, n.State, n.ClosedBy)
+	}
+}
+
+func TestIncidentCloseUncertainPersistenceRequiresRecovery(t *testing.T) {
+	dir := t.TempDir()
+	st, err := newIncidentStoreWithInterval(dir, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Shutdown()
+	now := time.Now().Truncate(time.Second)
+	rep := &model.IncidentReport{AgentID: "web-01", SentAt: now, Nodes: []model.IntrusionNode{sampleIncident("inc-uncertain", model.StateOpen, now)}}
+	if _, err := st.Apply(rep); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	st.writeSnapshot = func(path string, data []byte) error {
+		calls++
+		if calls == 1 {
+			if err := atomicWritePrivate(path, data); err != nil {
+				return err
+			}
+			return errDirSync
+		}
+		return errors.New("injected rollback failure")
+	}
+	if _, ok, err := st.Close("web-01", "inc-uncertain", "admin", "must be reconciled", now.Add(time.Second)); !errors.Is(err, errIncidentPersistenceIndeterminate) || ok {
+		t.Fatalf("回滚失败必须标记持久化结果不确定: ok=%v err=%v", ok, err)
+	}
+	if n, ok := st.Get("web-01", "inc-uncertain"); !ok || n.State != model.StateOpen {
+		t.Fatalf("不确定持久化不得提交内存状态: ok=%v state=%s", ok, n.State)
+	}
+	st2, err := newIncidentStoreWithInterval(dir, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st2.Shutdown()
+	if n, ok := st2.Get("web-01", "inc-uncertain"); !ok || n.State != model.StateClosed {
+		t.Fatalf("应验证磁盘操作可能已提交，需在启动时恢复核对: ok=%v state=%s", ok, n.State)
+	}
+}
+
+func TestIncidentClosePersistenceFailureRollsBackMemory(t *testing.T) {
+	dir := t.TempDir()
+	st, err := newIncidentStoreWithInterval(dir, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Shutdown()
+	now := time.Now().Truncate(time.Second)
+	rep := &model.IncidentReport{AgentID: "web-01", SentAt: now, Nodes: []model.IntrusionNode{sampleIncident("inc-persist-fail", model.StateOpen, now)}}
+	if _, err := st.Apply(rep); err != nil {
+		t.Fatal(err)
+	}
+	st.writeSnapshot = func(string, []byte) error { return errors.New("injected persistent storage failure") }
+	if _, ok, err := st.Close("web-01", "inc-persist-fail", "admin", "must not commit", now.Add(time.Second)); err == nil || ok {
+		t.Fatalf("关闭持久化失败必须明确返回且不成功: ok=%v err=%v", ok, err)
+	}
+	if n, ok := st.Get("web-01", "inc-persist-fail"); !ok || n.State != model.StateOpen {
+		t.Fatalf("关闭持久化失败后内存状态必须回滚: ok=%v state=%s", ok, n.State)
+	}
+	st2, err := newIncidentStoreWithInterval(dir, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st2.Shutdown()
+	if n, ok := st2.Get("web-01", "inc-persist-fail"); !ok || n.State != model.StateOpen {
+		t.Fatalf("关闭持久化失败后磁盘状态必须保持原样: ok=%v state=%s", ok, n.State)
 	}
 }

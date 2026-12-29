@@ -4,11 +4,14 @@ import (
 	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"strings"
+	"time"
 )
 
 // parseTokens 解析 Token 列表：--token 支持逗号分隔多个 Token（轮换期新旧并存），
@@ -28,9 +31,9 @@ func parseTokens(token, tokenFile string) ([]string, error) {
 		add(t)
 	}
 	if tokenFile != "" {
-		data, err := os.ReadFile(tokenFile)
+		data, err := readPrivateFile(tokenFile)
 		if err != nil {
-			return nil, fmt.Errorf("读取 --token-file 失败: %w", err)
+			return nil, err
 		}
 		for _, line := range strings.Split(string(data), "\n") {
 			line = strings.TrimSpace(line)
@@ -77,6 +80,12 @@ func requestToken(r *http.Request) string {
 //   - certFile/keyFile 必填（服务端证书）；
 //   - clientCAFile 非空时开启 mTLS（RequireAndVerifyClientCert），只信任该 CA 签发的客户端证书。
 func buildServerTLSConfig(certFile, keyFile, clientCAFile string) (*tls.Config, error) {
+	return buildServerTLSConfigWithCRL(certFile, keyFile, clientCAFile, "")
+}
+
+// buildServerTLSConfigWithCRL 在 mTLS 基础上加载可选客户端证书吊销列表（CRL）。
+// 未配置 CRL 时不会谎称支持吊销检查，由启动日志明确输出状态。
+func buildServerTLSConfigWithCRL(certFile, keyFile, clientCAFile, clientCRLFile string) (*tls.Config, error) {
 	if certFile == "" || keyFile == "" {
 		return nil, errors.New("--tls-cert 与 --tls-key 必须同时配置")
 	}
@@ -100,5 +109,77 @@ func buildServerTLSConfig(certFile, keyFile, clientCAFile string) (*tls.Config, 
 		cfg.ClientCAs = pool
 		cfg.ClientAuth = tls.RequireAndVerifyClientCert
 	}
+	if clientCRLFile != "" {
+		if cfg.ClientAuth != tls.RequireAndVerifyClientCert {
+			return nil, errors.New("--client-crl 需要同时配置 --client-ca 开启 mTLS")
+		}
+		crlData, err := os.ReadFile(clientCRLFile)
+		if err != nil {
+			return nil, fmt.Errorf("读取 --client-crl 失败: %w", err)
+		}
+		block, _ := pem.Decode(crlData)
+		if block == nil {
+			return nil, fmt.Errorf("--client-crl 文件不含有效 PEM 数据: %s", clientCRLFile)
+		}
+		crl, err := x509.ParseRevocationList(block.Bytes)
+		if err != nil {
+			return nil, fmt.Errorf("解析 --client-crl 失败: %w", err)
+		}
+		now := time.Now()
+		if crl.NextUpdate.IsZero() || now.After(crl.NextUpdate) {
+			return nil, errors.New("--client-crl 已过期或缺少 NextUpdate")
+		}
+		if now.Before(crl.ThisUpdate) {
+			return nil, errors.New("--client-crl 尚未生效")
+		}
+		cfg.VerifyPeerCertificate = func(_ [][]byte, verifiedChains [][]*x509.Certificate) error {
+			return verifyClientCRL(crl, verifiedChains)
+		}
+	}
 	return cfg, nil
+}
+
+func verifyClientCRL(crl *x509.RevocationList, chains [][]*x509.Certificate) error {
+	now := time.Now()
+	if crl.NextUpdate.IsZero() || now.After(crl.NextUpdate) {
+		return errors.New("客户端 CRL 已过期或缺少 NextUpdate")
+	}
+	if now.Before(crl.ThisUpdate) {
+		return errors.New("客户端 CRL 尚未生效")
+	}
+	for _, chain := range chains {
+		if len(chain) == 0 {
+			continue
+		}
+		for i := 1; i < len(chain); i++ {
+			if err := crl.CheckSignatureFrom(chain[i]); err != nil {
+				continue
+			}
+			for _, revoked := range crl.RevokedCertificateEntries {
+				if revoked.SerialNumber.Cmp(chain[0].SerialNumber) == 0 {
+					return errors.New("客户端证书已吊销")
+				}
+			}
+			return nil
+		}
+	}
+	return errors.New("客户端 CRL 签发者不可信")
+}
+
+// verifiedClientCert 返回 mTLS 已验证的客户端叶子证书。
+func verifiedClientCert(r *http.Request) (*x509.Certificate, bool) {
+	if r.TLS == nil || len(r.TLS.VerifiedChains) == 0 || len(r.TLS.VerifiedChains[0]) == 0 {
+		return nil, false
+	}
+	return r.TLS.VerifiedChains[0][0], true
+}
+
+// isLoopbackListen 判断是否仅绑定本机回环地址。
+// 空 host（如 :8080 / 0.0.0.0:8080 / [::]:8080）与非 loopback IP 均返回 false。
+func isLoopbackListen(listen string) bool {
+	host, _, err := net.SplitHostPort(listen)
+	if err != nil {
+		return false
+	}
+	return host == "127.0.0.1" || host == "::1"
 }

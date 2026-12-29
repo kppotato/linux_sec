@@ -85,7 +85,10 @@ func TestProcStateRoundRobinCoverage(t *testing.T) {
 		makeServiceProc(t, dir, i, "nginx", "")
 	}
 	root := fsutil.NewRoot(dir)
-	w := NewProcStateWatcher()
+	// 本用例验证单轮 64 个进程上限与轮转，不测试单进程超时；给 Windows/并发 CI 较宽的单进程 I/O 窗口。
+	opt := DefaultProcStateOptions()
+	opt.PerProcMax = time.Second
+	w := NewProcStateWatcherWithOptions(opt)
 	now := time.Now()
 	_ = w.ObserveWithBudget(root, "h", now, NewScanBudget(time.Second, 100), true)
 	if w.ScanResult().Complete || w.ScanResult().Scanned != procStateMaxProcs {
