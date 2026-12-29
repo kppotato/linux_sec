@@ -32,6 +32,9 @@ type walEntry struct {
 	size      int64
 	createdAt time.Time
 	loaded    bool // 是否已读取并上报过（用于 replayed 统计）
+	// corrupt 表示该条目是隔离失败后仍留在 WAL 目录的损坏文件：保留容量占用并持续重试隔离，
+	// 不重复计入 corrupted/readFailed 统计。
+	corrupt bool
 }
 
 // WALBacklog WAL 积压/容量/健康指标。
@@ -116,17 +119,37 @@ func walEventID(ev model.BehaviorEvent) string {
 }
 
 // quarantineLocked 把损坏/重复的 WAL 文件移入 <wal>/quarantine（统一隔离流程：
-// rename → fsync 原目录 → fsync 隔离目录 → 写 meta.json 并 fsync → fsync 隔离目录），
-// 保留原始证据不删除；隔离自身任一步失败都计入 quarantineFailed 供健康告警。
-func (w *eventWAL) quarantineLocked(path, reason string) {
+// rename → fsync 原目录 → fsync 隔离目录 → 写 meta.json（含 SHA256）并 fsync → fsync 隔离目录），
+// 保留原始证据不删除。
+// 返回值区分"文件是否已移走"：Moved=false 时原文件仍在 WAL 目录，调用方必须保留索引后续重试；
+// Moved=true 时原路径已不存在，调用方从索引移除并保留隔离文件；任一步失败均计入 quarantineFailed。
+func (w *eventWAL) quarantineLocked(path, reason string) QuarantineResult {
 	if w.dir == "" {
-		return
+		return QuarantineResult{Err: errors.New("WAL 目录为空")}
 	}
-	if _, err := quarantineFile("wal", path, filepath.Join(w.dir, "quarantine"), reason, syncDirFn); err != nil {
+	res := quarantineFile("wal", path, filepath.Join(w.dir, "quarantine"), reason, syncDirFn)
+	if res.Err != nil {
 		w.quarantineFailed++
+	}
+	if res.Moved {
+		w.quarantined++
+	}
+	return res
+}
+
+// trackUnquarantinedLocked 把隔离失败、仍留在 WAL 目录的损坏文件保留进索引：
+// 计入容量占用，Pending 每次会重试隔离，成功移走后才移除条目。
+func (w *eventWAL) trackUnquarantinedLocked(name, path string, size int64, modTime time.Time) {
+	key := "unquarantined:" + name
+	if _, exists := w.entries[key]; exists {
 		return
 	}
-	w.quarantined++
+	w.entries[key] = &walEntry{id: key, path: path, size: size, createdAt: modTime, corrupt: true}
+	w.order = append(w.order, key)
+	w.bytes += size
+	if len(w.entries) > w.maxPending {
+		w.maxPending = len(w.entries)
+	}
 }
 
 // ensureIndexLocked 首次访问时扫描一次 WAL 目录建立索引（只保留元数据，不把全部 payload 读入内存）。
@@ -181,7 +204,12 @@ func (w *eventWAL) ensureIndexLocked() error {
 			w.failed++
 			w.readFailed++
 			w.corrupted++
-			w.quarantineLocked(p, "WAL 文件校验失败（JSON 损坏或 payload_hash 不匹配）")
+			res := w.quarantineLocked(p, "WAL 文件校验失败（JSON 损坏或 payload_hash 不匹配）")
+			if !res.Moved {
+				// 隔离失败且原文件仍在 WAL 目录：不得静默跳过/当成不存在，
+				// 保留为待重试条目（计入容量占用），后续 Pending 会再次尝试隔离。
+				w.trackUnquarantinedLocked(name, p, info.Size(), info.ModTime())
+			}
 			continue
 		}
 		id := meta.EventID
@@ -194,12 +222,16 @@ func (w *eventWAL) ensureIndexLocked() error {
 		if id == "" {
 			w.failed++
 			w.corrupted++
-			w.quarantineLocked(p, "WAL 文件缺少可用事件 ID")
+			res := w.quarantineLocked(p, "WAL 文件缺少可用事件 ID")
+			if !res.Moved {
+				w.trackUnquarantinedLocked(name, p, info.Size(), info.ModTime())
+			}
 			continue
 		}
 		if _, exists := w.entries[id]; exists {
 			// 重复文件：保留先写入的一份，多余副本移入隔离目录（不删除原始证据）。
-			w.quarantineLocked(p, "重复事件 ID: "+id)
+			// 隔离失败时原文件保留在原目录（主副本已在索引中，不重复计容量），下次启动重试隔离。
+			_ = w.quarantineLocked(p, "重复事件 ID: "+id)
 			continue
 		}
 		createdAt := meta.CreatedAt
@@ -488,10 +520,17 @@ func (w *eventWAL) Pending(limit int, skip map[string]struct{}) []model.Behavior
 		meta, payload, ok := spoolRead(e.path)
 		if !ok {
 			// 损坏/读取失败文件：移入隔离目录并显式计数，不删除证据、不重复上报损坏内容。
-			w.failed++
-			w.readFailed++
-			w.corrupted++
-			w.quarantineLocked(e.path, "读取 WAL 文件失败或校验不通过")
+			if !e.corrupt {
+				w.failed++
+				w.readFailed++
+				w.corrupted++
+				e.corrupt = true
+			}
+			res := w.quarantineLocked(e.path, "读取 WAL 文件失败或校验不通过")
+			if !res.Moved {
+				// 隔离失败且原文件仍在原目录：保留索引与容量占用，下轮继续重试隔离，不当作不存在。
+				continue
+			}
 			w.bytes -= e.size
 			if w.bytes < 0 {
 				w.bytes = 0
@@ -501,9 +540,16 @@ func (w *eventWAL) Pending(limit int, skip map[string]struct{}) []model.Behavior
 		}
 		var ev model.BehaviorEvent
 		if err := json.Unmarshal(payload, &ev); err != nil {
-			w.failed++
-			w.corrupted++
-			w.quarantineLocked(e.path, "WAL payload JSON 解析失败")
+			if !e.corrupt {
+				w.failed++
+				w.corrupted++
+				e.corrupt = true
+			}
+			res := w.quarantineLocked(e.path, "WAL payload JSON 解析失败")
+			if !res.Moved {
+				// 隔离失败且原文件仍在原目录：保留索引与容量占用，下轮继续重试隔离。
+				continue
+			}
 			w.bytes -= e.size
 			if w.bytes < 0 {
 				w.bytes = 0

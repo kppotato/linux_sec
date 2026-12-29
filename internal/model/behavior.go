@@ -304,6 +304,7 @@ type AgentHealth struct {
 	WALOldestWaitSec         int64     `json:"wal_oldest_wait_sec,omitempty"`
 	WALIndexError            string    `json:"wal_index_error,omitempty"`
 	WALQuarantined           int64     `json:"wal_quarantined_total,omitempty"`
+	WALQuarantineFailed      int64     `json:"wal_quarantine_failed_total,omitempty"`
 	SpoolPending             int       `json:"spool_pending,omitempty"`
 	SpoolHighPending         int       `json:"spool_high_pending,omitempty"`
 	SpoolBytes               int64     `json:"spool_bytes,omitempty"`
@@ -318,6 +319,9 @@ type AgentHealth struct {
 	LastFDCheckAt            time.Time `json:"last_fd_check_at,omitempty"`
 	DegradedSince            time.Time `json:"degraded_since,omitempty"`
 	DegradedDurationSec      int64     `json:"degraded_duration_sec,omitempty"`
+	// DeliveryCleanupUncertain 服务端已确认但本地删除（WAL/spool）目录 fsync 失败：
+	// 不是高危事件持久化失败，而是本地清理状态不确定，重启后可能重复上报（依赖服务端幂等）。
+	DeliveryCleanupUncertain bool `json:"delivery_cleanup_uncertain,omitempty"`
 }
 
 // CollectStatus 统一采集健康状态（随心跳上报）。

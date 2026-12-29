@@ -376,12 +376,20 @@ func (idx *spoolIndex) scanLocked(now time.Time) error {
 			// 完整性校验失败或元数据损坏：移入 quarantine 保留证据（不直接删除），
 			// 尤其 incident spool 含入侵节点/进程链/关联信号，WAL 原始事件未必能完整重建。
 			atomic.AddInt64(&spoolDropped, 1)
-			if _, qerr := quarantineFile("spool", p, filepath.Join(idx.dir, "quarantine"),
-				"spool 文件校验失败（JSON 损坏或 payload_hash 不匹配）", syncDirFn); qerr != nil {
+			res := quarantineFile("spool", p, filepath.Join(idx.dir, "quarantine"),
+				"spool 文件校验失败（JSON 损坏或 payload_hash 不匹配）", syncDirFn)
+			if res.Err != nil {
 				atomic.AddInt64(&spoolQuarantineFailed, 1)
-			} else {
-				atomic.AddInt64(&spoolQuarantined, 1)
 			}
+			if res.Moved {
+				atomic.AddInt64(&spoolQuarantined, 1)
+				continue
+			}
+			// 隔离失败且原文件仍在原目录：不得当作不存在，保留在容量索引中
+			// （按高危保护、不参与淘汰），后续校准/补发会再次尝试隔离。
+			sf := spoolFile{path: p, size: info.Size(), modTime: info.ModTime(), highRisk: true}
+			files[p] = sf
+			highBytes += sf.size
 			continue
 		}
 		hr := spoolIsHigh(meta, name)
@@ -483,12 +491,17 @@ func spoolForget(dir, path string) {
 }
 
 // spoolQuarantine 将损坏/无法解析的 spool 文件移入 quarantine（统一隔离流程，保留证据）并更新索引。
+// 与 WAL 使用同一判断：只有文件确实已移离原目录才从容量索引移除；rename 失败时原文件仍在，
+// 保留索引与容量占用并累计 quarantine_failed，避免高估可用空间。
 func spoolQuarantine(dir, path, reason string) {
-	if _, err := quarantineFile("spool", path, filepath.Join(dir, "quarantine"), reason, syncDirFn); err != nil {
+	res := quarantineFile("spool", path, filepath.Join(dir, "quarantine"), reason, syncDirFn)
+	if res.Err != nil {
 		atomic.AddInt64(&spoolQuarantineFailed, 1)
-	} else {
-		atomic.AddInt64(&spoolQuarantined, 1)
 	}
+	if !res.Moved {
+		return
+	}
+	atomic.AddInt64(&spoolQuarantined, 1)
 	spoolForget(dir, path)
 }
 

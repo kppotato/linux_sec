@@ -165,7 +165,7 @@ go build -o bin/linux_Sentinel_Sec .
 - **入侵节点状态机**（`incident.go`）：`EventID`（一次行为）→ `CorrelationKey`（主机+容器逻辑身份+服务）→ `IncidentID`（一次入侵）；状态 `open → ongoing → quiet → closed`，进程退出/容器消失/采集不完整/Agent 离线只转 `unknown`，**绝不自动 closed**；活动节点达上限不删除，超限通过 `incident_overflow` 告警。
 - **采集可信度**：`collect_status.health` 区分 `healthy / partial / degraded / overloaded / unavailable` 并给出 `health_reasons`（未知 syscall、轮转缺口、队列丢弃、内核 audit lost、预算截断、WAL/spool 异常等），明确“没有发现异常 ≠ 没有攻击”。
 - **单次检测结果可信度**：`collect_status.confidence` 明确区分 `complete`（完整采集）/ `partial`（部分采集）/ `budget_skipped`（预算跳过：时间/数量/资源压力）/ `source_unavailable`（数据源不可用）/ `persist_failed`（发现了事件但尚未可靠保存），不把“未检查”解释成“安全”。
-- **Agent 自身采集能力健康**（`collect_status.agent_health`）：`audit_last_read_at`、`audit_cursor_offset`、`wal_last_write_at`（重启后从已有 WAL 文件恢复）、`wal_pending` / `wal_oldest_wait_sec`、`wal_index_error` / `wal_quarantined_total` / `wal_quarantine_failed_total`、`spool_pending` / `spool_high_pending` / `spool_bytes` / `spool_high_dropped_total` / `spool_quarantined_total` / `spool_quarantine_failed_total` / `spool_delete_sync_failed_total`、`last_proc_snapshot_at` / `last_proc_snapshot_complete`（最近一次实际枚举的完整性，与当前轮 `SnapshotComplete` 分离）、`last_maps_check_at` / `last_fd_check_at`、`degraded_since` / `degraded_duration_sec`；Web 主机详情新增“采集能力健康”面板。
+- **Agent 自身采集能力健康**（`collect_status.agent_health`）：`audit_last_read_at`、`audit_cursor_offset`、`wal_last_write_at`（重启后从已有 WAL 文件恢复）、`wal_pending` / `wal_oldest_wait_sec`、`wal_index_error` / `wal_quarantined_total` / `wal_quarantine_failed_total`、`spool_pending` / `spool_high_pending` / `spool_bytes` / `spool_high_dropped_total` / `spool_quarantined_total` / `spool_quarantine_failed_total` / `spool_delete_sync_failed_total`、`last_proc_snapshot_at` / `last_proc_snapshot_complete`（最近一次实际枚举的完整性，与当前轮 `SnapshotComplete` 分离）、`last_maps_check_at` / `last_fd_check_at`、`degraded_since` / `degraded_duration_sec`、`delivery_cleanup_uncertain`（服务端已确认但本地删除目录 fsync 失败：独立标记“本地清理不确定”，不混同高危持久化失败）；Web 主机详情新增“采集能力健康”面板。
 
 auditd 规则安装：
 
@@ -186,14 +186,15 @@ install -m 640 deploy/sentinel-audit.rules /etc/audit/rules.d/sentinel.rules && 
    - WAL 是高危事件的唯一权威待发送来源：内存队列只是缓存，`Replay` / `Drain` / `pollOnce` 自动按写入顺序分页补充（`Pending(limit, skip)` 每次只读一页 ≤256 条）；队列满或重启时多出来的事件不会滞留。
    - 写入使用**增量索引 + 组提交**（批量写文件后统一一次目录 fsync，不再每次全目录扫描）；批量 ACK 删除后统一同步目录；容量独立于普通 spool（默认 64MB，超限返回 `errWALFull` 并背压，**绝不淘汰已落盘高危事件**）。
    - **目录 fsync 失败必须上报**：`syncDir()` 返回 error；目录同步失败时 `WriteBatch` 返回 `persisted=0` 与错误（文件保留在索引中并标记 `dirty`，下次重试重新执行目录 fsync），audit 游标不推进、事件进入重试队列。
-   - **损坏 WAL 不删除证据（统一隔离流程）**：`quarantine.go` 统一 WAL/spool 隔离：rename → fsync 原目录 → fsync quarantine 目录 → 写 `.meta.json`（临时文件 fsync + 原子 rename）→ fsync quarantine 目录；元数据含来源、文件名、大小、发现时间、原因。任一步失败保留可恢复状态并计入 `wal_quarantine_failed_total` / `spool_quarantine_failed_total` 进入健康告警；仅显式清理策略才删除隔离文件。
+   - **损坏 WAL 不删除证据（统一隔离流程）**：`quarantine.go` 统一 WAL/spool 隔离：rename → fsync 原目录 → fsync quarantine 目录 → 写 `.meta.json`（含原始文件 SHA256，仅隔离时计算一次；临时文件 fsync + 原子 rename）→ fsync quarantine 目录；元数据含来源、文件名、大小、SHA256、发现时间、原因。
+   - **隔离结果按“文件是否已移走”处理**（`QuarantineResult.Moved`）：rename 失败（文件仍在原目录）时**保留原索引与容量占用**、下轮/下次校准重试隔离，不当作不存在；rename 成功但后续目录 fsync/meta 写入失败时保留隔离文件并告警；任一步失败计入 `wal_quarantine_failed_total` / `spool_quarantine_failed_total` 进入健康告警；仅显式清理策略才删除隔离文件。
    - **索引初始化失败可重试**：只有 `ReadDir` 成功后才置 `indexed=true`；失败返回错误并累计 `wal_index_failed_total`，后续访问重新尝试，绝不把初始化失败当作空 WAL。
    - 上报与本地暂存均失败时调用 `ReleaseHigh` 释放内存去重，WAL 保留并在下轮重新取出，杜绝“失败仍 ACK”。
    - 指标：`wal_pending` / `wal_pending_max` / `wal_bytes` / `wal_oldest_wait_sec` / `wal_write_failed_total` / `wal_read_failed_total` / `wal_corrupted_total` / `wal_retry_total` / `wal_capacity_percent` / `wal_near_full`（≥80% 预警并进入健康原因）/ `high_event_persist_failed_total` / `high_event_acked_total` / `audit_cursor_save_failed_total`。
 3. **本地 spool 与每日备份**
    - `<state-dir>/spool/` 总容量 100MB、单文件 256KB、普通事件保留 7 天；写入 fsync + 原子 rename + **目录 fsync 检查**（失败返回错误并清理未确认文件），恢复按真实严重度与 `payload_hash` 校验。
    - **高危独立预算**（`spool_high_max_bytes`，默认 32MB）：先检查高危独立预算，满时**直接拒绝且不先淘汰普通事件**；高危写入只淘汰可丢弃的普通事件，**绝不淘汰其他未确认高危事件**；累计 `spool_high_dropped_total`（显式告警，不声称绝对不丢）。
-   - **损坏/无法解析不删除、不永久积压**：校验失败文件移入 `<spool>/quarantine/`（统一隔离流程）并累计 `spool_quarantined_total`；补发时 payload hash 通过但 JSON 解析失败/结构不兼容的文件同样隔离（记录原因），不再 `continue` 无限重试；服务端暂时不可用才保留重试。
+   - **损坏/无法解析不删除、不永久积压**：校验失败文件移入 `<spool>/quarantine/`（统一隔离流程）并累计 `spool_quarantined_total`；隔离失败（文件仍在原目录）时保留容量索引（按高危保护、不参与淘汰）；补发时 payload hash 通过但 JSON 解析失败/结构不兼容的文件同样隔离（记录原因），不再 `continue` 无限重试；服务端暂时不可用才保留重试。
    - **批量删除目录同步**：补发成功删除文件后统一 fsync spool 目录一次（不逐文件同步），失败累计 `spool_delete_sync_failed_total`；服务端需对事件 ID / IncidentID 幂等以兜底重启后重复上报。
    - **责任交接清晰**：高危上报失败写入 spool 后**不 ACK WAL**；只有 `drainSpoolWithAck` 补发成功（服务端确认）才返回事件 ID 并 ACK 对应 WAL，避免“WAL 已删、spool 又淘汰”导致无副本。
    - **增量容量索引**：首次访问校验一次目录，之后写入/删除增量维护容量，按 5 分钟或 1024 次操作定期校准；单次写入最多淘汰 32 个普通文件，避免积压恢复时集中删除造成 I/O 尖峰。
@@ -327,7 +328,7 @@ SENTINEL_SCALE_TEST=1 go test ./internal/behavior/ -run Scale   # 1000 进程真
 
 - 轮转相关测试依赖稳定 inode，在 Windows 上自动跳过；Linux 下补跑 `go test ./internal/behavior/ -run TestAuditRotation -v`。
 - `go test -race ./...` 需在 Linux 上执行（本机 Windows 环境启动失败 `0xc0000139`）。
-- 覆盖：游标提交失败与崩溃恢复、WAL 权威队列与容量/损坏指标、**目录 fsync 故障注入**、WAL/spool 损坏隔离（含元数据与同步失败）、spool 补发解析失败隔离、spool 删除目录同步、WAL 索引初始化重试与最近写入时间恢复、高危 spool 独立预算先检查不误淘汰普通事件、spool 增量索引校准与目录同步失败、普通队列满不阻塞高危读取、procstate 尝试次数上限与最近检查时间/快照完整性语义、Agent 自身健康状态与检测可信度、轮转多轮补读与缺口记录、PID 复用 Gone、失败分类与连续失败计数、宿主机压力降级、TLS/mTLS/Token 轮换、服务端证据裁剪与批量刷盘、worker 池等价性等。
+- 覆盖：游标提交失败与崩溃恢复、WAL 权威队列与容量/损坏指标、**目录 fsync 故障注入**、WAL/spool 损坏隔离（含元数据/SHA256/同步失败）、隔离失败保留索引与重试（Pending 与启动索引扫描）、spool 补发解析失败隔离、spool 删除目录同步与 `delivery_cleanup_uncertain`、WAL 索引初始化重试与最近写入时间恢复、高危 spool 独立预算先检查不误淘汰普通事件、spool 增量索引校准与目录同步失败、普通队列满不阻塞高危读取、procstate 尝试次数上限与最近检查时间/快照完整性语义、Agent 自身健康状态与检测可信度、轮转多轮补读与缺口记录、PID 复用 Gone、失败分类与连续失败计数、宿主机压力降级、TLS/mTLS/Token 轮换、服务端证据裁剪与批量刷盘、worker 池等价性等。
 
 ## 目录结构
 

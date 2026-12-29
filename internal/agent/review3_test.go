@@ -160,6 +160,9 @@ func TestWALQuarantinePersistsMetaAndSyncs(t *testing.T) {
 	if meta.Source != "wal" || meta.File != filepath.Base(corrupt) || meta.Size != int64(len("{broken")) || meta.Reason == "" || meta.DiscoveredAt.IsZero() {
 		t.Fatalf("WAL 隔离元数据不完整: %+v", meta)
 	}
+	if meta.SHA256 != sha256Hex([]byte("{broken")) {
+		t.Fatalf("隔离元数据应包含原始文件 SHA256: got=%s", meta.SHA256)
+	}
 
 	// 故障注入：目录 fsync 失败时隔离计数失败并保留文件（不删除证据）。
 	dir2 := filepath.Join(t.TempDir(), "wal2")
