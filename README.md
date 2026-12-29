@@ -99,7 +99,7 @@ Linux 主机安全巡检平台：**Agent（虚机 / 容器 / 数据库服务器�
 - **本地 spool 磁盘容量保护**（`internal/agent/spool.go`）：总容量 100MB、单文件 256KB、普通事件保留 7 天；容量不足时“普通优先、最旧优先”淘汰，高危事件（`incident-*` 与 Critical/High 异常）优先保留，仍不足时记录 `spool_dropped_total` 并在 `collect_status.perf` / `health_reasons` 中显式上报，绝不静默占满业务磁盘。
 - **优先级有界队列**（`internal/agent/auditpump.go`）：Critical/High 队列 4096、普通队列 2048；队列接近 90% 时暂停消费且不提交 audit 游标；溢出优先淘汰普通事件，记录 `event_queue_dropped_total`，与内核 `audit_lost_total` 严格区分。
 - **可观察性**：心跳 `collect_status.perf` 上报全部指标与降级原因，Web 主机卡片显示 `Agent 正常/资源压力/严重压力 · RSS · CPU`；`--perf=false` 或 `performance_enabled: false` 可关闭自适应降级（仅保留静态上限）。
-- **新增参数/配置**：`--perf`、`--proc-state-interval`、`--maps-interval`、`--fd-interval`；`config.yaml` 的 `performance_enabled`、`max_proc_scan_ms`、`max_proc_scan`、`pressure_rss_mb`、`critical_rss_mb`、`max_spool_per_round`。
+- **新增参数/配置**：`--perf`、`--proc-state-interval`、`--maps-interval`、`--fd-interval`；`config.yaml` 的 `performance_enabled`、`max_proc_scan_ms`、`max_proc_scan`、`pressure_rss_mb`、`critical_rss_mb`、`max_spool_per_round`、`max_workers`。
 
 **合成负载基准对比**（`go test -run=^$ -bench=. ./internal/behavior`，Windows / i5-6300U / 合成 `/proc` 目录，仅用于验证相对开销，**不代表真实 Linux 生产环境的 CPU/RSS/QPS 数据，生产压测尚未验证**）：
 
@@ -231,6 +231,13 @@ sentinel agent --server http://10.0.0.5:8080 --token change-me --no-docker-api
 | `--no-container-scan` | - | false | 关闭宿主机容器发现，只巡检主机自身 |
 | `--proc-watch` | - | true | 进程树实时监控（快照差分 + 父子链规则，仅异常事件上报；`--proc-watch=false` 关闭） |
 | `--proc-watch-interval` | - | `10s` | 进程树快照间隔（最小 2s，负载高时自动退避到最大 60s） |
+| `--proc-state` | - | true | 服务进程自身状态监测（maps/fd/status：异常模块、内存马、身份变化；`--proc-state=false` 关闭） |
+| `--proc-state-interval` | - | 0 | 服务进程深检独立周期（默认跟随 `--interval`；可单独降频） |
+| `--maps-interval` | - | 0 | 服务进程 maps 独立检查周期（默认跟随深检周期；如 `10m` 单独降频） |
+| `--fd-interval` | - | 0 | 服务进程 FD/fdinfo 独立检查周期（默认跟随深检周期；如 `30m` 单独降频） |
+| `--audit` | - | true | 启用 auditd 事件采集（execve/文件/connect；日志不可用时自动降级） |
+| `--audit-log` | `SENTINEL_AUDIT_LOG` | 取 `config.yaml` | auditd 日志路径（缺省 `/var/log/audit/audit.log`） |
+| `--perf` | - | true | 资源预算与三态自适应降级（normal/pressure/critical，压力下暂停非关键深检） |
 | `--verbose` / `--no-color` | - | false | 本地同时打印完整巡检报告 |
 
 > Agent 运行在 Linux 上，建议 root（读取 `/etc/shadow`、`/proc/*/environ`、容器进程网络命名空间）；权限不足的检查项会自动跳过并在报告里标注。
@@ -351,6 +358,14 @@ sentinel --list-checks
 
 精简 YAML 子集：`recent_days`、`log_days`、`max_file_size`、`max_findings_per_check`、`suid_dirs`、`recent_dirs`、`auth_log_files`、`suspicious_ports`、`whitelist_ips`、`whitelist_users`、`exclude_paths`、`enabled_checks`、`disabled_checks`。Agent 与服务端共用同一份巡检配置。
 
+性能与行为监测相关配置（均可省略，使用默认值）：
+
+- 性能保护：`performance_enabled`、`max_proc_scan_ms`、`max_proc_scan`、`pressure_rss_mb`、`critical_rss_mb`、`max_spool_per_round`、`max_memory_mb`、`max_memory_percent`。
+- 服务进程深检：`max_proc_state_procs`（默认 64）、`max_proc_maps_bytes`（默认 1MB）、`max_proc_fds`（默认 512）、`max_workers`（并发深检 worker，1~8，默认 2）。
+- audit 组装/读取：`audit_max_pending`、`audit_max_emitted`、`audit_pending_ttl_sec`、`audit_max_bytes_per_poll`。
+- 本地 spool 容量：`spool_max_bytes`、`spool_max_file_bytes`、`spool_max_age_days`。
+- 行为监测：`behavior` 段的 `audit_log`、`audit_enabled`、`proc_state_enabled`、`dedup_window_min`、`quiet_after_min`、`incident_window_sec`、`max_events_per_container_per_min`。
+
 ## 目录结构
 
 ```
@@ -358,16 +373,17 @@ linux_Sentinel_Sec/
 ├── main.go                     子命令分发: agent / server / scan
 ├── cmd/root.go                 单机 scan 模式
 ├── config.yaml                 巡检配置
+├── docs/intrusion-behavior-plan.md  入侵行为检测与入侵节点定位方案（v1.1）
 ├── internal/
-│   ├── agent/                  Agent: 周期采集、异常状态机/去重、每日备份、心跳与异常上报、失败暂存补发
-│   ├── server/                 服务端: HTTP API、异常存储（hosts/anomalies）、旧报告存储、保留策略
+│   ├── agent/                  Agent: 周期采集、异常状态机/去重、每日备份、心跳与异常上报、失败暂存补发、资源三态降级、WAL/spool、TLS
+│   ├── server/                 服务端: HTTP API、异常/入侵节点存储（hosts/anomalies/incidents）、旧报告存储、保留策略、Token/mTLS
 │   ├── web/                    内嵌展示页面 (index.html，异常优先视图)
 │   ├── sysinfo/                系统画像、运行时判定（容器/虚机/物理机）、服务角色识别
 │   ├── containers/             宿主机侧容器发现：cgroup 归组、连接/挂载/环境/资源、只读 Docker API
-│   ├── behavior/               进程树快照/差分引擎、父子链规则、新进程命令行特征（仅异常事件上报）
+│   ├── behavior/               进程树快照/差分引擎、父子链规则、auditd 事件解析与组装、服务进程 maps/fd 深检（有界 worker 池）、入侵节点状态机
 │   ├── checks/                 10 类巡检项 + 可疑特征库
-│   ├── model/                  数据结构（Finding / Report / AnomalyEvent / Heartbeat / HostState / Overview）
-│   ├── fsutil/                 逻辑根目录（真实根 / 容器根 / 离线根）
+│   ├── model/                  数据结构（Finding / Report / AnomalyEvent / Heartbeat / HostState / Overview / BehaviorEvent / IntrusionNode）
+│   ├── fsutil/                 逻辑根目录（真实根 / 容器根 / 离线根）与限量读取
 │   ├── config/                 配置加载
 │   ├── scan/                   巡检调度与评分
 │   └── report/                 终端 / JSON / Markdown 输出
