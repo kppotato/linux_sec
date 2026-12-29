@@ -9,6 +9,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -64,6 +65,15 @@ type Options struct {
 	Performance bool
 	// ProcStateInterval 深度状态检查独立间隔（<=0 表示跟随主循环 opt.Interval）。
 	ProcStateInterval time.Duration
+	// TLS 传输安全：服务端 HTTPS / mTLS 客户端参数。
+	TLSCACert   string // --tls-ca：校验服务端证书的私有 CA（PEM）
+	TLSCert     string // --tls-cert：客户端证书（mTLS）
+	TLSKey      string // --tls-key：客户端私钥（mTLS）
+	TLSInsecure bool   // --tls-insecure：跳过服务端证书校验（仅测试）
+	// TokenFile 每周期从文件读取 Token（支持不重启轮换），优先于 --token。
+	TokenFile string
+	// HTTPClient 由 buildHTTPClient 构建；为空时使用默认客户端。
+	HTTPClient *http.Client
 }
 
 // Execute 解析参数并运行 Agent。
@@ -95,6 +105,11 @@ func Execute(args []string) int {
 	fs.BoolVar(&opt.ProcState, "proc-state", true, "启用服务进程自身状态监测（maps/fd/status：异常模块、内存马、身份变化）")
 	fs.BoolVar(&opt.Performance, "perf", true, "启用资源预算与三态自适应降级（normal/pressure/critical，压力下暂停非关键深检）")
 	fs.DurationVar(&opt.ProcStateInterval, "proc-state-interval", 0, "服务进程深度状态检查间隔（默认跟随 -interval；可独立降频）")
+	fs.StringVar(&opt.TLSCACert, "tls-ca", envOr("SENTINEL_TLS_CA", ""), "校验服务端 HTTPS 证书的私有 CA 文件（PEM）")
+	fs.StringVar(&opt.TLSCert, "tls-cert", envOr("SENTINEL_TLS_CERT", ""), "客户端证书文件（服务端开启 mTLS 时使用）")
+	fs.StringVar(&opt.TLSKey, "tls-key", envOr("SENTINEL_TLS_KEY", ""), "客户端私钥文件（与 --tls-cert 成对）")
+	fs.BoolVar(&opt.TLSInsecure, "tls-insecure", false, "跳过服务端 HTTPS 证书校验（仅测试用，不推荐生产）")
+	fs.StringVar(&opt.TokenFile, "token-file", envOr("SENTINEL_TOKEN_FILE", ""), "从文件读取上报 Token（每周期重新读取，支持不重启轮换；优先于 --token）")
 	fs.Usage = func() {
 		fmt.Fprintf(os.Stderr, "sentinel agent —— Linux 主机安全巡检采集 Agent（支持虚机 / 容器 / 数据库服务器）\n\n用法:\n  sentinel agent [参数]\n\n参数:\n")
 		fs.PrintDefaults()
@@ -114,6 +129,19 @@ func Execute(args []string) int {
 	}
 	if opt.ProcWatchInterval < 2*time.Second {
 		opt.ProcWatchInterval = 2 * time.Second
+	}
+	// TLS 客户端：校验参数并构建带证书/CA 的 HTTP 客户端（未配置 TLS 时为 nil）。
+	httpClient, err := buildHTTPClient(opt)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[agent] TLS 配置错误: %v\n", err)
+		return 2
+	}
+	opt.HTTPClient = httpClient
+	if opt.TLSInsecure {
+		fmt.Fprintln(os.Stderr, "[agent] 警告: 已开启 --tls-insecure，跳过服务端证书校验，仅可用于测试")
+	}
+	if strings.HasPrefix(strings.ToLower(opt.Server), "http://") && (opt.TLSCACert != "" || opt.TLSCert != "" || opt.TLSInsecure) {
+		fmt.Fprintln(os.Stderr, "[agent] 警告: 配置了 TLS 参数但 --server 是 http:// 地址，TLS 参数不会生效")
 	}
 
 	scanCfg, err := config.Load(opt.ScanConfig)

@@ -136,7 +136,25 @@ Linux 主机安全巡检平台：**Agent（虚机 / 容器 / 数据库服务器�
 - **采集状态字段补充**：`ProcCoverage` 新增 `snapshot_complete`、`deep_scan_complete`、`deep_coverage`（深检覆盖率 = deep_scanned / service_processes，口径仍仅指服务进程深度检查）。
 - **测试**：新增 `internal/behavior/taskbook_test.go`（游标提交失败与重试、超时事件完整性、快照/深检分离与基线清理、枚举截断保留基线、入侵节点 pending 持久化与 ACK）、`scale_taskbook_test.go`（10000 进程内存调度规模测试 + `SENTINEL_SCALE_TEST=1` 开启的 1000 进程真实文件系统测试）、`internal/server/incident_sanitize_test.go`（字段/体积裁剪、单次节点上限、批量刷盘与同步关闭）。
 
-> 尚未实现：Agent 原生 HTTPS / mTLS / Token 轮换（需前置 TLS 代理）、maps 与 fd 独立周期调度、真实 worker 池、eBPF 采集、真实 Linux 生产业务压测（MySQL/Redis/Java/Nginx 业务指标对比）。
+### 传输安全（原生 HTTPS / mTLS / Token 轮换）
+
+- **服务端 HTTPS**：`--tls-cert` / `--tls-key`（PEM，同时配置后 `ListenAndServeTLS`，最低 TLS 1.2）；`--client-ca` 配置后开启 **mTLS**（`RequireAndVerifyClientCert`，只信任该 CA 签发的 Agent 客户端证书）。
+- **Agent HTTPS / mTLS**：`--tls-ca`（校验服务端证书的私有 CA，可与系统根证书并存）、`--tls-cert` + `--tls-key`（客户端证书，mTLS 用）、`--tls-insecure`（仅测试跳过校验，启动告警）。TLS 参数校验失败启动即报错（cert/key 必须成对）。
+- **Token 轮换**：服务端 `--token` 支持逗号分隔多个 Token，`--token-file` 每行一个（`#` 注释），轮换期新旧并存、逐 Token 常量时间比较；Agent `--token-file` 每周期实时读取文件（优先于 `--token`），修改文件即可不重启轮换 Token；文件缺失/为空回退 `--token`。
+- **示例**：
+  ```bash
+  # 服务端：HTTPS + mTLS + 双 Token（轮换期）
+  sentinel server --listen :8443 --data /var/lib/sentinel \
+    --tls-cert /etc/sentinel/server.pem --tls-key /etc/sentinel/server-key.pem \
+    --client-ca /etc/sentinel/agent-ca.pem --token-file /etc/sentinel/tokens.txt
+  # Agent：校验服务端 CA + 客户端证书 + 热轮换 Token 文件
+  sentinel agent --server https://10.0.0.5:8443 --tls-ca /etc/sentinel/server-ca.pem \
+    --tls-cert /etc/sentinel/agent.pem --tls-key /etc/sentinel/agent-key.pem \
+    --token-file /etc/sentinel/agent.token
+  ```
+- 环境变量：`SENTINEL_TLS_CERT`、`SENTINEL_TLS_KEY`、`SENTINEL_CLIENT_CA`、`SENTINEL_TOKEN_FILE`（服务端）；`SENTINEL_TLS_CA`、`SENTINEL_TLS_CERT`、`SENTINEL_TLS_KEY`、`SENTINEL_TOKEN_FILE`（Agent）。
+
+> 尚未实现：maps 与 fd 独立周期调度、真实 worker 池、eBPF 采集、真实 Linux 生产业务压测（MySQL/Redis/Java/Nginx 业务指标对比）。
 
 ## 快速开始
 
@@ -181,6 +199,10 @@ sentinel agent --server http://10.0.0.5:8080 --token change-me --no-docker-api
 |---|---|---|---|
 | `--server` | `SENTINEL_SERVER` | `http://127.0.0.1:8080` | 服务端地址 |
 | `--token` | `SENTINEL_TOKEN` | 空 | 上报鉴权 Token（服务端 `--token`） |
+| `--token-file` | `SENTINEL_TOKEN_FILE` | 空 | 从文件读取 Token，每周期重读支持不重启轮换（优先于 `--token`） |
+| `--tls-ca` | `SENTINEL_TLS_CA` | 空 | 校验服务端 HTTPS 证书的私有 CA（PEM） |
+| `--tls-cert` / `--tls-key` | `SENTINEL_TLS_CERT` / `SENTINEL_TLS_KEY` | 空 | 客户端证书/私钥（服务端开启 mTLS 时使用，必须成对） |
+| `--tls-insecure` | - | false | 跳过服务端证书校验（仅测试，启动告警） |
 | `--id` | `SENTINEL_AGENT_ID` | 自动生成并持久化 | Agent 唯一 ID |
 | `--root` | - | `/` | 扫描根目录；离线分析时可指向采集包 |
 | `--interval` | - | `5m` | 采集上报周期（最小 10s） |
@@ -285,7 +307,7 @@ go build -o bin/linux_Sentinel_Sec .
 | GET | `/healthz` | 健康检查 |
 | GET | `/` | 展示页面（内嵌） |
 
-服务端参数：`--listen :8080`、`--data ./data`、`--token`（为空不鉴权，仅测试用）、`--max-reports 50`（每主机保留历史完整报告份数）、`--online-window 15m`（心跳超时判离线）。
+服务端参数：`--listen :8080`、`--data ./data`、`--token`（逗号分隔多 Token，为空且无 `--token-file` 不鉴权）、`--token-file`（每行一个 Token）、`--tls-cert` / `--tls-key`（HTTPS）、`--client-ca`（mTLS 客户端证书校验）、`--max-reports 50`（每主机保留历史完整报告份数）、`--online-window 15m`（心跳超时判离线）。
 
 存储为纯文件，便于备份/迁移：
 
@@ -297,7 +319,7 @@ go build -o bin/linux_Sentinel_Sec .
 
 - systemd：`deploy/sentinel-server.service`、`deploy/sentinel-agent.service`
 - Docker / Compose：`deploy/Dockerfile`、`deploy/docker-compose.yml`（只部署服务端；Agent 直接装在物理机/虚拟机上，不进入业务容器）
-- **上报安全**：当前内建为 `http://` + `Authorization: Bearer <token>`，上报内容包含命令行、进程链、内网地址与证据；生产环境应在服务端前置 HTTPS/TLS 反向代理（或内网专线），不要明文跨不可信网络传输。原生 HTTPS 校验、双向 TLS 与 Token 轮换尚未内置，列入后续批次。
+- **上报安全**：支持原生 HTTPS（`--tls-cert/--tls-key`）、mTLS（`--client-ca` + Agent `--tls-ca/--tls-cert/--tls-key`）与多 Token/Token 文件热轮换（`--token` 逗号分隔、`--token-file`）；上报内容包含命令行、进程链、内网地址与证据，跨不可信网络必须启用 HTTPS，仍建议内网专线/最小暴露面部署。
 
 ## 单机 CLI 模式（不依赖服务端）
 

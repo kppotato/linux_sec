@@ -3,7 +3,7 @@ package server
 import (
 	"compress/gzip"
 	"context"
-	"crypto/subtle"
+	"crypto/tls"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -25,8 +25,13 @@ type Options struct {
 	Listen       string
 	DataDir      string
 	Token        string
+	TokenFile    string
 	MaxReports   int
 	OnlineWindow time.Duration
+	// TLS 传输安全：服务端 HTTPS / mTLS。
+	TLSCert  string // --tls-cert：服务端证书（PEM）
+	TLSKey   string // --tls-key：服务端私钥（PEM）
+	ClientCA string // --client-ca：开启 mTLS 并校验客户端证书的 CA（PEM）
 }
 
 // Execute 解析参数并启动服务端。
@@ -35,7 +40,11 @@ func Execute(args []string) int {
 	var opt Options
 	fs.StringVar(&opt.Listen, "listen", envOr("SENTINEL_LISTEN", ":8080"), "监听地址，如 :8080 或 127.0.0.1:8080")
 	fs.StringVar(&opt.DataDir, "data", envOr("SENTINEL_DATA", "./data"), "数据目录（Agent 档案与报告 JSON）")
-	fs.StringVar(&opt.Token, "token", envOr("SENTINEL_TOKEN", ""), "Agent 上报鉴权 Token，为空表示不校验（仅建议内网测试使用）")
+	fs.StringVar(&opt.Token, "token", envOr("SENTINEL_TOKEN", ""), "Agent 上报鉴权 Token；支持逗号分隔多个（轮换期新旧并存），为空且未配置 --token-file 表示不校验")
+	fs.StringVar(&opt.TokenFile, "token-file", envOr("SENTINEL_TOKEN_FILE", ""), "Token 文件（每行一个，# 注释；与 --token 合并生效）")
+	fs.StringVar(&opt.TLSCert, "tls-cert", envOr("SENTINEL_TLS_CERT", ""), "启用 HTTPS 的服务端证书文件（PEM），需与 --tls-key 同时配置")
+	fs.StringVar(&opt.TLSKey, "tls-key", envOr("SENTINEL_TLS_KEY", ""), "启用 HTTPS 的服务端私钥文件（PEM）")
+	fs.StringVar(&opt.ClientCA, "client-ca", envOr("SENTINEL_CLIENT_CA", ""), "客户端 CA 文件（PEM）：配置后开启 mTLS，要求并校验 Agent 客户端证书")
 	fs.IntVar(&opt.MaxReports, "max-reports", 50, "每个 Agent 保留的历史报告数")
 	fs.DurationVar(&opt.OnlineWindow, "online-window", 15*time.Minute, "超过该时间未上报视为离线")
 	fs.Usage = func() {
@@ -62,20 +71,54 @@ func Execute(args []string) int {
 	}
 	// 退出前停止后台刷盘并落盘剩余入侵节点数据。
 	defer astore.Close()
-	if opt.Token == "" {
-		log.Printf("[server] 警告: 未设置 --token，上报接口不做鉴权")
+	tokens, err := parseTokens(opt.Token, opt.TokenFile)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[server] Token 配置错误: %v\n", err)
+		return 2
+	}
+	if len(tokens) == 0 {
+		log.Printf("[server] 警告: 未设置 --token/--token-file，上报接口不做鉴权")
+	} else if len(tokens) > 1 {
+		log.Printf("[server] 已启用多 Token 校验（共 %d 个，支持轮换期新旧并存）", len(tokens))
+	}
+	useTLS := opt.TLSCert != "" || opt.TLSKey != "" || opt.ClientCA != ""
+	var tlsCfg *tls.Config
+	if useTLS {
+		if opt.TLSCert == "" || opt.TLSKey == "" {
+			fmt.Fprintln(os.Stderr, "[server] TLS 配置错误: --client-ca/HTTPS 需要同时配置 --tls-cert 与 --tls-key")
+			return 2
+		}
+		tlsCfg, err = buildServerTLSConfig(opt.TLSCert, opt.TLSKey, opt.ClientCA)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "[server] TLS 配置错误: %v\n", err)
+			return 2
+		}
 	}
 
 	srv := &http.Server{
 		Addr:              opt.Listen,
-		Handler:           NewHandler(store, astore, opt.Token),
+		Handler:           NewHandlerWithTokens(store, astore, tokens),
 		ReadHeaderTimeout: 10 * time.Second,
+		TLSConfig:         tlsCfg,
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	errCh := make(chan error, 1)
+	scheme := "http"
+	if useTLS {
+		scheme = "https"
+	}
 	go func() {
+		if useTLS {
+			mode := "HTTPS"
+			if tlsCfg.ClientAuth == tls.RequireAndVerifyClientCert {
+				mode = "HTTPS + mTLS（校验客户端证书）"
+			}
+			log.Printf("[server] 监听 %s（%s），数据目录 %s，展示页面 %s://%s/", opt.Listen, mode, opt.DataDir, scheme, displayAddr(opt.Listen))
+			errCh <- srv.ListenAndServeTLS("", "")
+			return
+		}
 		log.Printf("[server] 监听 %s，数据目录 %s，展示页面 http://%s/", opt.Listen, opt.DataDir, displayAddr(opt.Listen))
 		errCh <- srv.ListenAndServe()
 	}()
@@ -97,13 +140,19 @@ func Execute(args []string) int {
 }
 
 // NewHandler 组装路由（便于测试）。store 为旧版全量报告存储（--full-report 调试用），
-// astore 为异常优先存储（心跳 + 异常事件 + 展示）。
+// astore 为异常优先存储（心跳 + 异常事件 + 展示）。token 支持逗号分隔多个。
 func NewHandler(store *Store, astore *AnomalyStore, token string) http.Handler {
+	tokens, _ := parseTokens(token, "")
+	return NewHandlerWithTokens(store, astore, tokens)
+}
+
+// NewHandlerWithTokens 与 NewHandler 相同，但接受已解析的 Token 集合（支持轮换期多 Token 并存）。
+func NewHandlerWithTokens(store *Store, astore *AnomalyStore, tokens []string) http.Handler {
 	mux := http.NewServeMux()
 
 	auth := func(next http.HandlerFunc) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
-			if token != "" && !checkToken(r, token) {
+			if !checkTokenSet(r, tokens) {
 				writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 				return
 			}
@@ -295,17 +344,6 @@ func handleReport(store *Store, w http.ResponseWriter, r *http.Request) {
 		"score":     idx.Score,
 		"summary":   idx.Summary,
 	})
-}
-
-func checkToken(r *http.Request, token string) bool {
-	got := ""
-	if h := r.Header.Get("Authorization"); strings.HasPrefix(strings.ToLower(h), "bearer ") {
-		got = strings.TrimSpace(h[7:])
-	}
-	if got == "" {
-		got = r.Header.Get("X-Agent-Token")
-	}
-	return subtle.ConstantTimeCompare([]byte(got), []byte(token)) == 1
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {

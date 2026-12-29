@@ -462,10 +462,14 @@ func postJSON(ctx context.Context, opt Options, path string, v any) error {
 		req.Header.Set("Content-Encoding", "gzip")
 	}
 	req.Header.Set("User-Agent", "sentinel-agent/"+scan.Version)
-	if opt.Token != "" {
-		req.Header.Set("Authorization", "Bearer "+opt.Token)
+	if tok := resolveToken(opt); tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
 	}
-	resp, err := http.DefaultClient.Do(req)
+	client := opt.HTTPClient
+	if client == nil {
+		client = http.DefaultClient
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return err
 	}
