@@ -122,6 +122,10 @@ type ProcScanResult struct {
 	Failed           int // 读取失败数
 	MaxUnchecked     time.Duration
 	FailReasons      map[string]string
+	// FailKinds 失败分类（permission/read/parse/truncated/timeout/panic），
+	// FailStreaks 各进程连续失败轮数（成功后清零，进程退出清理），用于区分权限不足/读取/解析失败。
+	FailKinds   map[string]string
+	FailStreaks map[string]int
 	// Enumerated 本轮枚举到的全部服务进程 key（含因预算未深检的），用于安全清理退出基线。
 	Enumerated map[string]bool
 	// MapsChecked/FDChecked 本轮实际读取成功（完整）的进程 key，用于 diff 与记录各自独立周期。
@@ -147,6 +151,8 @@ type ProcStateWatcher struct {
 	lastMaps    map[string]time.Time        // 最近一次成功读取 maps 的时间（独立周期）
 	lastFD      map[string]time.Time        // 最近一次成功读取 fd/fdinfo 的时间（独立周期）
 	failures    map[string]string           // 最近一次失败原因
+	failKinds   map[string]string           // 最近一次失败分类
+	failStreaks map[string]int              // 连续失败轮数（成功/退出清理）
 	skipped     int64                       // 因资源压力/预算跳过或未深检的进程次数
 	cursor      int                         // 服务进程轮转起点
 	lastRes     ProcScanResult
@@ -166,6 +172,8 @@ func NewProcStateWatcherWithOptions(opt ProcStateOptions) *ProcStateWatcher {
 		lastMaps:    map[string]time.Time{},
 		lastFD:      map[string]time.Time{},
 		failures:    map[string]string{},
+		failKinds:   map[string]string{},
+		failStreaks: map[string]int{},
 	}
 }
 
@@ -201,6 +209,12 @@ func (w *ProcStateWatcher) ObserveWithBudget(root *fsutil.Root, hostID string, n
 	if w.failures == nil {
 		w.failures = map[string]string{}
 	}
+	if w.failKinds == nil {
+		w.failKinds = map[string]string{}
+	}
+	if w.failStreaks == nil {
+		w.failStreaks = map[string]int{}
+	}
 	if !deep {
 		w.skipped += int64(len(w.prev))
 		w.lastRes = ProcScanResult{Complete: false, SnapshotComplete: false, DeepScanComplete: false, Truncated: true, Skipped: len(w.prev)}
@@ -214,7 +228,17 @@ func (w *ProcStateWatcher) ObserveWithBudget(root *fsutil.Root, hostID string, n
 	}
 	for k, reason := range result.FailReasons {
 		w.failures[k] = reason
+		if kind := result.FailKinds[k]; kind != "" {
+			w.failKinds[k] = kind
+		}
+		w.failStreaks[k]++
 	}
+	for key := range result.States {
+		delete(w.failures, key)
+		delete(w.failKinds, key)
+		delete(w.failStreaks, key)
+	}
+	w.lastRes = result
 
 	var out []model.BehaviorEvent
 	seen := map[string]bool{}
@@ -259,6 +283,8 @@ func (w *ProcStateWatcher) ObserveWithBudget(root *fsutil.Root, hostID string, n
 				delete(w.lastMaps, key)
 				delete(w.lastFD, key)
 				delete(w.failures, key)
+				delete(w.failKinds, key)
+				delete(w.failStreaks, key)
 			}
 		}
 	}
@@ -279,6 +305,11 @@ func (w *ProcStateWatcher) ObserveWithBudget(root *fsutil.Root, hostID string, n
 		maxUnchecked = 0
 	}
 	w.lastRes.MaxUnchecked = maxUnchecked
+	// 基线清理后再同步一次失败连续计数快照，避免包含已退出进程。
+	w.lastRes.FailStreaks = make(map[string]int, len(w.failStreaks))
+	for k, v := range w.failStreaks {
+		w.lastRes.FailStreaks[k] = v
+	}
 	return out
 }
 
@@ -334,6 +365,34 @@ func (w *ProcStateWatcher) Skipped() int64 {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.skipped
+}
+
+// FailStreaks 返回各进程当前连续失败轮数（按 ProcessKey；成功后清零）。
+func (w *ProcStateWatcher) FailStreaks() map[string]int {
+	if w == nil {
+		return nil
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	out := make(map[string]int, len(w.failStreaks))
+	for k, v := range w.failStreaks {
+		out[k] = v
+	}
+	return out
+}
+
+// FailKinds 返回最近一次失败分类（permission/read/parse/truncated/timeout/panic）。
+func (w *ProcStateWatcher) FailKinds() map[string]string {
+	if w == nil {
+		return nil
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	out := make(map[string]string, len(w.failKinds))
+	for k, v := range w.failKinds {
+		out[k] = v
+	}
+	return out
 }
 
 // FailReasons 返回最近一次记录的读取失败原因（按 ProcessKey）。
@@ -500,6 +559,7 @@ func collectProcStates(root *fsutil.Root, now time.Time, budget *ScanBudget, cur
 		DeepScanComplete: true,
 		Enumerated:       map[string]bool{},
 		FailReasons:      map[string]string{},
+		FailKinds:        map[string]string{},
 		MapsChecked:      map[string]bool{},
 		FDChecked:        map[string]bool{},
 	}
@@ -511,6 +571,7 @@ func collectProcStates(root *fsutil.Root, now time.Time, budget *ScanBudget, cur
 		res.Partial = true
 		res.Failed++
 		res.FailReasons["/proc"] = err.Error()
+		res.FailKinds["/proc"] = classifyProcErr(err)
 		return res
 	}
 	res.Total = len(names)
@@ -545,7 +606,9 @@ func collectProcStates(root *fsutil.Root, now time.Time, budget *ScanBudget, cur
 			res.Partial = true
 			res.SnapshotComplete = false
 			res.Failed++
-			res.FailReasons["pid="+strconv.Itoa(pid)] = readErr.Error()
+			key := "pid=" + strconv.Itoa(pid)
+			res.FailReasons[key] = readErr.Error()
+			res.FailKinds[key] = classifyProcErr(readErr)
 			continue
 		}
 		if !ok || !IsServiceProc(comm) {
@@ -635,6 +698,7 @@ type procScanPool struct {
 	mapsChecked  map[string]bool
 	fdChecked    map[string]bool
 	failReasons  map[string]string
+	failKinds    map[string]string
 	mapsScanned  int
 	fdScanned    int
 	mapsDeferred int
@@ -658,6 +722,7 @@ func newProcScanPool(ordered []procCandidate, now time.Time, budget *ScanBudget,
 		mapsChecked:  map[string]bool{},
 		fdChecked:    map[string]bool{},
 		failReasons:  map[string]string{},
+		failKinds:    map[string]string{},
 	}
 	p.cond = sync.NewCond(&p.mu)
 	return p
@@ -729,7 +794,7 @@ func (p *procScanPool) work(root *fsutil.Root) {
 func runProcCollect(root *fsutil.Root, c procCandidate, now time.Time, budget *ScanBudget, opt ProcStateOptions, checkMaps, checkFD bool) (cr procCollectResult) {
 	defer func() {
 		if r := recover(); r != nil {
-			cr = procCollectResult{FailReason: fmt.Sprintf("深度检查异常: %v", r)}
+			cr = procCollectResult{FailKind: ProcFailPanic, FailReason: fmt.Sprintf("深度检查异常: %v", r)}
 		}
 	}()
 	return collectProcState(root, c.pid, c.comm, c.start, now, budget, opt, checkMaps, checkFD)
@@ -747,6 +812,7 @@ func (p *procScanPool) mergeLocked(c procCandidate, checkMaps, checkFD bool, cr 
 		p.deepComplete = false
 		p.truncated = true
 		p.failReasons[c.key] = "单进程深度检查超时"
+		p.failKinds[c.key] = ProcFailTimeout
 		return
 	}
 	if cr.Gone {
@@ -759,6 +825,11 @@ func (p *procScanPool) mergeLocked(c procCandidate, checkMaps, checkFD bool, cr 
 			p.partial = true
 			p.deepComplete = false
 			p.failReasons[c.key] = cr.FailReason
+			kind := cr.FailKind
+			if kind == "" {
+				kind = ProcFailRead
+			}
+			p.failKinds[c.key] = kind
 		}
 		return
 	}
@@ -777,6 +848,7 @@ func (p *procScanPool) mergeLocked(c procCandidate, checkMaps, checkFD bool, cr 
 		p.partial = true
 		p.deepComplete = false
 		p.failReasons[c.key] = "maps/FD 快照超限，部分数据不完整（已保留旧基线）"
+		p.failKinds[c.key] = ProcFailTruncated
 	}
 	p.scanned++
 }
@@ -798,6 +870,9 @@ func (p *procScanPool) fillResult(res *ProcScanResult) {
 	res.FDDeferred = p.fdDeferred
 	for k, v := range p.failReasons {
 		res.FailReasons[k] = v
+	}
+	for k, v := range p.failKinds {
+		res.FailKinds[k] = v
 	}
 }
 
@@ -959,12 +1034,41 @@ func readProcStartTime(root *fsutil.Root, pid int) (uint64, error) {
 // procCollectResult 单进程深度检查结果。
 // MapsChecked/FDChecked 仅表示对应部分“到期且读取完整成功”；
 // 未到期（deferred）或超限（Incomplete）均为 false，由调用方沿用旧基线并跳过对应 diff。
+// 进程状态读取失败分类（区分正常退出/Gone、权限不足、读取失败、解析失败、超限、超时）。
+const (
+	ProcFailPermission = "permission"
+	ProcFailRead       = "read"
+	ProcFailParse      = "parse"
+	ProcFailTruncated  = "truncated"
+	ProcFailTimeout    = "timeout"
+	ProcFailPanic      = "panic"
+)
+
+// classifyProcErr 将非“进程已退出”的读取错误归类，供失败统计与排障使用。
+func classifyProcErr(err error) string {
+	if err == nil {
+		return ""
+	}
+	if os.IsPermission(err) {
+		return ProcFailPermission
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "解析") {
+		return ProcFailParse
+	}
+	if strings.Contains(msg, "超过") && strings.Contains(msg, "上限") {
+		return ProcFailTruncated
+	}
+	return ProcFailRead
+}
+
 type procCollectResult struct {
 	State    *model.ProcState
 	OK       bool
 	TimedOut bool
 	// Gone 表示进程在深检前/中已退出或 PID 被复用：本次结果不得更新旧基线、不得产生事件。
 	Gone        bool
+	FailKind    string
 	FailReason  string
 	MapsChecked bool
 	FDChecked   bool
@@ -977,8 +1081,11 @@ func collectProcState(root *fsutil.Root, pid int, comm string, start uint64, now
 		Comm:       comm,
 		ObservedAt: now,
 	}
-	fail := func(reason string) procCollectResult {
-		return procCollectResult{FailReason: reason}
+	fail := func(kind, reason string) procCollectResult {
+		return procCollectResult{FailKind: kind, FailReason: reason}
+	}
+	failErr := func(prefix string, err error) procCollectResult {
+		return procCollectResult{FailKind: classifyProcErr(err), FailReason: prefix + err.Error()}
 	}
 	gone := func(reason string) procCollectResult {
 		return procCollectResult{Gone: true, FailReason: reason}
@@ -992,13 +1099,13 @@ func collectProcState(root *fsutil.Root, pid int, comm string, start uint64, now
 		if os.IsNotExist(err) {
 			return gone("深检前进程已退出")
 		}
-		return fail("深检前复验 stat 失败: " + err.Error())
+		return failErr("深检前复验 stat 失败: ", err)
 	} else if cur != start {
 		return gone("深检前 PID 已被复用（StartTime 变化）")
 	}
 	if lines, trunc, err := root.ReadBytesLimit(base+"/status", procStateStatusMaxBytes); err == nil {
 		if trunc {
-			return fail("status 超过读取上限，身份/权限数据不完整")
+			return fail(ProcFailTruncated, "status 超过读取上限，身份/权限数据不完整")
 		}
 		for _, l := range fsutil.SplitLines(lines) {
 			switch {
@@ -1018,7 +1125,7 @@ func collectProcState(root *fsutil.Root, pid int, comm string, start uint64, now
 		// status 不存在表示进程已退出：不得继续生成 UID/EUID=0 的空状态覆盖旧基线或误报权限变化。
 		return gone("读取 status 时进程已退出")
 	} else {
-		return fail("读取 status 失败: " + err.Error())
+		return failErr("读取 status 失败: ", err)
 	}
 	if !budget.Allow() {
 		return timedOut
@@ -1041,7 +1148,7 @@ func collectProcState(root *fsutil.Root, pid int, comm string, start uint64, now
 		// maps 不存在时继续读取其余部分，最终由深检后的 StartTime 复验判定进程是否已退出/被复用，
 		// 避免把“进程已退出”与“无法读取”混为一谈，也兼容精简测试夹具。
 		if mapsErr != nil && !os.IsNotExist(mapsErr) {
-			return fail("读取 maps 失败: " + mapsErr.Error())
+			return failErr("读取 maps 失败: ", mapsErr)
 		}
 		if mapsTrunc {
 			st.MapsIncomplete = true
@@ -1057,7 +1164,7 @@ func collectProcState(root *fsutil.Root, pid int, comm string, start uint64, now
 	if checkFD {
 		openWrite, fdTrunc, fdErr := readProcOpenWrite(root, base, budget, opt)
 		if fdErr != nil && !os.IsNotExist(fdErr) {
-			return fail("读取 fd 失败: " + fdErr.Error())
+			return failErr("读取 fd 失败: ", fdErr)
 		}
 		if fdTrunc {
 			st.FDIncomplete = true
@@ -1074,7 +1181,7 @@ func collectProcState(root *fsutil.Root, pid int, comm string, start uint64, now
 		if os.IsNotExist(err) {
 			return gone("深检后进程已退出")
 		}
-		return fail("深检后复验 stat 失败: " + err.Error())
+		return failErr("深检后复验 stat 失败: ", err)
 	} else if cur != start {
 		return gone("深检后 PID 已被复用（StartTime 变化）")
 	}
