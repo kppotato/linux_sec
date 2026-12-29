@@ -162,11 +162,12 @@ type SampleProfile struct {
 	HighLost            int64
 	LowLost             int64
 	// 统一后台任务调度统计（延迟任务数、后台读取字节与耗时）。
-	QuarantineCooldownFS    int
-	BackgroundDeferredTasks int64
-	BackgroundTimeoutTasks  int64
-	BackgroundReadBytes     int64
-	BackgroundDurationMS    int64
+	QuarantineCooldownFS        int
+	QuarantineCooldownEvictions int64
+	BackgroundDeferredTasks     int64
+	BackgroundTimeoutTasks      int64
+	BackgroundReadBytes         int64
+	BackgroundDurationMS        int64
 }
 
 // Sample 采集一次自身指标并更新三态模式（带滞回）。
@@ -235,6 +236,7 @@ func (rm *ResourceManager) SampleWithProfile(now time.Time, queueLen, queueCap i
 		QuarantineAtomicMoveUnsupported: QuarantineAtomicMoveUnsupported(),
 		QuarantineMoveErrors:            quarantineMoveErrorBreakdown(),
 		QuarantineCooldownFS:            profile.QuarantineCooldownFS,
+		QuarantineCooldownEvictions:     profile.QuarantineCooldownEvictions,
 		BackgroundDeferredTasks:         profile.BackgroundDeferredTasks,
 		BackgroundTimeoutTasks:          profile.BackgroundTimeoutTasks,
 		BackgroundReadBytes:             profile.BackgroundReadBytes,
@@ -725,6 +727,9 @@ func EvaluateCollectHealth(cs *model.CollectStatus, perf *model.PerfStatus, scan
 		}
 		if perf.QuarantineAtomicMoveUnsupported > 0 {
 			reasons = append(reasons, "当前文件系统不支持原子 no-replace 隔离移动：隔离能力不可用，源文件保留并暂停重试冷却中（绝不使用有覆盖风险的 Rename）")
+		}
+		if perf.QuarantineCooldownEvictions > 0 {
+			reasons = append(reasons, "隔离冷却缓存达到上限并提前淘汰了仍有效的冷却项（不代表文件系统已恢复；下次隔离重试若仍失败会重新建立冷却，需核查挂载点数量）")
 		}
 		if perf.DeliveryCleanupUncertain {
 			reasons = append(reasons, "本地清理状态不确定（服务端已确认但删除后目录同步尚未成功，重启后可能重复上报，服务端需幂等）")

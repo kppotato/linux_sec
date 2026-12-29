@@ -117,11 +117,21 @@ func quarantineMoveErrorBreakdown() map[string]int64 {
 }
 
 const (
-	quarantineCooldownMaxEntries    = 256
+	quarantineCooldownMaxEntries    = 1024
 	quarantineCooldownSweepInterval = 5 * time.Minute
 )
 
-var quarantineCooldownLastSweep time.Time
+var (
+	quarantineCooldownLastSweep  time.Time
+	quarantineCooldownEvictions  int64
+	quarantineCooldownEvictRatio int64 // 最近一次被提前淘汰的文件系统数量（用于告警）
+)
+
+// QuarantineCooldownEvictions 返回冷却缓存达到上限时提前淘汰仍有效冷却项的累计次数。
+// 淘汰不等于文件系统已恢复，重试后若仍不支持原子移动会重新建立冷却。
+func QuarantineCooldownEvictions() int64 {
+	return atomic.LoadInt64(&quarantineCooldownEvictions)
+}
 
 // sweepQuarantineCooldownLocked 清理过期文件系统冷却项，并限制缓存数量，避免长期运行
 // 遇到大量挂载点/文件系统时无限增长。调用方需持有 quarantineCooldownMu。
@@ -135,7 +145,8 @@ func sweepQuarantineCooldownLocked(now time.Time) {
 		quarantineCooldownLastSweep = now
 	}
 	// 即使仍有活跃条目也限制上限：淘汰最早到期的文件系统（对应错误冷却最短），
-	// 其余文件系统的冷却与隔离行为不受影响。
+	// 并累计淘汰次数与告警，绝不把缓存淘汰误认为文件系统已恢复。
+	evicted := 0
 	for len(quarantineCooldown) > quarantineCooldownMaxEntries {
 		var oldestKey string
 		var oldestUntil time.Time
@@ -144,7 +155,14 @@ func sweepQuarantineCooldownLocked(now time.Time) {
 				oldestKey, oldestUntil = k, until
 			}
 		}
+		if now.Before(oldestUntil) {
+			evicted++
+		}
 		delete(quarantineCooldown, oldestKey)
+	}
+	if evicted > 0 {
+		atomic.AddInt64(&quarantineCooldownEvictions, int64(evicted))
+		atomic.StoreInt64(&quarantineCooldownEvictRatio, int64(evicted))
 	}
 }
 
@@ -189,6 +207,8 @@ func resetQuarantineCooldowns() {
 	quarantineCooldown = map[string]time.Time{}
 	quarantineCooldownLastSweep = time.Time{}
 	quarantineCooldownMu.Unlock()
+	atomic.StoreInt64(&quarantineCooldownEvictions, 0)
+	atomic.StoreInt64(&quarantineCooldownEvictRatio, 0)
 }
 
 // 后台隔离 I/O 统计（供 ResourceManager 上报：哈希读取字节、耗时、移动次数）。
@@ -340,6 +360,9 @@ func classifyHashFailure(err error) string {
 // openNoFollowFn 安全打开文件实现（测试可注入"打开失败/文件被替换"故障）。
 var openNoFollowFn = openNoFollow
 
+// hashCopyFn 哈希读取拷贝实现（测试可注入"读取中途失败"故障）。
+var hashCopyFn = io.Copy
+
 func hashFileLimited(path string, maxBytes int64) (hash string, readBytes int64, validBytes int64, incomplete bool, err error) {
 	f, err := openNoFollowFn(path)
 	if err != nil {
@@ -369,7 +392,7 @@ func hashFileLimited(path string, maxBytes int64) (hash string, readBytes int64,
 	}
 	h := sha256.New()
 	// 最多读取 maxBytes 字节：读取量精确等于预算上限，不产生 +1 统计偏差。
-	n, err := io.Copy(h, io.LimitReader(f, maxBytes))
+	n, err := hashCopyFn(h, io.LimitReader(f, maxBytes))
 	readBytes = n
 	if err != nil {
 		return "", readBytes, 0, true, err

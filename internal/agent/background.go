@@ -47,6 +47,7 @@ func backgroundTaskAllowed(mode MonitorMode, task backgroundTask) bool {
 type backgroundScheduler struct {
 	mu              sync.Mutex
 	mode            MonitorMode
+	generation      uint64 // 预算轮次代号；每次重置轮次递增，防止旧租约污染新轮次计数
 	roundAt         time.Time
 	roundEntries    int
 	roundReadBytes  int64
@@ -67,6 +68,7 @@ type backgroundScheduler struct {
 // Settle 按实际读取量/耗时结算并释放未用额度；Release 在任务取消/失败时释放全部预留。
 type backgroundLease struct {
 	s            *backgroundScheduler
+	generation   uint64
 	task         backgroundTask
 	entries      int
 	reservedRead int64
@@ -95,15 +97,26 @@ func newBackgroundScheduler() *backgroundScheduler {
 	}
 }
 
+// newProductionBackgroundScheduler 返回使用生产默认预算的调度器（供集成测试隔离使用）。
+func newProductionBackgroundScheduler() *backgroundScheduler {
+	return newBackgroundScheduler()
+}
+
 // resetRoundLocked 重置单轮 I/O 预算；超过 roundWindow 时自动开启新一轮，
 // 避免主循环间隔较长时后台配额长期耗尽。调用方需持有 s.mu。
 func (s *backgroundScheduler) resetRoundLocked(now time.Time) {
 	if s.roundWindow > 0 && now.Sub(s.roundAt) >= s.roundWindow {
-		s.roundAt = now
-		s.roundEntries = 0
-		s.roundReadBytes = 0
-		s.roundDurationMS = 0
+		s.beginRoundLocked(now)
 	}
+}
+
+// beginRoundLocked 递增轮次代号并重置本轮预算。调用方需持有 s.mu。
+func (s *backgroundScheduler) beginRoundLocked(now time.Time) {
+	s.generation++
+	s.roundAt = now
+	s.roundEntries = 0
+	s.roundReadBytes = 0
+	s.roundDurationMS = 0
 }
 
 // limitsLocked 返回当前模式下的单轮条目/读取字节/耗时上限。调用方需持有 s.mu。
@@ -141,10 +154,7 @@ func (s *backgroundScheduler) SetMode(mode MonitorMode) {
 	}
 	s.mu.Lock()
 	s.mode = mode
-	s.roundAt = time.Now()
-	s.roundEntries = 0
-	s.roundReadBytes = 0
-	s.roundDurationMS = 0
+	s.beginRoundLocked(time.Now())
 	s.mu.Unlock()
 }
 
@@ -164,10 +174,7 @@ func (s *backgroundScheduler) BeginRound() {
 		return
 	}
 	s.mu.Lock()
-	s.roundAt = time.Now()
-	s.roundEntries = 0
-	s.roundReadBytes = 0
-	s.roundDurationMS = 0
+	s.beginRoundLocked(time.Now())
 	s.mu.Unlock()
 }
 
@@ -211,6 +218,7 @@ func (s *backgroundScheduler) Reserve(task backgroundTask, entries int, maxRead 
 	s.roundDurationMS += estimateMS
 	return &backgroundLease{
 		s:            s,
+		generation:   s.generation,
 		task:         task,
 		entries:      entries,
 		reservedRead: maxRead,
@@ -268,6 +276,10 @@ func (l *backgroundLease) ReserveRead(maxBytes int64) int64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.resetRoundLocked(time.Now())
+	// 租约属于旧轮次时不再向新轮次申请哈希读取预算（隔离仍已完成，仅跳过哈希）。
+	if l.generation != s.generation {
+		return 0
+	}
 	_, capRead, _ := s.limitsLocked()
 	rem := capRead - s.roundReadBytes
 	if rem < 0 {
@@ -283,6 +295,8 @@ func (l *backgroundLease) ReserveRead(maxBytes int64) int64 {
 
 // Settle 按真实读取字节与耗时结算任务预算，释放未使用的预留额度；
 // 条目配额在任务成功执行后保留消耗。实际耗时超过预估时计入超时次数。
+// 仅当租约 generation 与当前预算轮次一致时才修改本轮计数，避免跨轮次污染；
+// 累计统计始终更新，跨轮次执行的真实 I/O 仍如实上报。
 func (l *backgroundLease) Settle(readBytes int64, dur time.Duration) {
 	if l == nil || l.s == nil {
 		return
@@ -298,18 +312,20 @@ func (l *backgroundLease) Settle(readBytes int64, dur time.Duration) {
 	s.mu.Lock()
 	if !l.released {
 		l.released = true
-		s.roundReadBytes -= l.reservedRead
-		s.roundDurationMS -= l.reservedMS
-		if s.roundReadBytes < 0 {
-			s.roundReadBytes = 0
-		}
-		if s.roundDurationMS < 0 {
-			s.roundDurationMS = 0
-		}
-		s.roundReadBytes += readBytes
-		s.roundDurationMS += ms
-		if ms > l.reservedMS {
-			atomic.AddInt64(&s.timeoutTasks, 1)
+		if l.generation == s.generation {
+			s.roundReadBytes -= l.reservedRead
+			s.roundDurationMS -= l.reservedMS
+			if s.roundReadBytes < 0 {
+				s.roundReadBytes = 0
+			}
+			if s.roundDurationMS < 0 {
+				s.roundDurationMS = 0
+			}
+			s.roundReadBytes += readBytes
+			s.roundDurationMS += ms
+			if ms > l.reservedMS {
+				atomic.AddInt64(&s.timeoutTasks, 1)
+			}
 		}
 	}
 	s.mu.Unlock()
@@ -321,7 +337,8 @@ func (l *backgroundLease) Settle(readBytes int64, dur time.Duration) {
 	}
 }
 
-// Release 在任务失败/取消时释放全部未结算的预留额度（含条目）。
+// Release 在任务失败/取消时释放全部未结算的预留额度（含条目）；
+// 仅当 generation 与当前轮次一致时才修改本轮计数。
 func (l *backgroundLease) Release() {
 	if l == nil || l.s == nil {
 		return
@@ -330,17 +347,19 @@ func (l *backgroundLease) Release() {
 	s.mu.Lock()
 	if !l.released {
 		l.released = true
-		s.roundEntries -= l.entries
-		s.roundReadBytes -= l.reservedRead
-		s.roundDurationMS -= l.reservedMS
-		if s.roundEntries < 0 {
-			s.roundEntries = 0
-		}
-		if s.roundReadBytes < 0 {
-			s.roundReadBytes = 0
-		}
-		if s.roundDurationMS < 0 {
-			s.roundDurationMS = 0
+		if l.generation == s.generation {
+			s.roundEntries -= l.entries
+			s.roundReadBytes -= l.reservedRead
+			s.roundDurationMS -= l.reservedMS
+			if s.roundEntries < 0 {
+				s.roundEntries = 0
+			}
+			if s.roundReadBytes < 0 {
+				s.roundReadBytes = 0
+			}
+			if s.roundDurationMS < 0 {
+				s.roundDurationMS = 0
+			}
 		}
 	}
 	s.mu.Unlock()
