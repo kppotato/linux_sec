@@ -783,7 +783,8 @@ func drainSpoolWithAck(ctx context.Context, opt Options, maxFiles int) (int, []s
 			var ar model.AnomalyReport
 			if err := json.Unmarshal(data, &ar); err != nil {
 				// 文件校验通过但结构不兼容/损坏：隔离并记录原因，避免永久积压反复解析。
-				spoolQuarantine(opt.SpoolDir, path, "JSON 解析失败（报告结构不兼容或损坏）: "+err.Error())
+				// 同样受本轮隔离数量/哈希预算约束，预算耗尽时保留文件待下轮处理。
+				spoolQuarantineBudget(opt.SpoolDir, path, "JSON 解析失败（报告结构不兼容或损坏）: "+err.Error(), qBudget)
 				continue
 			}
 			if err := pushAnomalies(ctx, opt, &ar); err != nil {
@@ -803,7 +804,7 @@ func drainSpoolWithAck(ctx context.Context, opt Options, maxFiles int) (int, []s
 		if strings.HasPrefix(name, "incident-") {
 			var ir model.IncidentReport
 			if err := json.Unmarshal(data, &ir); err != nil {
-				spoolQuarantine(opt.SpoolDir, path, "JSON 解析失败（入侵节点报告结构不兼容或损坏）: "+err.Error())
+				spoolQuarantineBudget(opt.SpoolDir, path, "JSON 解析失败（入侵节点报告结构不兼容或损坏）: "+err.Error(), qBudget)
 				continue
 			}
 			if err := pushIncidents(ctx, opt, &ir); err != nil {
@@ -818,7 +819,7 @@ func drainSpoolWithAck(ctx context.Context, opt Options, maxFiles int) (int, []s
 		}
 		var rep model.AgentReport
 		if err := json.Unmarshal(data, &rep); err != nil {
-			spoolQuarantine(opt.SpoolDir, path, "JSON 解析失败（完整报告结构不兼容或损坏）: "+err.Error())
+			spoolQuarantineBudget(opt.SpoolDir, path, "JSON 解析失败（完整报告结构不兼容或损坏）: "+err.Error(), qBudget)
 			continue
 		}
 		rep.Trigger = "retry"
@@ -881,6 +882,7 @@ func buildAgentHealth(now time.Time, opt Options, tailer *behavior.AuditTailer, 
 	ah.SpoolDeleteSyncFailed = st.DeleteSyncFailed
 	ah.SpoolMissing = st.Missing
 	ah.SpoolOversized = st.Oversized
+	ah.QuarantineAtomicMoveUnsupported = QuarantineAtomicMoveUnsupported()
 	// 清理不确定是"当前状态"：最近一次删除目录同步失败后尚无成功同步才为 true，后续成功即恢复；
 	// 累计失败次数仅作历史指标，不代表当前仍未清理完成。
 	spUncertain, spFailAt, spSuccAt := spoolCleanupStatus()

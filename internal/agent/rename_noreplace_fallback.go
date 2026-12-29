@@ -1,7 +1,6 @@
 package agent
 
 import (
-	"errors"
 	"fmt"
 	"os"
 )
@@ -31,5 +30,5 @@ func renameNoReplaceFallback(src, dst string) error {
 	} else if !os.IsNotExist(err) {
 		return err
 	}
-	return errors.New("文件系统不支持硬链接，无法保证原子 no-replace 隔离移动（保留源文件不覆盖）")
+	return errNoAtomicMoveUnsupported
 }
