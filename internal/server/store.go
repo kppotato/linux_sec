@@ -410,12 +410,10 @@ func (s *Store) SearchFindings(severity, check, agentID, query string, limit int
 	return out
 }
 
+// atomicWrite writes through an exclusive same-directory temporary file, fsyncs its contents,
+// atomically renames it over the destination, then fsyncs the parent directory.
 func atomicWrite(path string, data []byte) error {
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
+	return atomicWritePrivate(path, data)
 }
 
 func safeName(s string) string {

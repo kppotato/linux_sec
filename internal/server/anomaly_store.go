@@ -30,15 +30,17 @@ type anomalyFile struct {
 // AnomalyStore 异常优先存储：每台主机一个状态文件 + 一个异常记录文件，
 // 心跳只更新主机状态，异常上报只追加/更新该主机的异常记录，写入量为 KB 级。
 type AnomalyStore struct {
-	mu                sync.RWMutex
-	incidentApplyMu   sync.Mutex // 串行化 incident 持久化与关闭后的主机统计同步
-	dir               string
-	hosts             map[string]*model.HostState
-	hostDirty         map[string]bool // 主机统计快照待重试的 Agent
-	writeHostSnapshot func(path string, data []byte) error
-	files             map[string]*anomalyFile
-	inc               *incidentStore
-	online            time.Duration
+	mu                    sync.RWMutex
+	incidentApplyMu       sync.Mutex // 串行化 incident 持久化与关闭后的主机统计同步
+	dir                   string
+	hosts                 map[string]*model.HostState
+	hostDirty             map[string]bool // 主机统计快照待重试的 Agent
+	writeHostSnapshot     func(path string, data []byte) error
+	files                 map[string]*anomalyFile
+	inc                   *incidentStore
+	incidentCommits       map[string]incidentCommitRecord
+	writeIncidentCommitFn func(path string, data []byte) error
+	online                time.Duration
 }
 
 // NewAnomalyStore 打开/初始化异常存储。
@@ -54,24 +56,34 @@ func NewAnomalyStore(dir string, onlineWindow time.Duration) (*AnomalyStore, err
 			return nil, err
 		}
 	}
-	inc, err := newIncidentStore(filepath.Join(dir, "incidents"))
+	// Durable incident transactions are coordinated with host snapshots and their commit journal;
+	// do not let a background writer persist an incident snapshot outside that protocol.
+	inc, err := newIncidentStoreWithInterval(filepath.Join(dir, "incidents"), 0)
 	if err != nil {
 		return nil, err
 	}
 	s := &AnomalyStore{
-		dir:               dir,
-		hosts:             map[string]*model.HostState{},
-		hostDirty:         map[string]bool{},
-		writeHostSnapshot: atomicWrite,
-		files:             map[string]*anomalyFile{},
-		inc:               inc,
-		online:            onlineWindow,
+		dir:                   dir,
+		hosts:                 map[string]*model.HostState{},
+		hostDirty:             map[string]bool{},
+		writeHostSnapshot:     atomicWrite,
+		files:                 map[string]*anomalyFile{},
+		inc:                   inc,
+		incidentCommits:       map[string]incidentCommitRecord{},
+		writeIncidentCommitFn: atomicWritePrivate,
+		online:                onlineWindow,
 	}
 	if err := s.load(); err != nil {
 		if shutdownErr := inc.Shutdown(); shutdownErr != nil {
 			err = errors.Join(err, fmt.Errorf("关闭入侵节点存储失败: %w", shutdownErr))
 		}
 		return nil, fmt.Errorf("加载服务端主机/异常数据失败: %w", err)
+	}
+	if err := s.reconcileIncidentCommits(); err != nil {
+		if shutdownErr := inc.Shutdown(); shutdownErr != nil {
+			err = errors.Join(err, fmt.Errorf("关闭入侵节点存储失败: %w", shutdownErr))
+		}
+		return nil, fmt.Errorf("入侵/主机快照提交恢复校验失败，拒绝启动: %w", err)
 	}
 	return s, nil
 }
@@ -238,6 +250,15 @@ func (s *AnomalyStore) ApplyHeartbeat(hb *model.Heartbeat) error {
 	if hb == nil || hb.AgentID == "" {
 		return fmt.Errorf("无效心跳：缺少 agent_id")
 	}
+	s.incidentApplyMu.Lock()
+	defer s.incidentApplyMu.Unlock()
+	if err := s.resumeIncidentCommit(hb.AgentID, false); err != nil {
+		return fmt.Errorf("该 Agent 有未完成的入侵快照提交，拒绝覆盖主机状态: %w", err)
+	}
+	activeIncidents, unknownIncidents := 0, 0
+	if s.inc != nil {
+		activeIncidents, unknownIncidents = s.inc.Stats(hb.AgentID)
+	}
 	now := hb.SentAt
 	if now.IsZero() {
 		now = time.Now()
@@ -262,8 +283,10 @@ func (s *AnomalyStore) ApplyHeartbeat(hb *model.Heartbeat) error {
 	h.Score = hb.Score
 	h.Grade = hb.Grade
 	h.Summary = hb.Summary
-	h.ActiveIncidents = hb.ActiveIncidents
-	h.UnknownIncidents = hb.UnknownIncidents
+	h.ReportedActiveIncidents = hb.ActiveIncidents
+	h.ReportedUnknownIncidents = hb.UnknownIncidents
+	h.ActiveIncidents = activeIncidents
+	h.UnknownIncidents = unknownIncidents
 	if hb.CollectStatus != nil {
 		cs := *hb.CollectStatus
 		h.CollectStatus = &cs
@@ -273,36 +296,53 @@ func (s *AnomalyStore) ApplyHeartbeat(hb *model.Heartbeat) error {
 	return s.flushHostLocked(hb.AgentID)
 }
 
-// ApplyIncidents 持久化入侵节点与主机统计快照后才允许调用方返回 durable ACK。
-// 两个文件不是一个原子事务；若第二份快照失败，错误会明确标记部分提交，重试按 IncidentID 幂等合并。
+// ApplyIncidents 以 pending journal → 入侵快照 → 主机快照 → committed journal 的顺序提交。
+// durable ACK 只在提交记录和两份快照都可证明一致后返回；任何中间错误都要求重试/启动恢复。
 func (s *AnomalyStore) ApplyIncidents(rep *model.IncidentReport) (accepted int, err error) {
+	if rep == nil || rep.AgentID == "" {
+		return 0, fmt.Errorf("无效入侵上报：缺少 agent_id")
+	}
 	s.incidentApplyMu.Lock()
 	defer s.incidentApplyMu.Unlock()
 	if s.inc == nil {
 		return 0, fmt.Errorf("incident store not initialized")
 	}
-	accepted, err = s.inc.Apply(rep)
+	if err := s.resumeIncidentCommit(rep.AgentID, false); err != nil {
+		return 0, fmt.Errorf("恢复此前未完成的入侵提交失败: %w", err)
+	}
+	if err := s.ensureCommitBaseline(rep.AgentID); err != nil {
+		return 0, err
+	}
+
+	s.inc.mu.Lock()
+	defer s.inc.mu.Unlock()
+	backup, err := s.inc.backupAgentLocked(rep.AgentID)
+	if err != nil {
+		return 0, fmt.Errorf("备份 Agent 入侵内存状态失败: %w", err)
+	}
+	accepted, err = s.inc.applyLocked(rep)
 	if err != nil {
 		return accepted, err
 	}
-	if err := s.inc.FlushAgent(rep.AgentID); err != nil {
-		return accepted, fmt.Errorf("入侵事件已接收但尚未确认持久化: %w", err)
-	}
-	active, unknown := s.inc.Stats(rep.AgentID)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	h := s.hostLocked(rep.AgentID, time.Now())
-	h.ActiveIncidents = active
-	h.UnknownIncidents = unknown
-	if err := s.flushHostLocked(rep.AgentID); err != nil {
-		return accepted, fmt.Errorf("入侵节点快照已持久化，但主机统计快照失败（部分提交，重试可恢复）: %w", err)
+	if err := s.persistIncidentMutationLocked(rep.AgentID, backup); err != nil {
+		return accepted, err
 	}
 	return accepted, nil
 }
 
-// Flush 重试所有待写入的入侵节点和主机统计快照。
+// Flush 恢复 pending 提交后，再重试剩余待写入的入侵节点和主机快照。
 func (s *AnomalyStore) Flush() error {
+	s.incidentApplyMu.Lock()
+	defer s.incidentApplyMu.Unlock()
 	var errs []error
+	for agentID := range s.incidentCommits {
+		if err := s.resumeIncidentCommit(agentID, false); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
 	if s.inc != nil {
 		if err := s.inc.Flush(); err != nil {
 			errs = append(errs, err)
@@ -319,17 +359,26 @@ func (s *AnomalyStore) Flush() error {
 
 // Close 停止后台刷盘并重试落盘所有剩余数据；最终持久化失败会返回错误。
 func (s *AnomalyStore) Close() error {
+	s.incidentApplyMu.Lock()
+	defer s.incidentApplyMu.Unlock()
 	var errs []error
-	if s.inc != nil {
+	for agentID := range s.incidentCommits {
+		if err := s.resumeIncidentCommit(agentID, false); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if len(errs) == 0 && s.inc != nil {
 		if err := s.inc.Shutdown(); err != nil {
 			errs = append(errs, err)
 		}
 	}
-	s.mu.Lock()
-	err := s.flushDirtyHostsLocked()
-	s.mu.Unlock()
-	if err != nil {
-		errs = append(errs, err)
+	if len(errs) == 0 {
+		s.mu.Lock()
+		err := s.flushDirtyHostsLocked()
+		s.mu.Unlock()
+		if err != nil {
+			errs = append(errs, err)
+		}
 	}
 	return errors.Join(errs...)
 }
@@ -357,26 +406,40 @@ func (s *AnomalyStore) CloseOperationID(agentID, incidentID string) string {
 	return s.inc.CloseOperationID(agentID, incidentID)
 }
 
-// CloseIncident 人工关闭入侵节点。持久化失败时返回错误，不报告成功。
+// CloseIncident 人工关闭入侵节点。关闭状态、主机统计与提交序号采用同一恢复协议。
 func (s *AnomalyStore) CloseIncident(agentID, id, by, reason string, operationIDs ...string) (model.IntrusionNode, bool, error) {
 	s.incidentApplyMu.Lock()
 	defer s.incidentApplyMu.Unlock()
 	if s.inc == nil {
 		return model.IntrusionNode{}, false, errors.New("入侵节点存储不可用")
 	}
-	n, ok, err := s.inc.Close(agentID, id, by, reason, time.Now(), operationIDs...)
-	if err != nil || !ok {
-		return n, ok, err
+	before, found := s.inc.Get(agentID, id)
+	if !found {
+		return model.IntrusionNode{}, false, nil
 	}
-	active, unknown := s.inc.Stats(n.AgentID)
-	s.mu.Lock()
-	h := s.hostLocked(n.AgentID, time.Now())
-	h.ActiveIncidents = active
-	h.UnknownIncidents = unknown
-	hostErr := s.flushHostLocked(n.AgentID)
-	s.mu.Unlock()
-	if hostErr != nil {
-		return n, true, fmt.Errorf("入侵节点关闭已持久化，但主机统计快照失败（部分提交，需重试）: %w", hostErr)
+	transactionAgent := before.AgentID
+	if err := s.resumeIncidentCommit(transactionAgent, false); err != nil {
+		return model.IntrusionNode{}, false, fmt.Errorf("恢复此前未完成的入侵提交失败: %w", err)
+	}
+	if err := s.ensureCommitBaseline(transactionAgent); err != nil {
+		return model.IntrusionNode{}, false, err
+	}
+	operationID := ""
+	if len(operationIDs) > 0 {
+		operationID = operationIDs[0]
+	}
+	s.inc.mu.Lock()
+	defer s.inc.mu.Unlock()
+	backup, err := s.inc.backupAgentLocked(transactionAgent)
+	if err != nil {
+		return model.IntrusionNode{}, false, fmt.Errorf("备份 Agent 入侵内存状态失败: %w", err)
+	}
+	n, ok, changed := s.inc.closeMutationLocked(transactionAgent, id, by, reason, time.Now(), operationID)
+	if !ok || !changed {
+		return n, ok, nil
+	}
+	if err := s.persistIncidentMutationLocked(transactionAgent, backup); err != nil {
+		return model.IntrusionNode{}, true, err
 	}
 	return n, true, nil
 }
@@ -385,6 +448,11 @@ func (s *AnomalyStore) CloseIncident(agentID, id, by, reason string, operationID
 func (s *AnomalyStore) ApplyAnomalies(rep *model.AnomalyReport) (accepted int, err error) {
 	if rep == nil || rep.AgentID == "" {
 		return 0, fmt.Errorf("无效异常上报：缺少 agent_id")
+	}
+	s.incidentApplyMu.Lock()
+	defer s.incidentApplyMu.Unlock()
+	if err := s.resumeIncidentCommit(rep.AgentID, false); err != nil {
+		return 0, fmt.Errorf("该 Agent 有未完成的入侵快照提交，拒绝写入主机快照: %w", err)
 	}
 	now := rep.SentAt
 	if now.IsZero() {

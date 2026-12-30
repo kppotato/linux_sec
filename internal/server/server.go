@@ -72,7 +72,7 @@ func (t *httpConnTracker) ConnState(conn net.Conn, state http.ConnState) {
 	switch state {
 	case http.StateNew:
 		t.conns[conn] = struct{}{}
-	case http.StateClosed:
+	case http.StateClosed, http.StateHijacked:
 		delete(t.conns, conn)
 		t.cond.Broadcast()
 	}

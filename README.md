@@ -215,7 +215,7 @@ install -m 640 deploy/sentinel-audit.rules /etc/audit/rules.d/sentinel.rules && 
    - **高危独立预算**（`spool_high_max_bytes`，默认 32MB）：先检查高危独立预算，满时**直接拒绝且不先淘汰普通事件**；高危写入只淘汰可丢弃的普通事件，**绝不淘汰其他未确认高危事件**；累计 `spool_high_dropped_total`（显式告警，不声称绝对不丢）。
    - **损坏/无法解析不删除、不永久积压**：校验失败文件移入 `<spool>/quarantine/`（统一隔离流程）并累计 `spool_quarantined_total`；隔离失败（文件仍在原目录）时保留容量索引（按高危保护、不参与淘汰）；补发时 payload hash 通过但 JSON 解析失败/结构不兼容的文件同样隔离（记录原因）——**所有 spool 隔离入口（含解析失败）统一经过本轮隔离数量/哈希预算**，预算耗尽时保留文件待下轮，不再 `continue` 无限重试；服务端暂时不可用才保留重试。
    - **批量删除目录同步**：补发成功删除文件后统一 fsync spool 目录一次（不逐文件同步），失败累计 `spool_delete_sync_failed_total`；服务端需对事件 ID / IncidentID 幂等以兜底重启后重复上报。
-   - **责任交接清晰**：高危上报失败写入 spool 后**不 ACK WAL**；`/api/v1/agent/incident` 仅在事件快照与主机统计快照分别完成持久化后返回 `ack: "durable"`。Agent 必须解析并确认该值才删除 spool、返回事件 ID 并 ACK 对应 WAL；HTTP 2xx、`ack: "received"`、缺少 ACK、格式错误或服务端错误均保留 spool/WAL。旧服务端不提供 durable ACK 时会安全地持续重试，不会误删本地证据。
+   - **责任交接清晰**：高危上报失败写入 spool 后**不 ACK WAL**；`/api/v1/agent/incident` 仅在 pending journal、事件快照、主机统计快照和 committed journal 全部完成持久化后返回 `ack: "durable"`。Agent 必须解析并确认该值才删除 spool、返回事件 ID 并 ACK 对应 WAL；HTTP 2xx、`ack: "received"`、缺少 ACK、格式错误或服务端错误均保留 spool/WAL。旧服务端不提供 durable ACK 时会安全地持续重试，不会误删本地证据。
    - **增量容量索引**：首次访问校验一次目录，之后写入/删除增量维护容量，按 5 分钟或 1024 次操作定期校准；单次写入最多淘汰 32 个普通文件，避免积压恢复时集中删除造成 I/O 尖峰。
    - `<state-dir>/baseline/YYYY-MM-DD.json` 每天写一份完整巡检报告、仅留本地 7 天；`anomalies.json` 持久化异常状态机；入侵节点待确认 ID 持久化，仅上报成功或 spool 成功才 ACK。
 4. **异常优先上报与幂等**
@@ -255,15 +255,16 @@ install -m 640 deploy/sentinel-audit.rules /etc/audit/rules.d/sentinel.rules && 
 
 中心化只存**异常与最新状态**，不存全量原始巡检报告（报告仅在被检机本地每日留一份）：500 台规模稳态约 5~30MB、日写入 <10MB。
 
-- `data/hosts/<agent>.json`：最新主机画像、评分、在线状态、活动异常数、被控制原因。
+- `data/hosts/<agent>.json`：最新主机画像、评分、在线状态、权威活动入侵数与被控制原因；心跳中的 Agent 入侵数只保存为 `reported_active_incidents` / `reported_unknown_incidents` 参考值，不覆盖服务端统计。
 - `data/anomalies/<agent>.json`：异常记录（每台 ≤200 条，优先淘汰已恢复/超 30 天）+ 最近 300 个 `event_id` 幂等记录。
-- `data/incidents/<agent>.json`：入侵节点时间线，单次上报 ≤100 节点、单节点证据序列化 ≤64KB（保证 UTF-8 完整，超限裁剪最旧证据）；后台 500ms 刷盘用于兜底，Agent 入侵上报会强制同步写入事件快照和独立的主机统计快照后才返回 `ack: "durable"`。两份文件不是跨文件原子事务：第二份失败时返回 5xx、不发 durable ACK、保留 host dirty 供 Flush/Close 重试；Agent 幂等重试。人工关闭同步落盘；关闭后出现新 EventID 或 Count 增长时重新打开。
+- `data/incidents/<agent>.json`：入侵节点时间线，单次上报 ≤100 节点、单节点证据序列化 ≤64KB（保证 UTF-8 完整，超限裁剪最旧证据）；每次事件上报和人工关闭采用 pending journal → incident 快照 → host 快照 → committed journal 的顺序。`data/incident-commits/<agent>.json` 记录服务端分配的事件提交序号、两份快照版本、incident 快照 SHA-256 和待恢复的 host 快照。只有完成整个顺序后才返回 `ack: "durable"`。启动时比较版本与摘要：若 pending 证明 incident 已写入但 host 尚未完成，会按 journal 中快照恢复 host 并完成提交；若能证明数据写入未开始则清除 pending、让 Agent 重试；其他不一致/缺失/损坏均拒绝启动。Agent 收到错误或无 durable ACK 时保留 spool/WAL 并幂等重试。
+- 服务端业务快照与提交记录使用同目录独占临时文件，完整写入后 fsync 文件、原子 rename、再 fsync 父目录；临时文件权限为 `0600`，目标符号链接由 rename 替换链接目录项而不是跟随到其指向文件。校验与 rename 之间仍依赖数据目录权限边界，生产目录应仅允许运行用户/root 管理。该 SHA-256 用于识别崩溃恢复中的版本错配，不是独立信任锚，也不防止能同时改写数据目录和提交记录的 root 攻击者。生产目标 Linux；Windows 开发构建的目录同步遵从平台语义，不作为生产掉电持久性验证。
 - 可选旧报告存储：`data/agents.json`、`data/index.json`、`data/reports/<agent>/<reportID>.json`（仅 `--full-report` 时产生）。
 - 安全凭据与审计：`data/agent-credentials.json`（`0600`，仅存 TokenHash / Enabled / CreatedAt / UpdatedAt / LastSeen / RevokedAt / ExpiresAt / LastOperationID，不存 Token 明文）、`data/incidents/<agent>.json` 原子快照含事件关闭操作 ID、`data/security-audit.jsonl` + `data/security-audit.jsonl.state`（均 `0600`、哈希链、逐条 fsync，记录事件关闭与凭据管理操作；哈希链不等同于 root 不可篡改，远端存储需外接实现）。
 
 ### 业务数据损坏时的启动保护
 
-服务启动会严格加载 `data/hosts/`、`data/anomalies/` 与 `data/incidents/` 中的 Agent 快照。文件读取失败、非普通文件、JSON 解析失败、必要数组结构缺失/类型错误、关键记录无效，或文件名 Agent 与文件内部 AgentID 不一致，都会报告具体文件路径和 Agent 标识并拒绝正常启动；不会把故障当作空数据，也不会以空 Store 接收后续上报并覆盖原文件。加载失败时原业务文件保留不动，其他 Agent 的文件也不会因启动失败而被批量重写。文件通过一次安全打开后，在同一文件句柄上完成类型检查与读取：Linux 使用 `O_NOFOLLOW`，Windows 拒绝重解析点，避免先检查路径、再打开读取期间被替换为链接的竞态。
+服务启动会严格加载 `data/hosts/`、`data/anomalies/`、`data/incidents/` 与 `data/incident-commits/` 中的 Agent 快照/提交记录。文件读取失败、非普通文件、JSON 解析失败、必要数组结构缺失/类型错误、关键记录无效，或文件名 Agent 与文件内部 AgentID 不一致，都会报告具体文件路径和 Agent 标识并拒绝正常启动；不会把故障当作空数据，也不会以空 Store 接收后续上报并覆盖原文件。启动还会按 pending 记录校验提交序号、incident 摘要和两份快照版本，能够证明的中间状态才自动恢复，无法证明的状态 fail-closed。加载失败时原业务文件保留不动，其他 Agent 的文件也不会因启动失败而被批量重写。文件通过一次安全打开后，在同一文件句柄上完成类型检查与读取：Linux 使用 `O_NOFOLLOW`，Windows 拒绝重解析点，避免先检查路径、再打开读取期间被替换为链接的竞态。
 
 遇到该错误时，应先停止重试写入并备份整个 `data/`（包括业务快照及 `security-audit.jsonl`、`.state`），根据日志定位文件后从可信备份恢复或由运维人员核对修复，再重新启动。不要删除损坏文件、清空审计日志或用空 JSON 替换证据。当前校验可发现结构损坏、关键字段错误和 Agent 身份错配；它不是业务快照的数字签名机制，无法单独证明一个语法和结构都有效的 JSON 内容未被有意改写。单独保存的摘要若与快照、审计链处于同一可写信任域，也不能抵御有权同时改写这些文件的攻击者；有意义的密码学完整性需要独立密钥/外部信任锚（例如受限密钥服务或远端不可变审计），需先明确威胁模型与密钥生命周期后再实施。
 

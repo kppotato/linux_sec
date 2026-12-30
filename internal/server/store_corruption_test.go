@@ -6,12 +6,47 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
 	"mtime.com/linux_Sentinel_Sec/internal/model"
 )
+
+func TestAtomicWriteReplacesSymlinkWithoutFollowingTarget(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target.json")
+	link := filepath.Join(dir, "snapshot.json")
+	if err := os.WriteFile(target, []byte("original target"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("当前系统/账户不支持创建符号链接: %v", err)
+	}
+	want := []byte("new snapshot")
+	if err := atomicWrite(link, want); err != nil {
+		t.Fatalf("原子替换符号链接目录项失败: %v", err)
+	}
+	info, err := os.Lstat(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		t.Fatal("目标路径仍是符号链接，原子替换没有替换目录项")
+	}
+	got, err := os.ReadFile(link)
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("替换后的快照内容错误: got=%q err=%v", got, err)
+	}
+	targetData, err := os.ReadFile(target)
+	if err != nil || string(targetData) != "original target" {
+		t.Fatalf("原子写不得跟随目标路径覆盖链接指向文件: got=%q err=%v", targetData, err)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
+		t.Fatalf("业务快照必须使用 0600 权限，实际 %04o", info.Mode().Perm())
+	}
+}
 
 func writeIncidentStoreSnapshot(t *testing.T, dir, agentID, incidentID string) string {
 	t.Helper()

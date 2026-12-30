@@ -88,27 +88,31 @@ type AnomalyRecord struct {
 
 // HostState 服务端保存的主机状态（每台一个文件，心跳/异常上报时更新）。
 type HostState struct {
-	ID                string         `json:"id"`
-	Hostname          string         `json:"hostname"`
-	AgentVersion      string         `json:"agent_version,omitempty"`
-	Tags              []string       `json:"tags,omitempty"`
-	Runtime           RuntimeInfo    `json:"runtime"`
-	System            SystemInfo     `json:"system"`
-	Score             int            `json:"score"`
-	Grade             string         `json:"grade,omitempty"`
-	Summary           Summary        `json:"summary"`
-	FirstSeen         time.Time      `json:"first_seen"`
-	LastSeen          time.Time      `json:"last_seen"`
-	Online            bool           `json:"online"`
-	ActiveAnomalies   int            `json:"active_anomalies"`
-	ResolvedAnomalies int            `json:"resolved_anomalies"`
-	CriticalAnomalies int            `json:"critical_anomalies,omitempty"`
-	ActiveIncidents   int            `json:"active_incidents,omitempty"`
-	UnknownIncidents  int            `json:"unknown_incidents,omitempty"`
-	CollectDegraded   bool           `json:"collect_degraded,omitempty"`
-	CollectStatus     *CollectStatus `json:"collect_status,omitempty"`
-	Compromised       bool           `json:"compromised"`
-	CompromiseReasons []string       `json:"compromise_reasons,omitempty"`
+	ID                       string         `json:"id"`
+	Hostname                 string         `json:"hostname"`
+	AgentVersion             string         `json:"agent_version,omitempty"`
+	Tags                     []string       `json:"tags,omitempty"`
+	Runtime                  RuntimeInfo    `json:"runtime"`
+	System                   SystemInfo     `json:"system"`
+	Score                    int            `json:"score"`
+	Grade                    string         `json:"grade,omitempty"`
+	Summary                  Summary        `json:"summary"`
+	FirstSeen                time.Time      `json:"first_seen"`
+	LastSeen                 time.Time      `json:"last_seen"`
+	Online                   bool           `json:"online"`
+	ActiveAnomalies          int            `json:"active_anomalies"`
+	ResolvedAnomalies        int            `json:"resolved_anomalies"`
+	CriticalAnomalies        int            `json:"critical_anomalies,omitempty"`
+	ActiveIncidents          int            `json:"active_incidents,omitempty"` // 服务端 incident Store 权威统计
+	UnknownIncidents         int            `json:"unknown_incidents,omitempty"`
+	ReportedActiveIncidents  int            `json:"reported_active_incidents,omitempty"` // 最近心跳中的 Agent 参考值
+	ReportedUnknownIncidents int            `json:"reported_unknown_incidents,omitempty"`
+	IncidentSnapshotVersion  uint64         `json:"incident_snapshot_version,omitempty"` // 与 incident 快照提交记录核对
+	HostSnapshotVersion      uint64         `json:"host_snapshot_version,omitempty"`     // 与 incident 快照配对的主机快照版本
+	CollectDegraded          bool           `json:"collect_degraded,omitempty"`
+	CollectStatus            *CollectStatus `json:"collect_status,omitempty"`
+	Compromised              bool           `json:"compromised"`
+	CompromiseReasons        []string       `json:"compromise_reasons,omitempty"`
 }
 
 // AnomalyOverview 服务端总览（异常优先视图）。

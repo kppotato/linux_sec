@@ -155,6 +155,47 @@ func TestIncidentFlow(t *testing.T) {
 	}
 }
 
+func TestHeartbeatIncidentCountsAreReferencesOnly(t *testing.T) {
+	_, astore, _ := newTestServer(t, "secret-token")
+	now := time.Now()
+	node := sampleIncident("inc-count-authority", model.StateUnknown, now)
+	node.AgentID = "count-authority"
+	report := model.IncidentReport{
+		AgentID: "count-authority",
+		SentAt:  now,
+		Nodes:   []model.IntrusionNode{node},
+	}
+	if _, err := astore.ApplyIncidents(&report); err != nil {
+		t.Fatal(err)
+	}
+	if err := astore.ApplyHeartbeat(&model.Heartbeat{
+		AgentID: "count-authority", SentAt: now.Add(time.Second),
+		ActiveIncidents: 900, UnknownIncidents: 800,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	host, _, ok := astore.GetHost("count-authority")
+	if !ok || host.ActiveIncidents != 1 || host.UnknownIncidents != 1 ||
+		host.ReportedActiveIncidents != 900 || host.ReportedUnknownIncidents != 800 {
+		t.Fatalf("心跳只能更新参考计数，服务端 Store 计数必须权威: %+v", host)
+	}
+
+	if _, ok, err := astore.CloseIncident("count-authority", "inc-count-authority", "tester", "closed"); err != nil || !ok {
+		t.Fatalf("关闭入侵节点失败: ok=%v err=%v", ok, err)
+	}
+	if err := astore.ApplyHeartbeat(&model.Heartbeat{
+		AgentID: "count-authority", SentAt: now.Add(2 * time.Second),
+		ActiveIncidents: 900, UnknownIncidents: 800,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	host, _, ok = astore.GetHost("count-authority")
+	if !ok || host.ActiveIncidents != 0 || host.UnknownIncidents != 0 ||
+		host.ReportedActiveIncidents != 900 || host.ReportedUnknownIncidents != 800 {
+		t.Fatalf("心跳不得覆盖关闭后的服务端权威计数: %+v", host)
+	}
+}
+
 func TestHeartbeatCollectStatus(t *testing.T) {
 	_, astore, srv := newTestServer(t, "secret-token")
 	hb := model.Heartbeat{

@@ -549,3 +549,23 @@ func TestShutdownHTTPServerWaitsForHandlersBeforeStorageClose(t *testing.T) {
 		t.Fatalf("超时应记录强制关闭动作: %s", stderr.String())
 	}
 }
+
+func TestHTTPConnTrackerRemovesHijackedConnections(t *testing.T) {
+	tracker := newHTTPConnTracker()
+	conn, peer := net.Pipe()
+	defer conn.Close()
+	defer peer.Close()
+
+	tracker.ConnState(conn, http.StateNew)
+	done := make(chan struct{})
+	go func() {
+		tracker.Wait()
+		close(done)
+	}()
+	tracker.ConnState(conn, http.StateHijacked)
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("StateHijacked 后连接仍留在 tracker，Wait 永久阻塞")
+	}
+}

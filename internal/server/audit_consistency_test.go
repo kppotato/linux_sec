@@ -442,6 +442,17 @@ func TestReconcileMismatchAndUnknownRemainPending(t *testing.T) {
 				return
 			}
 			astore, err := NewAnomalyStore(dataDir, 10*time.Minute)
+			if tc.name == "missing_business_data_file" {
+				if err == nil {
+					_ = astore.Close()
+					t.Fatal("提交记录指向的入侵快照缺失时必须 fail-closed")
+				}
+				pending, pendingErr := audit.PendingIntents()
+				if pendingErr != nil || len(pending) != 1 {
+					t.Fatalf("快照缺失不得清除审计 intent: pending=%d err=%v", len(pending), pendingErr)
+				}
+				return
+			}
 			if err != nil {
 				t.Fatal(err)
 			}

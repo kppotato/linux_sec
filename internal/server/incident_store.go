@@ -34,6 +34,7 @@ type incidentStore struct {
 	mu            sync.RWMutex
 	dir           string
 	nodes         map[string][]*model.IntrusionNode // agentID -> nodes
+	versions      map[string]uint64                 // agentID -> durable snapshot version
 	closeOps      map[string]map[string]string      // agentID -> incidentID -> 审计操作 ID
 	dirty         map[string]bool                   // 待刷盘的主机
 	writeSnapshot func(path string, data []byte) error
@@ -55,6 +56,7 @@ func newIncidentStoreWithInterval(dir string, interval time.Duration) (*incident
 	s := &incidentStore{
 		dir:           dir,
 		nodes:         map[string][]*model.IntrusionNode{},
+		versions:      map[string]uint64{},
 		closeOps:      map[string]map[string]string{},
 		dirty:         map[string]bool{},
 		writeSnapshot: atomicWritePrivate,
@@ -207,6 +209,7 @@ func (s *incidentStore) load() error {
 		}
 		var f struct {
 			AgentID  string                 `json:"agent_id"`
+			Version  uint64                 `json:"snapshot_version,omitempty"`
 			Nodes    []*model.IntrusionNode `json:"nodes"`
 			CloseOps map[string]string      `json:"close_ops,omitempty"`
 		}
@@ -246,6 +249,7 @@ func (s *incidentStore) load() error {
 			}
 		}
 		s.nodes[agentID] = valid
+		s.versions[agentID] = f.Version
 		if len(f.CloseOps) > 0 {
 			s.closeOps[agentID] = f.CloseOps
 		}
@@ -253,7 +257,7 @@ func (s *incidentStore) load() error {
 	return nil
 }
 
-func (s *incidentStore) flushLocked(agentID string) error {
+func (s *incidentStore) snapshotDataLocked(agentID string, version uint64) ([]byte, error) {
 	nodes := s.nodes[agentID]
 	if nodes == nil {
 		nodes = []*model.IntrusionNode{}
@@ -264,11 +268,16 @@ func (s *incidentStore) flushLocked(agentID string) error {
 			ops[n.IncidentID] = opID
 		}
 	}
-	data, err := json.MarshalIndent(struct {
+	return json.MarshalIndent(struct {
 		AgentID  string                 `json:"agent_id"`
+		Version  uint64                 `json:"snapshot_version,omitempty"`
 		Nodes    []*model.IntrusionNode `json:"nodes"`
 		CloseOps map[string]string      `json:"close_ops,omitempty"`
-	}{AgentID: agentID, Nodes: nodes, CloseOps: ops}, "", "  ")
+	}{AgentID: agentID, Version: version, Nodes: nodes, CloseOps: ops}, "", "  ")
+}
+
+func (s *incidentStore) flushLocked(agentID string) error {
+	data, err := s.snapshotDataLocked(agentID, s.versions[agentID])
 	if err != nil {
 		return err
 	}
@@ -282,8 +291,8 @@ func (s *incidentStore) flushLocked(agentID string) error {
 	return write(s.path(agentID), data)
 }
 
-// Apply 应用一批入侵节点增量（新建/追加信号/状态变化），返回处理的节点数。
-func (s *incidentStore) Apply(rep *model.IncidentReport) (accepted int, err error) {
+// applyLocked 应用入侵增量；调用方必须持有 s.mu。
+func (s *incidentStore) applyLocked(rep *model.IncidentReport) (accepted int, err error) {
 	if rep == nil || rep.AgentID == "" {
 		return 0, os.ErrInvalid
 	}
@@ -291,8 +300,6 @@ func (s *incidentStore) Apply(rep *model.IncidentReport) (accepted int, err erro
 	if now.IsZero() {
 		now = time.Now()
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	list := s.nodes[rep.AgentID]
 	byID := map[string]*model.IntrusionNode{}
 	for _, n := range list {
@@ -340,7 +347,18 @@ func (s *incidentStore) Apply(rep *model.IncidentReport) (accepted int, err erro
 	list = pruneIncidents(list, now)
 	s.nodes[rep.AgentID] = list
 	s.dirty[rep.AgentID] = true
-	if s.flushInterval <= 0 {
+	return accepted, nil
+}
+
+// Apply 应用一批入侵节点增量（新建/追加信号/状态变化），返回处理的节点数。
+func (s *incidentStore) Apply(rep *model.IncidentReport) (accepted int, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	accepted, err = s.applyLocked(rep)
+	if err != nil {
+		return accepted, err
+	}
+	if s.flushInterval <= 0 && rep != nil && rep.AgentID != "" {
 		if err := s.flushLocked(rep.AgentID); err != nil {
 			return accepted, fmt.Errorf("刷新入侵节点快照失败 Agent=%q path=%s: %w", rep.AgentID, s.path(rep.AgentID), err)
 		}
@@ -606,6 +624,45 @@ func (s *incidentStore) Get(agentID, id string) (model.IntrusionNode, bool) {
 	return model.IntrusionNode{}, false
 }
 
+// closeMutationLocked applies a manual close in memory; callers hold s.mu and coordinate
+// durability through the cross-snapshot commit journal.
+func (s *incidentStore) closeMutationLocked(agentID, id, by, reason string, now time.Time, operationID string) (model.IntrusionNode, bool, bool) {
+	if by == "" {
+		by = "manual"
+	}
+	for aid, list := range s.nodes {
+		if agentID != "" && aid != agentID {
+			continue
+		}
+		for _, n := range list {
+			if n.IncidentID != id {
+				continue
+			}
+			changed := false
+			if n.State != model.StateClosed {
+				n.State = model.StateClosed
+				n.ClosedBy = by
+				n.ClosedAt = now
+				n.StateReason = reason
+				n.StateHistory = append(n.StateHistory, model.StateChange{State: model.StateClosed, Reason: reason, At: now})
+				changed = true
+			}
+			if operationID != "" && s.closeOps[aid][id] != operationID {
+				if s.closeOps[aid] == nil {
+					s.closeOps[aid] = map[string]string{}
+				}
+				s.closeOps[aid][id] = operationID
+				changed = true
+			}
+			if changed {
+				s.dirty[aid] = true
+			}
+			return *n, true, changed
+		}
+	}
+	return model.IntrusionNode{}, false, false
+}
+
 // Close 人工关闭入侵节点。状态与审计操作 ID 在同一原子快照内持久化；失败时回滚内存并返回错误。
 func (s *incidentStore) Close(agentID, id, by, reason string, now time.Time, operationIDs ...string) (model.IntrusionNode, bool, error) {
 	if now.IsZero() {
@@ -688,9 +745,7 @@ func (s *incidentStore) CloseOperationID(agentID, incidentID string) string {
 }
 
 // Stats 返回某主机活动/未知入侵节点数。
-func (s *incidentStore) Stats(agentID string) (active, unknown int) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+func (s *incidentStore) statsLocked(agentID string) (active, unknown int) {
 	for _, n := range s.nodes[agentID] {
 		if n.State == model.StateClosed {
 			continue
@@ -701,4 +756,10 @@ func (s *incidentStore) Stats(agentID string) (active, unknown int) {
 		}
 	}
 	return
+}
+
+func (s *incidentStore) Stats(agentID string) (active, unknown int) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.statsLocked(agentID)
 }
