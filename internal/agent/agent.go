@@ -175,13 +175,15 @@ func Execute(args []string) int {
 		agentID = sanitizeID(host) + "-" + randomHex(4)
 	}
 	_ = saveAgentID(opt.StateDir, agentID)
+	// Agent 启动实例 ID：每次进程启动生成新值，用于服务端区分重启前后的批次序号空间。
+	agentInstanceID := randomHex(8)
 
 	root := fsutil.NewRoot(opt.Root)
 	tags := splitCSV(opt.Tags)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	fmt.Printf("[agent] id=%s server=%s root=%s interval=%s\n", agentID, opt.Server, displayRoot(root), opt.Interval)
+	fmt.Printf("[agent] id=%s instance=%s server=%s root=%s interval=%s\n", agentID, agentInstanceID, opt.Server, displayRoot(root), opt.Interval)
 
 	// 行为监测配置（v1.1）。
 	if opt.AuditLog == "" {
@@ -311,6 +313,8 @@ func Execute(args []string) int {
 
 	trigger := "startup"
 	var lastDeepSkipped int64
+	// Agent 侧上报批次序号（仅本启动实例内单调递增；与服务端 EventCommitSeq 无关）。
+	var incBatchSeq uint64
 	for {
 		// 新一轮后台 I/O 预算：限制单轮目录扫描条目、哈希/读取字节与耗时。
 		defaultBackground.BeginRound()
@@ -522,7 +526,14 @@ func Execute(args []string) int {
 		// 只有上报成功或成功写入本地 spool 才 ACK 清除 pending；都失败则保留，下轮重试。
 		incNodes := incTracker.PendingNodes()
 		if len(incNodes) > 0 {
-			ir := &model.IncidentReport{AgentID: agentID, SentAt: now, Nodes: incNodes}
+			incBatchSeq++
+			ir := &model.IncidentReport{
+				AgentID:         agentID,
+				SentAt:          now,
+				Nodes:           incNodes,
+				AgentInstanceID: agentInstanceID,
+				BatchSeq:        incBatchSeq,
+			}
 			if err := pushIncidents(ctx, opt, ir); err != nil {
 				path, serr := spoolIncidents(opt.SpoolDir, ir)
 				if serr != nil {

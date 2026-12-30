@@ -432,6 +432,13 @@ type IncidentReport struct {
 	AgentID string          `json:"agent_id"`
 	SentAt  time.Time       `json:"sent_at"`
 	Nodes   []IntrusionNode `json:"nodes"`
+	// AgentInstanceID 标识 Agent 进程启动实例（每次启动生成新值），用于区分重启前后的序号空间。
+	AgentInstanceID string `json:"agent_instance_id,omitempty"`
+	// BatchSeq 是 Agent 侧上报批次序号（进程内自增，重启后从 1 开始，需配合 AgentInstanceID 使用）。
+	// 它与服务端分配的 EventCommitSeq 无关，不得混为一谈；旧 Agent 可不上报（缺省 0）。
+	BatchSeq uint64 `json:"batch_seq,omitempty"`
+	// LastConfirmedBatchSeq Agent 视角下服务端最后确认的批次序号（可选，用于对账）。
+	LastConfirmedBatchSeq uint64 `json:"last_confirmed_batch_seq,omitempty"`
 }
 
 // Incident 状态常量。

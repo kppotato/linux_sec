@@ -324,7 +324,7 @@ func (s *AnomalyStore) ApplyIncidents(rep *model.IncidentReport) (accepted int, 
 	if err != nil {
 		return accepted, err
 	}
-	if err := s.persistIncidentMutationLocked(rep.AgentID, backup); err != nil {
+	if err := s.persistIncidentMutationLocked(rep.AgentID, backup, rep); err != nil {
 		return accepted, err
 	}
 	return accepted, nil
@@ -438,7 +438,7 @@ func (s *AnomalyStore) CloseIncident(agentID, id, by, reason string, operationID
 	if !ok || !changed {
 		return n, ok, nil
 	}
-	if err := s.persistIncidentMutationLocked(transactionAgent, backup); err != nil {
+	if err := s.persistIncidentMutationLocked(transactionAgent, backup, nil); err != nil {
 		return model.IntrusionNode{}, true, err
 	}
 	return n, true, nil
