@@ -357,6 +357,12 @@ type AgentHealth struct {
 	IncidentSeqLast          uint64 `json:"incident_seq_last,omitempty"`
 	IncidentSeqPersistFailed int64  `json:"incident_seq_persist_failed_total,omitempty"`
 	IncidentSeqLastError     string `json:"incident_seq_last_error,omitempty"`
+	// 实例身份重置：未找到序号状态文件时生成新实例，必须显式告警而非静默处理。
+	IncidentSeqInstanceReset bool `json:"incident_seq_instance_reset,omitempty"`
+	// 最近一次入侵节点批次状态：delivered / spooled / allocated / content_persist_failed / uncertain。
+	IncidentBatchState     string `json:"incident_batch_state,omitempty"`
+	IncidentBatchSeq       uint64 `json:"incident_batch_seq,omitempty"`
+	IncidentBatchLastError string `json:"incident_batch_last_error,omitempty"`
 }
 
 // CollectStatus 统一采集健康状态（随心跳上报）。

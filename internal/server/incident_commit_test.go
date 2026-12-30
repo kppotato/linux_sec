@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"os"
 	"path/filepath"
@@ -829,5 +830,168 @@ func TestIncidentCommitWritesAuditOnTrackingDegraded(t *testing.T) {
 	after := len(audit.List(100, "integrity.tracking_degraded", ""))
 	if after != before {
 		t.Fatalf("降级原因未变化时不应重复写审计: before=%d after=%d", before, after)
+	}
+}
+
+func TestEvictedInstanceArchivedAndGapEvidencePreserved(t *testing.T) {
+	base := time.Now().Truncate(time.Second)
+	clock := base
+	mk := func(inst string, seq uint64) *model.IncidentReport {
+		clock = clock.Add(time.Second)
+		return &model.IncidentReport{AgentID: "a", SentAt: clock, AgentInstanceID: inst, BatchSeq: seq}
+	}
+	var st *incidentAgentSequence
+	// 旧实例 inst-old 出现批次缺口（缺 2）。
+	st, _ = nextAgentSequence(st, mk("inst-old", 1), clock)
+	st, _ = nextAgentSequence(st, mk("inst-old", 3), clock)
+	if len(st.Gaps) != 1 || st.Gaps[0].InstanceID != "inst-old" || st.Gaps[0].From != 2 || st.Gaps[0].To != 2 {
+		t.Fatalf("应记录 inst-old 的缺口 2..2: %+v", st.Gaps)
+	}
+	// 超过 maxTrackedAgentInstances 个实例，淘汰最久未活跃的 inst-old。
+	for i := 1; i <= maxTrackedAgentInstances; i++ {
+		st, _ = nextAgentSequence(st, mk(fmt.Sprintf("inst-%d", i), 1), clock)
+	}
+	if _, ok := st.Instances["inst-old"]; ok {
+		t.Fatal("inst-old 应已被淘汰出活动实例")
+	}
+	idx := findArchivedInstance(st.ArchivedInstances, "inst-old")
+	if idx < 0 {
+		t.Fatalf("淘汰实例必须归档保留完整性摘要: %+v", st.ArchivedInstances)
+	}
+	a := st.ArchivedInstances[idx]
+	if a.InstanceID != "inst-old" || a.LastConfirmed != 3 || a.HighestContiguous != 1 ||
+		len(a.UnresolvedGaps) != 1 || a.UnresolvedGaps[0].From != 2 || a.UnresolvedGaps[0].To != 2 ||
+		a.FirstSeenAt.IsZero() || a.EvictedAt.IsZero() || a.EvictReason == "" {
+		t.Fatalf("归档摘要字段不完整: %+v", a)
+	}
+	if st.EvictedInstanceCount == 0 || st.LastEvictedInstanceID == "" {
+		t.Fatalf("应记录实例淘汰事件: %+v", st)
+	}
+	// 未补齐缺口证据不得随淘汰删除。
+	foundGap := false
+	for _, g := range st.Gaps {
+		if g.InstanceID == "inst-old" && g.From == 2 && g.To == 2 {
+			foundGap = true
+		}
+	}
+	if !foundGap {
+		t.Fatalf("淘汰实例后未补齐缺口必须保留: %+v", st.Gaps)
+	}
+}
+
+func TestArchivedInstanceReappearanceDoesNotOverrideCurrent(t *testing.T) {
+	base := time.Now().Truncate(time.Second)
+	clock := base
+	mk := func(inst string, seq uint64) *model.IncidentReport {
+		clock = clock.Add(time.Second)
+		return &model.IncidentReport{AgentID: "a", SentAt: clock, AgentInstanceID: inst, BatchSeq: seq}
+	}
+	var st *incidentAgentSequence
+	st, _ = nextAgentSequence(st, mk("inst-old", 1), clock)
+	st, _ = nextAgentSequence(st, mk("inst-old", 3), clock)
+	for i := 1; i <= maxTrackedAgentInstances; i++ {
+		st, _ = nextAgentSequence(st, mk(fmt.Sprintf("inst-%d", i), 1), clock)
+	}
+	if findArchivedInstance(st.ArchivedInstances, "inst-old") < 0 {
+		t.Fatal("前置条件失败：inst-old 应已归档")
+	}
+	if st.AgentInstanceID != fmt.Sprintf("inst-%d", maxTrackedAgentInstances) {
+		t.Fatalf("当前实例应为最后一个新实例: %s", st.AgentInstanceID)
+	}
+	beforeRestored := st.RestoredInstanceCount
+	// 已归档实例的迟到批次重新出现：识别为历史实例恢复，不得覆盖当前实例摘要。
+	st, _ = nextAgentSequence(st, mk("inst-old", 2), clock)
+	if st.AgentInstanceID != fmt.Sprintf("inst-%d", maxTrackedAgentInstances) ||
+		st.LastConfirmedAgentBatchSeq != 1 || st.HighestContiguousAgentBatchSeq != 1 {
+		t.Fatalf("归档实例恢复不得覆盖当前实例摘要: %+v", st)
+	}
+	if st.RestoredInstanceCount != beforeRestored+1 || st.LastRestoredInstanceID != "inst-old" {
+		t.Fatalf("应记录归档实例恢复事件: %+v", st)
+	}
+	if findArchivedInstance(st.ArchivedInstances, "inst-old") >= 0 {
+		t.Fatal("恢复后应从归档列表移除")
+	}
+	old := st.Instances["inst-old"]
+	if old == nil || old.LastConfirmed != 3 || old.HighestContiguous != 3 || len(old.Missing) != 0 {
+		t.Fatalf("恢复实例应补齐为连续 3: %+v", old)
+	}
+	foundGap := false
+	for _, g := range st.Gaps {
+		if g.InstanceID == "inst-old" {
+			foundGap = true
+		}
+	}
+	if foundGap {
+		t.Fatalf("恢复并补齐后缺口应清除: %+v", st.Gaps)
+	}
+}
+
+func TestIncidentCommitAuditsInstanceSwitchRestoreAndEviction(t *testing.T) {
+	dir := t.TempDir()
+	audit, err := NewAuditLog(filepath.Join(dir, "security-audit.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := NewAnomalyStore(filepath.Join(dir, "data"), time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	store.SetAuditLog(audit)
+	now := time.Now().Truncate(time.Second)
+	seqCounter := 0
+	mk := func(inst string, seq uint64) *model.IncidentReport {
+		seqCounter++
+		ts := now.Add(time.Duration(seqCounter) * time.Second)
+		node := sampleIncident("seq-audit-node", model.StateOpen, ts)
+		node.AgentID = "audit-seq-agent"
+		node.Count = seqCounter
+		return &model.IncidentReport{
+			AgentID: "audit-seq-agent", SentAt: ts, Nodes: []model.IntrusionNode{node},
+			AgentInstanceID: inst, BatchSeq: seq,
+		}
+	}
+	if _, err := store.ApplyIncidents(mk("inst-old", 1)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ApplyIncidents(mk("inst-old", 3)); err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= maxTrackedAgentInstances; i++ {
+		if _, err := store.ApplyIncidents(mk(fmt.Sprintf("inst-%d", i), 1)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// 归档实例迟到补齐 2。
+	if _, err := store.ApplyIncidents(mk("inst-old", 2)); err != nil {
+		t.Fatal(err)
+	}
+	rec := store.incidentCommits["audit-seq-agent"]
+	if rec.AgentSeq == nil || rec.AgentSeq.EvictedInstanceCount == 0 || rec.AgentSeq.RestoredInstanceCount == 0 ||
+		rec.AgentSeq.InstanceSwitchCount == 0 {
+		t.Fatalf("应记录淘汰/恢复/切换计数: %+v", rec.AgentSeq)
+	}
+	for _, action := range []string{"integrity.instance_switch", "integrity.instance_restored", "integrity.instance_evicted"} {
+		events := audit.List(100, action, "")
+		if len(events) == 0 {
+			t.Fatalf("缺少安全审计记录: %s", action)
+		}
+	}
+	// 当前实例摘要仍是最后新建实例，不被归档恢复覆盖。
+	if rec.AgentSeq.AgentInstanceID != fmt.Sprintf("inst-%d", maxTrackedAgentInstances) {
+		t.Fatalf("当前实例被错误覆盖: %s", rec.AgentSeq.AgentInstanceID)
+	}
+	// 持久化后重启仍保留归档证据与未补齐缺口（若有）。
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	restarted, err := NewAnomalyStore(filepath.Join(dir, "data"), time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restarted.Close()
+	rec2 := restarted.incidentCommits["audit-seq-agent"]
+	if rec2.AgentSeq == nil || rec2.AgentSeq.EvictedInstanceCount == 0 || rec2.AgentSeq.RestoredInstanceCount == 0 {
+		t.Fatalf("重启后应保留归档/恢复记录: %+v", rec2.AgentSeq)
 	}
 }

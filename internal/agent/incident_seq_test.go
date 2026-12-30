@@ -36,16 +36,31 @@ func TestLoadOrInitIncidentSeqPersistsAcrossRestart(t *testing.T) {
 	if inst2 != inst || seq2 != 3 || !loaded2 {
 		t.Fatalf("重启后应沿用同一实例与已持久化序号: inst=%q seq=%d loaded=%v", inst2, seq2, loaded2)
 	}
-	// 状态文件损坏：生成新实例并从 0 开始，不沿用损坏内容。
+	// 状态文件损坏：拒绝启动（不得自动创建新实例），需人工核对处理。
 	if err := os.WriteFile(incidentSeqPath(dir), []byte("{not-json"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	inst3, seq3, loaded3, err := loadOrInitIncidentSeq(dir)
-	if err != nil {
-		t.Fatalf("损坏状态重新初始化失败: %v", err)
+	if inst3, seq3, loaded3, err := loadOrInitIncidentSeq(dir); err == nil {
+		t.Fatalf("状态文件损坏时必须返回错误拒绝启动: inst=%q seq=%d loaded=%v", inst3, seq3, loaded3)
 	}
-	if inst3 == "" || inst3 == inst || seq3 != 0 || loaded3 {
-		t.Fatalf("状态文件损坏时应初始化新实例: inst=%q seq=%d loaded=%v", inst3, seq3, loaded3)
+}
+
+func TestLoadOrInitIncidentSeqRejectsInvalidAndUnreadableState(t *testing.T) {
+	// 缺少实例 ID 视为损坏，拒绝启动。
+	dir := t.TempDir()
+	if err := os.WriteFile(incidentSeqPath(dir), []byte(`{"next_seq":5}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := loadOrInitIncidentSeq(dir); err == nil {
+		t.Fatal("缺少实例 ID 的序号状态文件必须拒绝启动")
+	}
+	// 读取路径被目录占用（模拟读取错误，非 ErrNotExist）：不得误判为首次启动并生成新实例。
+	dir2 := t.TempDir()
+	if err := os.Mkdir(incidentSeqPath(dir2), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if inst, _, _, err := loadOrInitIncidentSeq(dir2); err == nil {
+		t.Fatalf("读取序号状态失败时必须拒绝启动而非新建实例: inst=%q", inst)
 	}
 }
 
@@ -253,5 +268,48 @@ func TestCollectHealthDegradesWhenSequencePersistenceFailed(t *testing.T) {
 	health, _ = EvaluateCollectHealth(cs, nil, false, false)
 	if health != model.HealthHealthy || cs.Confidence != model.ConfidenceComplete {
 		t.Fatalf("恢复后应回到健康状态: health=%s confidence=%s", health, cs.Confidence)
+	}
+}
+
+func TestEvaluateCollectHealthBatchPersistFailureAndInstanceReset(t *testing.T) {
+	cs := &model.CollectStatus{
+		ProcessSource: model.SourceStatus{State: "ok"},
+		FileSource:    model.SourceStatus{State: "ok"},
+		NetworkSource: model.SourceStatus{State: "ok"},
+		AgentHealth:   &model.AgentHealth{IncidentBatchState: "content_persist_failed"},
+	}
+	health, reasons := EvaluateCollectHealth(cs, nil, false, false)
+	if health != model.HealthDegraded || cs.Confidence != model.ConfidencePersistFailed {
+		t.Fatalf("批次内容持久化失败应降级且置信度 persist_failed: health=%s confidence=%s", health, cs.Confidence)
+	}
+	found := false
+	for _, r := range reasons {
+		if strings.Contains(r, "content_persist_failed") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("降级原因应包含批次持久化失败: %v", reasons)
+	}
+	// uncertain 同样降级。
+	cs.AgentHealth = &model.AgentHealth{IncidentBatchState: "uncertain"}
+	health, _ = EvaluateCollectHealth(cs, nil, false, false)
+	if health != model.HealthDegraded || cs.Confidence != model.ConfidencePersistFailed {
+		t.Fatalf("批次状态不确定应降级: health=%s confidence=%s", health, cs.Confidence)
+	}
+	// 实例身份重置：显式告警原因（partial），不静默。
+	cs.AgentHealth = &model.AgentHealth{IncidentSeqInstanceReset: true}
+	health, reasons = EvaluateCollectHealth(cs, nil, false, false)
+	if health != model.HealthPartial {
+		t.Fatalf("实例身份重置应产生显式健康告警: health=%s", health)
+	}
+	found = false
+	for _, r := range reasons {
+		if strings.Contains(r, "incident_instance_reset") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("应包含 incident_instance_reset 原因: %v", reasons)
 	}
 }

@@ -67,6 +67,25 @@ type agentSeqGap struct {
 	DetectedAt time.Time `json:"detected_at"`
 }
 
+// agentInstanceArchive 记录被淘汰实例的最小完整性证据摘要：
+// 实例 ID、最后确认序号、最高连续序号、未补齐缺口摘要、首次发现时间、淘汰时间与原因。
+// 历史实例可以不再保留完整运行状态，但未解决的数据完整性问题不得随淘汰直接删除。
+type agentInstanceArchive struct {
+	InstanceID             string          `json:"instance_id"`
+	LastConfirmed          uint64          `json:"last_confirmed_agent_batch_seq"`
+	HighestContiguous      uint64          `json:"highest_contiguous_agent_batch_seq"`
+	Confirmed              []agentSeqRange `json:"confirmed_ranges,omitempty"`
+	MissingRanges          []agentSeqRange `json:"missing_ranges,omitempty"`
+	GapCount               uint64          `json:"gap_count,omitempty"`
+	UnresolvedGaps         []agentSeqGap   `json:"unresolved_gaps,omitempty"`
+	FirstSeenAt            time.Time       `json:"first_seen_at,omitempty"`
+	LastSeenAt             time.Time       `json:"last_seen_at,omitempty"`
+	EvictedAt              time.Time       `json:"evicted_at"`
+	EvictReason            string          `json:"evict_reason"`
+	TrackingDegraded       bool            `json:"tracking_degraded,omitempty"`
+	TrackingDegradedReason string          `json:"tracking_degraded_reason,omitempty"`
+}
+
 // incidentAgentSequence 跟踪 Agent 上报的批次序号（按 Agent 启动实例隔离），
 // 仅用于数据完整性核对与跳跃告警，不代表服务端提交进度。
 // 顶层字段为“当前实例”（最近一次上报所属实例）的摘要，保持旧字段兼容；
@@ -86,6 +105,20 @@ type incidentAgentSequence struct {
 	Gaps []agentSeqGap `json:"gaps,omitempty"`
 	// Instances 为各未完成实例的独立序号状态，键为实例 ID（空字符串表示旧 Agent 未带实例 ID）。
 	Instances map[string]*agentInstanceSeqState `json:"instances,omitempty"`
+	// ArchivedInstances 为已淘汰实例的完整性证据摘要（含未补齐缺口），不再保存完整运行区间跟踪。
+	// 归档条目不会被静默删除；超过上限时仅清理没有未补齐缺口且未降级的旧条目。
+	ArchivedInstances []agentInstanceArchive `json:"archived_instances,omitempty"`
+	// 实例切换/恢复/淘汰记录（用于日志与安全审计，正常切换与历史实例恢复必须可追溯）。
+	InstanceSwitchCount    uint64    `json:"instance_switch_count,omitempty"`
+	LastInstanceSwitchFrom string    `json:"last_instance_switch_from,omitempty"`
+	LastInstanceSwitchTo   string    `json:"last_instance_switch_to,omitempty"`
+	LastInstanceSwitchAt   time.Time `json:"last_instance_switch_at,omitempty"`
+	RestoredInstanceCount  uint64    `json:"restored_instance_count,omitempty"`
+	LastRestoredInstanceID string    `json:"last_restored_instance_id,omitempty"`
+	LastRestoredAt         time.Time `json:"last_restored_at,omitempty"`
+	EvictedInstanceCount   uint64    `json:"evicted_instance_count,omitempty"`
+	LastEvictedInstanceID  string    `json:"last_evicted_instance_id,omitempty"`
+	LastEvictedAt          time.Time `json:"last_evicted_at,omitempty"`
 	// 兼容旧字段：最近一次发现的缺口。
 	LastAgentSeqGapInstanceID string    `json:"last_agent_seq_gap_instance_id,omitempty"`
 	LastAgentSeqGapFrom       uint64    `json:"last_agent_seq_gap_from,omitempty"`
@@ -101,7 +134,49 @@ const (
 	// 绝不删除既有未补齐缺口，同时标记 tracking_degraded 并写入安全审计。
 	maxSeqGapsPerInstance = 64
 	maxSeqGapsTotal       = 256
+	// 归档实例数量上限；超出时只清理没有未补齐缺口且未降级的旧归档，绝不删除未解决完整性问题。
+	maxArchivedAgentInstances = 128
 )
+
+// gapsForInstance 返回属于指定实例的未补齐缺口副本。
+func gapsForInstance(gaps []agentSeqGap, instanceID string) []agentSeqGap {
+	var out []agentSeqGap
+	for _, g := range gaps {
+		if g.InstanceID == instanceID {
+			out = append(out, g)
+		}
+	}
+	return out
+}
+
+// findArchivedInstance 返回实例在归档列表中的下标，不存在返回 -1。
+func findArchivedInstance(list []agentInstanceArchive, instanceID string) int {
+	for i := range list {
+		if list[i].InstanceID == instanceID {
+			return i
+		}
+	}
+	return -1
+}
+
+// appendArchivedInstance 追加归档并控制数量上限：仅清理无未补齐缺口且未降级的旧归档；
+// 若所有归档都有未解决完整性问题则保留全部（宁可超过软上限也不删除证据）。
+func appendArchivedInstance(list []agentInstanceArchive, a agentInstanceArchive) []agentInstanceArchive {
+	list = append(list, a)
+	if len(list) <= maxArchivedAgentInstances {
+		return list
+	}
+	overflow := len(list) - maxArchivedAgentInstances
+	out := make([]agentInstanceArchive, 0, len(list))
+	for _, item := range list {
+		if overflow > 0 && len(item.UnresolvedGaps) == 0 && !item.TrackingDegraded {
+			overflow--
+			continue
+		}
+		out = append(out, item)
+	}
+	return out
+}
 
 // markTrackingDegraded 标记实例序号跟踪降级并累计触发次数。
 func markTrackingDegraded(cur *agentInstanceSeqState, reason string, now time.Time) {
@@ -294,6 +369,15 @@ func nextAgentSequence(prev *incidentAgentSequence, rep *model.IncidentReport, n
 	st.ConfirmedRanges = append([]agentSeqRange(nil), st.ConfirmedRanges...)
 	st.MissingRanges = append([]agentSeqRange(nil), st.MissingRanges...)
 	st.Gaps = append([]agentSeqGap(nil), st.Gaps...)
+	archived := make([]agentInstanceArchive, len(st.ArchivedInstances))
+	for i, a := range st.ArchivedInstances {
+		cp := a
+		cp.Confirmed = append([]agentSeqRange(nil), a.Confirmed...)
+		cp.MissingRanges = append([]agentSeqRange(nil), a.MissingRanges...)
+		cp.UnresolvedGaps = append([]agentSeqGap(nil), a.UnresolvedGaps...)
+		archived[i] = cp
+	}
+	st.ArchivedInstances = archived
 	instances := make(map[string]*agentInstanceSeqState, len(st.Instances)+1)
 	for k, v := range st.Instances {
 		if v == nil {
@@ -313,13 +397,49 @@ func nextAgentSequence(prev *incidentAgentSequence, rep *model.IncidentReport, n
 	}
 	_, existedBefore := st.Instances[instanceID]
 	cur := instances[instanceID]
+	restored := false
 	if cur == nil {
-		cur = &agentInstanceSeqState{InstanceID: instanceID, FirstSeenAt: now}
-		instances[instanceID] = cur
+		if idx := findArchivedInstance(st.ArchivedInstances, instanceID); idx >= 0 {
+			// 已归档历史实例重新出现：识别为历史实例恢复，恢复其摘要后继续跟踪；
+			// 不得当作全新实例自动成为当前实例（除非当前摘要为空）。
+			a := st.ArchivedInstances[idx]
+			cur = &agentInstanceSeqState{
+				InstanceID:             a.InstanceID,
+				HighestContiguous:      a.HighestContiguous,
+				LastConfirmed:          a.LastConfirmed,
+				Confirmed:              append([]agentSeqRange(nil), a.Confirmed...),
+				Missing:                append([]agentSeqRange(nil), a.MissingRanges...),
+				GapCount:               a.GapCount,
+				FirstSeenAt:            a.FirstSeenAt,
+				LastSeenAt:             a.LastSeenAt,
+				TrackingDegraded:       a.TrackingDegraded,
+				TrackingDegradedReason: a.TrackingDegradedReason,
+			}
+			instances[instanceID] = cur
+			st.ArchivedInstances = append(st.ArchivedInstances[:idx], st.ArchivedInstances[idx+1:]...)
+			restored = true
+			st.RestoredInstanceCount++
+			st.LastRestoredInstanceID = instanceID
+			st.LastRestoredAt = now
+		} else {
+			cur = &agentInstanceSeqState{InstanceID: instanceID, FirstSeenAt: now}
+			instances[instanceID] = cur
+		}
 	}
-	// 当前实例判定：新实例（首次出现）或与当前实例相同则更新顶层摘要；
-	// 历史实例的迟到批次只更新该实例自身状态，不覆盖当前实例完整性状态。
-	isCurrent := !existedBefore || st.AgentInstanceID == "" || st.AgentInstanceID == instanceID
+	// 当前实例判定：
+	// - 与当前实例相同：更新顶层摘要；
+	// - 全新实例（非归档恢复）：成为当前实例，若从其他实例切换则记录切换事件；
+	// - 已归档实例恢复或历史实例迟到批次：只更新自身状态，不自动覆盖当前实例摘要。
+	isCurrent := st.AgentInstanceID == "" || st.AgentInstanceID == instanceID
+	if !existedBefore && !restored {
+		if st.AgentInstanceID != "" && st.AgentInstanceID != instanceID {
+			st.InstanceSwitchCount++
+			st.LastInstanceSwitchFrom = st.AgentInstanceID
+			st.LastInstanceSwitchTo = instanceID
+			st.LastInstanceSwitchAt = now
+		}
+		isCurrent = true
+	}
 	cur.LastSeenAt = now
 	if rep.BatchSeq == 0 {
 		if isCurrent {
@@ -392,14 +512,31 @@ func nextAgentSequence(prev *incidentAgentSequence, rep *model.IncidentReport, n
 			}
 		}
 		if victim != "" {
-			delete(instances, victim)
-			kept := st.Gaps[:0]
-			for _, g := range st.Gaps {
-				if g.InstanceID != victim {
-					kept = append(kept, g)
+			v := instances[victim]
+			if v != nil {
+				archive := agentInstanceArchive{
+					InstanceID:             victim,
+					LastConfirmed:          v.LastConfirmed,
+					HighestContiguous:      v.HighestContiguous,
+					Confirmed:              append([]agentSeqRange(nil), v.Confirmed...),
+					MissingRanges:          append([]agentSeqRange(nil), v.Missing...),
+					GapCount:               v.GapCount,
+					UnresolvedGaps:         gapsForInstance(st.Gaps, victim),
+					FirstSeenAt:            v.FirstSeenAt,
+					LastSeenAt:             v.LastSeenAt,
+					EvictedAt:              now,
+					EvictReason:            "max_tracked_instances_exceeded",
+					TrackingDegraded:       v.TrackingDegraded,
+					TrackingDegradedReason: v.TrackingDegradedReason,
 				}
+				st.ArchivedInstances = appendArchivedInstance(st.ArchivedInstances, archive)
+				st.EvictedInstanceCount++
+				st.LastEvictedInstanceID = victim
+				st.LastEvictedAt = now
 			}
-			st.Gaps = kept
+			delete(instances, victim)
+			// 保留该实例的未补齐缺口证据（st.Gaps 不随实例淘汰删除）；
+			// 仅当该实例之后重新出现并补齐时由 updateSeqGaps 正常清除并计入补齐。
 		}
 	}
 
@@ -670,6 +807,47 @@ func (s *AnomalyStore) persistIncidentMutationLocked(agentID string, backup inci
 				After:  detail,
 				Result: "degraded",
 				Source: "agent.report",
+			})
+		}
+	}
+	if seqState != nil {
+		var prevSwitch, prevRestore, prevEvict uint64
+		if committed.AgentSeq != nil {
+			prevSwitch = committed.AgentSeq.InstanceSwitchCount
+			prevRestore = committed.AgentSeq.RestoredInstanceCount
+			prevEvict = committed.AgentSeq.EvictedInstanceCount
+		}
+		if seqState.InstanceSwitchCount > prevSwitch {
+			detail := fmt.Sprintf("from=%s to=%s switches=%d at=%s",
+				seqState.LastInstanceSwitchFrom, seqState.LastInstanceSwitchTo,
+				seqState.InstanceSwitchCount, seqState.LastInstanceSwitchAt.Format(time.RFC3339))
+			log.Printf("[server][INTEGRITY] Agent %q 实例切换(instance_switch): %s", agentID, detail)
+			s.writeSeqAudit(AuditEvent{
+				Actor: "system", Role: Role("system"), Action: "integrity.instance_switch",
+				Target: agentID, Reason: "agent_instance_switched", After: detail,
+				Result: "recorded", Source: "agent.report",
+			})
+		}
+		if seqState.RestoredInstanceCount > prevRestore {
+			detail := fmt.Sprintf("instance=%s restored_count=%d archived_remaining=%d at=%s",
+				seqState.LastRestoredInstanceID, seqState.RestoredInstanceCount,
+				len(seqState.ArchivedInstances), seqState.LastRestoredAt.Format(time.RFC3339))
+			log.Printf("[server][INTEGRITY] Agent %q 已归档历史实例重新出现(instance_restored): %s", agentID, detail)
+			s.writeSeqAudit(AuditEvent{
+				Actor: "system", Role: Role("system"), Action: "integrity.instance_restored",
+				Target: agentID, Reason: "archived_instance_reappeared", After: detail,
+				Result: "historical", Source: "agent.report",
+			})
+		}
+		if seqState.EvictedInstanceCount > prevEvict {
+			detail := fmt.Sprintf("instance=%s evicted_count=%d archived=%d at=%s",
+				seqState.LastEvictedInstanceID, seqState.EvictedInstanceCount,
+				len(seqState.ArchivedInstances), seqState.LastEvictedAt.Format(time.RFC3339))
+			log.Printf("[server][INTEGRITY] Agent %q 历史实例归档(instance_evicted): %s", agentID, detail)
+			s.writeSeqAudit(AuditEvent{
+				Actor: "system", Role: Role("system"), Action: "integrity.instance_evicted",
+				Target: agentID, Reason: "max_tracked_instances_exceeded", After: detail,
+				Result: "archived", Source: "agent.report",
 			})
 		}
 	}
