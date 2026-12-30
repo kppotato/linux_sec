@@ -9,6 +9,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -29,21 +30,193 @@ type incidentCommitRecord struct {
 	Pending  *incidentCommitPending `json:"pending,omitempty"`
 }
 
+// agentSeqRange 表示闭区间 [From, To] 的批次序号区间。
+type agentSeqRange struct {
+	From uint64 `json:"from"`
+	To   uint64 `json:"to"`
+}
+
+// agentInstanceSeqState 记录单个 Agent 启动实例的批次完整性状态。
+// 多个未完成实例可以并存：历史实例的迟到批次只更新自己的状态，不会覆盖当前实例的完整性状态。
+type agentInstanceSeqState struct {
+	InstanceID        string          `json:"instance_id"`
+	HighestContiguous uint64          `json:"highest_contiguous_agent_batch_seq"`
+	LastConfirmed     uint64          `json:"last_confirmed_agent_batch_seq"`
+	Confirmed         []agentSeqRange `json:"confirmed_ranges,omitempty"`
+	Missing           []agentSeqRange `json:"missing_ranges,omitempty"`
+	GapCount          uint64          `json:"gap_count,omitempty"`
+	FirstSeenAt       time.Time       `json:"first_seen_at,omitempty"`
+	LastSeenAt        time.Time       `json:"last_seen_at,omitempty"`
+}
+
+// agentSeqGap 记录一个尚未补齐的缺口区间；补齐后从列表清除，累计计数保留。
+type agentSeqGap struct {
+	InstanceID string    `json:"instance_id"`
+	From       uint64    `json:"from"`
+	To         uint64    `json:"to"`
+	DetectedAt time.Time `json:"detected_at"`
+}
+
 // incidentAgentSequence 跟踪 Agent 上报的批次序号（按 Agent 启动实例隔离），
 // 仅用于数据完整性核对与跳跃告警，不代表服务端提交进度。
+// 顶层字段为“当前实例”（最近一次上报所属实例）的摘要，保持旧字段兼容；
+// 每个实例的完整状态保存在 Instances 中，支持多个未完成实例并存。
 type incidentAgentSequence struct {
-	AgentInstanceID                string    `json:"agent_instance_id,omitempty"`
-	AgentBatchSeq                  uint64    `json:"agent_batch_seq,omitempty"`                    // 本次已确认批次序号
-	LastConfirmedAgentBatchSeq     uint64    `json:"last_confirmed_agent_batch_seq,omitempty"`     // 服务端已确认的最新批次序号
-	HighestContiguousAgentBatchSeq uint64    `json:"highest_contiguous_agent_batch_seq,omitempty"` // 服务端已持久化的最高连续批次序号
-	AgentSeqGapCount               uint64    `json:"agent_seq_gap_count,omitempty"`                // 累计发现跳跃次数
-	LastAgentSeqGapFrom            uint64    `json:"last_agent_seq_gap_from,omitempty"`
-	LastAgentSeqGapTo              uint64    `json:"last_agent_seq_gap_to,omitempty"`
-	LastAgentSeqGapAt              time.Time `json:"last_agent_seq_gap_at,omitempty"`
+	AgentInstanceID                string          `json:"agent_instance_id,omitempty"`
+	AgentBatchSeq                  uint64          `json:"agent_batch_seq,omitempty"`                    // 当前实例本次已确认批次序号
+	LastConfirmedAgentBatchSeq     uint64          `json:"last_confirmed_agent_batch_seq,omitempty"`     // 当前实例已确认的最大批次序号
+	HighestContiguousAgentBatchSeq uint64          `json:"highest_contiguous_agent_batch_seq,omitempty"` // 当前实例从 1 开始的最高连续已确认批次序号
+	ConfirmedRanges                []agentSeqRange `json:"confirmed_ranges,omitempty"`                   // 当前实例已确认区间（已合并）
+	MissingRanges                  []agentSeqRange `json:"missing_ranges,omitempty"`                     // 当前实例尚未补齐的缺口区间
+	AgentSeqGapCount               uint64          `json:"agent_seq_gap_count,omitempty"`                // 累计发现缺口次数（跨实例）
+	AgentSeqGapFilledCount         uint64          `json:"agent_seq_gap_filled_count,omitempty"`         // 累计补齐的缺口区间数（跨实例）
+	// Gaps 为当前尚未补齐的缺口区间列表（跨实例，含实例 ID 与发现时间），补齐后清除。
+	Gaps []agentSeqGap `json:"gaps,omitempty"`
+	// Instances 为各未完成实例的独立序号状态，键为实例 ID（空字符串表示旧 Agent 未带实例 ID）。
+	Instances map[string]*agentInstanceSeqState `json:"instances,omitempty"`
+	// 兼容旧字段：最近一次发现的缺口。
+	LastAgentSeqGapInstanceID string    `json:"last_agent_seq_gap_instance_id,omitempty"`
+	LastAgentSeqGapFrom       uint64    `json:"last_agent_seq_gap_from,omitempty"`
+	LastAgentSeqGapTo         uint64    `json:"last_agent_seq_gap_to,omitempty"`
+	LastAgentSeqGapAt         time.Time `json:"last_agent_seq_gap_at,omitempty"`
+}
+
+const maxTrackedAgentInstances = 32
+
+// normalizeSeqRanges 排序并合并相邻/重叠区间。
+func normalizeSeqRanges(rs []agentSeqRange) []agentSeqRange {
+	cp := make([]agentSeqRange, 0, len(rs))
+	for _, r := range rs {
+		if r.From == 0 || r.To < r.From {
+			continue
+		}
+		cp = append(cp, r)
+	}
+	sort.Slice(cp, func(i, j int) bool {
+		if cp[i].From != cp[j].From {
+			return cp[i].From < cp[j].From
+		}
+		return cp[i].To < cp[j].To
+	})
+	out := cp[:0]
+	for _, r := range cp {
+		if len(out) > 0 && r.From <= out[len(out)-1].To+1 {
+			if r.To > out[len(out)-1].To {
+				out[len(out)-1].To = r.To
+			}
+			continue
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
+func seqRangeContains(rs []agentSeqRange, n uint64) bool {
+	for _, r := range rs {
+		if n >= r.From && n <= r.To {
+			return true
+		}
+		if n < r.From {
+			return false
+		}
+	}
+	return false
+}
+
+func addSeqPoint(rs []agentSeqRange, n uint64) []agentSeqRange {
+	cp := append(append([]agentSeqRange(nil), rs...), agentSeqRange{From: n, To: n})
+	return normalizeSeqRanges(cp)
+}
+
+// computeMissingSeqRanges 计算 [1, max] 内尚未确认的区间。
+func computeMissingSeqRanges(confirmed []agentSeqRange, max uint64) []agentSeqRange {
+	var out []agentSeqRange
+	next := uint64(1)
+	for _, r := range confirmed {
+		if r.From > next {
+			out = append(out, agentSeqRange{From: next, To: r.From - 1})
+		}
+		if r.To >= next {
+			next = r.To + 1
+		}
+	}
+	if max >= next {
+		out = append(out, agentSeqRange{From: next, To: max})
+	}
+	return out
+}
+
+// highestContiguousSeq 返回从 1 开始连续已确认的最高批次序号。
+func highestContiguousSeq(confirmed []agentSeqRange) uint64 {
+	if len(confirmed) > 0 && confirmed[0].From == 1 {
+		return confirmed[0].To
+	}
+	return 0
+}
+
+func intersectSeqRanges(a, b []agentSeqRange) []agentSeqRange {
+	var out []agentSeqRange
+	for _, x := range a {
+		for _, y := range b {
+			from := x.From
+			if y.From > from {
+				from = y.From
+			}
+			to := x.To
+			if y.To < to {
+				to = y.To
+			}
+			if from <= to {
+				out = append(out, agentSeqRange{From: from, To: to})
+			}
+		}
+	}
+	return normalizeSeqRanges(out)
+}
+
+// updateSeqGaps 维护尚未补齐的缺口记录列表：
+// 每个缺口记录保留最初发现时的区间与时间（不因后续部分补齐而被覆盖），
+// 当该缺口区间被已确认批次完全覆盖后清除并计入补齐数量。
+func updateSeqGaps(gaps []agentSeqGap, instanceID string, missing []agentSeqRange, newGap *agentSeqRange, now time.Time) ([]agentSeqGap, uint64) {
+	out := make([]agentSeqGap, 0, len(gaps)+1)
+	var filled uint64
+	for _, g := range gaps {
+		if g.InstanceID != instanceID {
+			out = append(out, g)
+			continue
+		}
+		if len(intersectSeqRanges([]agentSeqRange{{From: g.From, To: g.To}}, missing)) == 0 {
+			filled++
+			continue
+		}
+		out = append(out, g)
+	}
+	if newGap != nil {
+		out = append(out, agentSeqGap{InstanceID: instanceID, From: newGap.From, To: newGap.To, DetectedAt: now})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].InstanceID != out[j].InstanceID {
+			return out[i].InstanceID < out[j].InstanceID
+		}
+		if out[i].From != out[j].From {
+			return out[i].From < out[j].From
+		}
+		return out[i].To < out[j].To
+	})
+	return out, filled
+}
+
+func mirrorCurrentAgentSeq(st *incidentAgentSequence, cur *agentInstanceSeqState, batchSeq uint64) {
+	st.AgentInstanceID = cur.InstanceID
+	st.AgentBatchSeq = batchSeq
+	st.LastConfirmedAgentBatchSeq = cur.LastConfirmed
+	st.HighestContiguousAgentBatchSeq = cur.HighestContiguous
+	st.ConfirmedRanges = append([]agentSeqRange(nil), cur.Confirmed...)
+	st.MissingRanges = append([]agentSeqRange(nil), cur.Missing...)
 }
 
 // nextAgentSequence 根据 Agent 上报实例 ID/批次序号推进完整性状态。
-// 返回更新后的状态与是否本次发现序号跳跃；旧 Agent 未携带序号时保持原状态。
+// 返回更新后的状态与是否本次发现新的序号跳跃；旧 Agent 未携带序号时保持原状态。
 func nextAgentSequence(prev *incidentAgentSequence, rep *model.IncidentReport, now time.Time) (*incidentAgentSequence, bool) {
 	if rep == nil || (rep.AgentInstanceID == "" && rep.BatchSeq == 0) {
 		return prev, false
@@ -52,40 +225,122 @@ func nextAgentSequence(prev *incidentAgentSequence, rep *model.IncidentReport, n
 	if prev != nil {
 		st = *prev
 	}
-	if rep.AgentInstanceID != "" && rep.AgentInstanceID != st.AgentInstanceID {
-		// Agent 重启/新实例：重置连续序号空间，不跨实例比较（累计跳跃次数保留）。
-		st.AgentInstanceID = rep.AgentInstanceID
-		st.LastConfirmedAgentBatchSeq = 0
-		st.HighestContiguousAgentBatchSeq = 0
+	// 深拷贝，避免修改旧快照（pending/回滚可能复用 prev）。
+	st.ConfirmedRanges = append([]agentSeqRange(nil), st.ConfirmedRanges...)
+	st.MissingRanges = append([]agentSeqRange(nil), st.MissingRanges...)
+	st.Gaps = append([]agentSeqGap(nil), st.Gaps...)
+	instances := make(map[string]*agentInstanceSeqState, len(st.Instances)+1)
+	for k, v := range st.Instances {
+		if v == nil {
+			continue
+		}
+		cp := *v
+		cp.Confirmed = append([]agentSeqRange(nil), v.Confirmed...)
+		cp.Missing = append([]agentSeqRange(nil), v.Missing...)
+		instances[k] = &cp
 	}
+	st.Instances = instances
+
+	instanceID := rep.AgentInstanceID
+	if instanceID == "" {
+		// 旧 Agent 未带实例 ID：归入当前实例（若尚无则使用空实例键）。
+		instanceID = st.AgentInstanceID
+	}
+	_, existedBefore := st.Instances[instanceID]
+	cur := instances[instanceID]
+	if cur == nil {
+		cur = &agentInstanceSeqState{InstanceID: instanceID, FirstSeenAt: now}
+		instances[instanceID] = cur
+	}
+	// 当前实例判定：新实例（首次出现）或与当前实例相同则更新顶层摘要；
+	// 历史实例的迟到批次只更新该实例自身状态，不覆盖当前实例完整性状态。
+	isCurrent := !existedBefore || st.AgentInstanceID == "" || st.AgentInstanceID == instanceID
+	cur.LastSeenAt = now
 	if rep.BatchSeq == 0 {
+		if isCurrent {
+			mirrorCurrentAgentSeq(&st, cur, 0)
+		}
 		return &st, false
 	}
-	gap := false
-	if rep.BatchSeq > st.LastConfirmedAgentBatchSeq {
-		expected := st.LastConfirmedAgentBatchSeq + 1
-		if rep.BatchSeq == expected {
-			if st.HighestContiguousAgentBatchSeq+1 == rep.BatchSeq {
-				st.HighestContiguousAgentBatchSeq = rep.BatchSeq
-			}
-		} else {
-			from := expected
-			if st.LastConfirmedAgentBatchSeq == 0 {
-				from = 1
-			}
-			st.AgentSeqGapCount++
-			st.LastAgentSeqGapFrom = from
-			st.LastAgentSeqGapTo = rep.BatchSeq - 1
-			st.LastAgentSeqGapAt = now
-			gap = true
+	if seqRangeContains(cur.Confirmed, rep.BatchSeq) {
+		// 重复批次：幂等去重，不重复告警、不改变区间。
+		if isCurrent {
+			mirrorCurrentAgentSeq(&st, cur, rep.BatchSeq)
 		}
-		st.LastConfirmedAgentBatchSeq = rep.BatchSeq
-	} else if rep.BatchSeq == st.HighestContiguousAgentBatchSeq+1 {
-		// 迟到批次补齐了连续序号。
-		st.HighestContiguousAgentBatchSeq = rep.BatchSeq
+		return &st, false
 	}
-	st.AgentBatchSeq = rep.BatchSeq
+	prevMax := cur.LastConfirmed
+	cur.Confirmed = addSeqPoint(cur.Confirmed, rep.BatchSeq)
+	cur.LastConfirmed = cur.Confirmed[len(cur.Confirmed)-1].To
+	cur.Missing = computeMissingSeqRanges(cur.Confirmed, cur.LastConfirmed)
+	cur.HighestContiguous = highestContiguousSeq(cur.Confirmed)
+
+	gap := false
+	var newGap *agentSeqRange
+	if rep.BatchSeq > prevMax+1 {
+		// 批次序号越过已有最大确认序号：中间区间为新增缺口。
+		from := prevMax + 1
+		if prevMax == 0 {
+			from = 1
+		}
+		gr := agentSeqRange{From: from, To: rep.BatchSeq - 1}
+		newGap = &gr
+		cur.GapCount++
+		st.AgentSeqGapCount++
+		st.LastAgentSeqGapInstanceID = instanceID
+		st.LastAgentSeqGapFrom = from
+		st.LastAgentSeqGapTo = rep.BatchSeq - 1
+		st.LastAgentSeqGapAt = now
+		gap = true
+	}
+	updated, filled := updateSeqGaps(st.Gaps, instanceID, cur.Missing, newGap, now)
+	st.Gaps = updated
+	st.AgentSeqGapFilledCount += filled
+
+	// 控制跟踪实例数量：淘汰最久未活跃的实例（不淘汰当前实例与本次上报实例）。
+	if len(instances) > maxTrackedAgentInstances {
+		protected := map[string]bool{instanceID: true, st.AgentInstanceID: true}
+		var victim string
+		var oldest time.Time
+		for k, v := range instances {
+			if protected[k] || v == nil {
+				continue
+			}
+			if victim == "" || v.LastSeenAt.Before(oldest) {
+				victim, oldest = k, v.LastSeenAt
+			}
+		}
+		if victim != "" {
+			delete(instances, victim)
+			kept := st.Gaps[:0]
+			for _, g := range st.Gaps {
+				if g.InstanceID != victim {
+					kept = append(kept, g)
+				}
+			}
+			st.Gaps = kept
+		}
+	}
+
+	if isCurrent {
+		mirrorCurrentAgentSeq(&st, cur, rep.BatchSeq)
+	}
 	return &st, gap
+}
+
+func formatSeqRanges(rs []agentSeqRange) string {
+	if len(rs) == 0 {
+		return "none"
+	}
+	parts := make([]string, 0, len(rs))
+	for _, r := range rs {
+		if r.From == r.To {
+			parts = append(parts, fmt.Sprintf("%d", r.From))
+		} else {
+			parts = append(parts, fmt.Sprintf("%d-%d", r.From, r.To))
+		}
+	}
+	return strings.Join(parts, ",")
 }
 
 type incidentCommitPending struct {
@@ -294,10 +549,17 @@ func (s *AnomalyStore) persistIncidentMutationLocked(agentID string, backup inci
 	}
 	pending.IncidentSnapshotSHA256 = incidentSnapshotHash(incidentData)
 	seqState, seqGap := nextAgentSequence(committed.AgentSeq, report, time.Now())
-	if seqGap {
-		log.Printf("[server][INTEGRITY] Agent %q 上报批次序号跳跃: instance=%s missing=%d..%d last_confirmed=%d contiguous=%d",
-			agentID, seqState.AgentInstanceID, seqState.LastAgentSeqGapFrom, seqState.LastAgentSeqGapTo,
-			seqState.LastConfirmedAgentBatchSeq, seqState.HighestContiguousAgentBatchSeq)
+	if seqGap && seqState != nil {
+		log.Printf("[server][INTEGRITY] Agent %q 上报批次序号跳跃: instance=%s missing=%d..%d last_confirmed=%d contiguous=%d missing_ranges=%s",
+			agentID, seqState.LastAgentSeqGapInstanceID, seqState.LastAgentSeqGapFrom, seqState.LastAgentSeqGapTo,
+			seqState.LastConfirmedAgentBatchSeq, seqState.HighestContiguousAgentBatchSeq,
+			formatSeqRanges(seqState.MissingRanges))
+	}
+	if seqState != nil && committed.AgentSeq != nil && seqState.AgentSeqGapFilledCount > committed.AgentSeq.AgentSeqGapFilledCount {
+		log.Printf("[server][INTEGRITY] Agent %q 上报批次序号缺口补齐: instance=%s filled=%d missing_ranges=%s contiguous=%d",
+			agentID, seqState.AgentInstanceID,
+			seqState.AgentSeqGapFilledCount-committed.AgentSeq.AgentSeqGapFilledCount,
+			formatSeqRanges(seqState.MissingRanges), seqState.HighestContiguousAgentBatchSeq)
 	}
 	pending.AgentSeq = seqState
 	active, unknown := s.inc.statsLocked(agentID)

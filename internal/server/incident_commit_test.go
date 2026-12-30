@@ -431,3 +431,239 @@ func TestIncidentCommitTracksAgentBatchSequenceSeparatelyFromEventCommitSeq(t *t
 		t.Fatalf("旧 Agent 不上报序号时不得修改序号状态: %+v", rec.AgentSeq)
 	}
 }
+
+func TestNextAgentSequenceRangesFillOutOfOrder(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	mk := func(seq uint64) *model.IncidentReport {
+		return &model.IncidentReport{AgentID: "a", SentAt: now, AgentInstanceID: "inst-r", BatchSeq: seq}
+	}
+	var st *incidentAgentSequence
+	var gap bool
+
+	st, gap = nextAgentSequence(st, mk(4), now)
+	if !gap {
+		t.Fatal("首个批次 4 应识别出缺口 1..3")
+	}
+	if st.HighestContiguousAgentBatchSeq != 0 || st.LastConfirmedAgentBatchSeq != 4 {
+		t.Fatalf("收到 4 后最高连续应为 0、最大确认应为 4: %+v", st)
+	}
+	if len(st.ConfirmedRanges) != 1 || st.ConfirmedRanges[0] != (agentSeqRange{From: 4, To: 4}) {
+		t.Fatalf("确认区间应只有 [4,4]: %+v", st.ConfirmedRanges)
+	}
+	if len(st.MissingRanges) != 1 || st.MissingRanges[0] != (agentSeqRange{From: 1, To: 3}) {
+		t.Fatalf("缺失区间应为 [1,3]: %+v", st.MissingRanges)
+	}
+	if st.AgentSeqGapCount != 1 || st.LastAgentSeqGapFrom != 1 || st.LastAgentSeqGapTo != 3 || len(st.Gaps) != 1 {
+		t.Fatalf("缺口记录不正确: %+v", st)
+	}
+
+	st, gap = nextAgentSequence(st, mk(2), now)
+	if gap {
+		t.Fatal("收到缺失范围内的批次 2 不应重复计为新缺口")
+	}
+	if st.HighestContiguousAgentBatchSeq != 0 {
+		t.Fatalf("收到 2 后仍缺 1，最高连续应为 0: %+v", st)
+	}
+	if len(st.ConfirmedRanges) != 2 || st.ConfirmedRanges[0] != (agentSeqRange{From: 2, To: 2}) ||
+		st.ConfirmedRanges[1] != (agentSeqRange{From: 4, To: 4}) {
+		t.Fatalf("确认区间应为 [2,2],[4,4]: %+v", st.ConfirmedRanges)
+	}
+	if len(st.MissingRanges) != 2 || st.MissingRanges[0] != (agentSeqRange{From: 1, To: 1}) ||
+		st.MissingRanges[1] != (agentSeqRange{From: 3, To: 3}) {
+		t.Fatalf("缺失区间应为 [1,1],[3,3]: %+v", st.MissingRanges)
+	}
+
+	st, gap = nextAgentSequence(st, mk(3), now)
+	if gap {
+		t.Fatal("收到 3 不应重复计为新缺口")
+	}
+	if st.HighestContiguousAgentBatchSeq != 0 {
+		t.Fatalf("收到 3 后仍缺 1，最高连续应为 0: %+v", st)
+	}
+	if len(st.ConfirmedRanges) != 1 || st.ConfirmedRanges[0] != (agentSeqRange{From: 2, To: 4}) {
+		t.Fatalf("确认区间应合并为 [2,4]: %+v", st.ConfirmedRanges)
+	}
+	if len(st.MissingRanges) != 1 || st.MissingRanges[0] != (agentSeqRange{From: 1, To: 1}) {
+		t.Fatalf("缺失区间应收缩为 [1,1]: %+v", st.MissingRanges)
+	}
+
+	// 收到 1 后补齐全部缺口：最高连续应推进到 4，缺失与缺口列表清空。
+	st, gap = nextAgentSequence(st, mk(1), now)
+	if gap {
+		t.Fatal("补齐已有缺口不应计为新缺口")
+	}
+	if st.HighestContiguousAgentBatchSeq != 4 || st.LastConfirmedAgentBatchSeq != 4 {
+		t.Fatalf("补齐后最高连续应为 4: %+v", st)
+	}
+	if len(st.ConfirmedRanges) != 1 || st.ConfirmedRanges[0] != (agentSeqRange{From: 1, To: 4}) {
+		t.Fatalf("确认区间应合并为 [1,4]: %+v", st.ConfirmedRanges)
+	}
+	if len(st.MissingRanges) != 0 || len(st.Gaps) != 0 {
+		t.Fatalf("补齐后缺失与缺口列表应清空: missing=%+v gaps=%+v", st.MissingRanges, st.Gaps)
+	}
+	if st.AgentSeqGapCount != 1 || st.AgentSeqGapFilledCount != 1 {
+		t.Fatalf("缺口计数应保持 1 且补齐计数为 1: %+v", st)
+	}
+
+	// 重复批次幂等：不重复告警、不改变状态。
+	before := *st
+	st, gap = nextAgentSequence(st, mk(3), now)
+	if gap || st.AgentSeqGapCount != before.AgentSeqGapCount || st.HighestContiguousAgentBatchSeq != before.HighestContiguousAgentBatchSeq {
+		t.Fatalf("重复批次应幂等: %+v", st)
+	}
+	if len(st.ConfirmedRanges) != 1 || st.ConfirmedRanges[0] != (agentSeqRange{From: 1, To: 4}) {
+		t.Fatalf("重复批次不得改变确认区间: %+v", st.ConfirmedRanges)
+	}
+}
+
+func TestNextAgentSequenceMultipleGapsMergedAndCleared(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	mk := func(seq uint64) *model.IncidentReport {
+		return &model.IncidentReport{AgentID: "a", SentAt: now, AgentInstanceID: "inst-g", BatchSeq: seq}
+	}
+	var st *incidentAgentSequence
+	for _, seq := range []uint64{1, 4, 6} {
+		st, _ = nextAgentSequence(st, mk(seq), now)
+	}
+	if len(st.MissingRanges) != 2 || st.MissingRanges[0] != (agentSeqRange{From: 2, To: 3}) ||
+		st.MissingRanges[1] != (agentSeqRange{From: 5, To: 5}) {
+		t.Fatalf("应记录两个独立缺口 [2,3],[5,5]: %+v", st.MissingRanges)
+	}
+	if len(st.Gaps) != 2 || st.AgentSeqGapCount != 2 || st.HighestContiguousAgentBatchSeq != 1 {
+		t.Fatalf("缺口列表/计数/最高连续不正确: %+v", st)
+	}
+	st, gap := nextAgentSequence(st, mk(5), now)
+	if gap {
+		t.Fatal("补齐 5 不应计为新缺口")
+	}
+	if len(st.MissingRanges) != 1 || st.MissingRanges[0] != (agentSeqRange{From: 2, To: 3}) || len(st.Gaps) != 1 {
+		t.Fatalf("补齐 5 后只应剩 [2,3]: missing=%+v gaps=%+v", st.MissingRanges, st.Gaps)
+	}
+	if st.AgentSeqGapFilledCount != 1 || st.HighestContiguousAgentBatchSeq != 1 {
+		t.Fatalf("补齐一个缺口后计数/连续序号不正确: %+v", st)
+	}
+	st, _ = nextAgentSequence(st, mk(2), now)
+	if len(st.MissingRanges) != 1 || st.MissingRanges[0] != (agentSeqRange{From: 3, To: 3}) {
+		t.Fatalf("收到 2 后缺口应收缩为 [3,3]: %+v", st.MissingRanges)
+	}
+	st, _ = nextAgentSequence(st, mk(3), now)
+	if len(st.MissingRanges) != 0 || len(st.Gaps) != 0 || st.HighestContiguousAgentBatchSeq != 6 {
+		t.Fatalf("全部补齐后应连续到 6 且无缺口: %+v", st)
+	}
+	if st.AgentSeqGapCount != 2 || st.AgentSeqGapFilledCount != 2 {
+		t.Fatalf("缺口计数应为 2、补齐计数应为 2: %+v", st)
+	}
+}
+
+func TestNextAgentSequenceMultipleInstancesLateBatchDoesNotOverrideCurrent(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	mk := func(inst string, seq uint64) *model.IncidentReport {
+		return &model.IncidentReport{AgentID: "a", SentAt: now, AgentInstanceID: inst, BatchSeq: seq}
+	}
+	var st *incidentAgentSequence
+	// 旧实例 inst-a 收到 1、3（缺 2）。
+	st, _ = nextAgentSequence(st, mk("inst-a", 1), now)
+	st, _ = nextAgentSequence(st, mk("inst-a", 3), now)
+	if st.AgentInstanceID != "inst-a" || st.HighestContiguousAgentBatchSeq != 1 || len(st.MissingRanges) != 1 {
+		t.Fatalf("inst-a 状态不正确: %+v", st)
+	}
+	// 新实例 inst-b 开始上报并成为当前实例。
+	st, _ = nextAgentSequence(st, mk("inst-b", 1), now)
+	st, _ = nextAgentSequence(st, mk("inst-b", 2), now)
+	if st.AgentInstanceID != "inst-b" || st.HighestContiguousAgentBatchSeq != 2 || len(st.MissingRanges) != 0 {
+		t.Fatalf("inst-b 应成为当前实例且连续到 2: %+v", st)
+	}
+	// 旧实例 inst-a 的迟到批次 2：只补齐 inst-a 自己的缺口，不覆盖当前 inst-b 摘要。
+	st, gap := nextAgentSequence(st, mk("inst-a", 2), now)
+	if gap {
+		t.Fatal("旧实例迟到补齐不应计为新缺口")
+	}
+	if st.AgentInstanceID != "inst-b" || st.AgentBatchSeq != 2 || st.LastConfirmedAgentBatchSeq != 2 ||
+		st.HighestContiguousAgentBatchSeq != 2 || len(st.MissingRanges) != 0 {
+		t.Fatalf("旧实例迟到批次不得覆盖当前实例状态: %+v", st)
+	}
+	old := st.Instances["inst-a"]
+	if old == nil || old.HighestContiguous != 3 || old.LastConfirmed != 3 || len(old.Missing) != 0 {
+		t.Fatalf("旧实例自身状态应被补齐为连续 3: %+v", old)
+	}
+	// 当前实例 inst-b 继续上报 4：缺 3，状态独立推进，不影响 inst-a。
+	st, _ = nextAgentSequence(st, mk("inst-b", 4), now)
+	if st.AgentInstanceID != "inst-b" || st.HighestContiguousAgentBatchSeq != 2 ||
+		len(st.MissingRanges) != 1 || st.MissingRanges[0] != (agentSeqRange{From: 3, To: 3}) {
+		t.Fatalf("inst-b 收到 4 后应缺 3: %+v", st)
+	}
+	if st.Instances["inst-a"].HighestContiguous != 3 {
+		t.Fatalf("inst-b 更新不得影响 inst-a 状态: %+v", st.Instances["inst-a"])
+	}
+	if len(st.Gaps) != 1 || st.Gaps[0].InstanceID != "inst-b" || st.Gaps[0].From != 3 || st.Gaps[0].To != 3 {
+		t.Fatalf("缺口列表应只包含当前实例 inst-b 的缺口: %+v", st.Gaps)
+	}
+}
+
+func TestIncidentCommitPersistsMultipleAgentInstanceStates(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewAnomalyStore(dir, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Truncate(time.Second)
+	mk := func(inst string, seq uint64, count int) *model.IncidentReport {
+		node := sampleIncident("multi-inst-incident", model.StateOpen, now)
+		node.AgentID = "multi-inst-agent"
+		node.Count = count
+		return &model.IncidentReport{
+			AgentID: "multi-inst-agent", SentAt: now, Nodes: []model.IntrusionNode{node},
+			AgentInstanceID: inst, BatchSeq: seq,
+		}
+	}
+	for i, seq := range []uint64{4, 2, 3} {
+		if _, err := store.ApplyIncidents(mk("inst-a", seq, i+1)); err != nil {
+			t.Fatalf("apply inst-a seq=%d: %v", seq, err)
+		}
+	}
+	rec := store.incidentCommits["multi-inst-agent"]
+	if rec.AgentSeq == nil || rec.AgentSeq.HighestContiguousAgentBatchSeq != 0 ||
+		len(rec.AgentSeq.MissingRanges) != 1 || rec.AgentSeq.MissingRanges[0] != (agentSeqRange{From: 1, To: 1}) {
+		t.Fatalf("inst-a 4,2,3 后应只缺 1 且最高连续为 0: %+v", rec.AgentSeq)
+	}
+	if _, err := store.ApplyIncidents(mk("inst-b", 1, 4)); err != nil {
+		t.Fatal(err)
+	}
+	// 旧实例 inst-a 的迟到批次 1。
+	if _, err := store.ApplyIncidents(mk("inst-a", 1, 5)); err != nil {
+		t.Fatal(err)
+	}
+	rec = store.incidentCommits["multi-inst-agent"]
+	if rec.AgentSeq.AgentInstanceID != "inst-b" || rec.AgentSeq.HighestContiguousAgentBatchSeq != 1 {
+		t.Fatalf("旧实例迟到批次不得覆盖当前实例摘要: %+v", rec.AgentSeq)
+	}
+	if st := rec.AgentSeq.Instances["inst-a"]; st == nil || st.HighestContiguous != 4 || st.LastConfirmed != 4 {
+		t.Fatalf("inst-a 应补齐为连续 4: %+v", st)
+	}
+	if st := rec.AgentSeq.Instances["inst-b"]; st == nil || st.HighestContiguous != 1 {
+		t.Fatalf("inst-b 状态应保留: %+v", st)
+	}
+
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	restarted, err := NewAnomalyStore(dir, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restarted.Close()
+	rec = restarted.incidentCommits["multi-inst-agent"]
+	if rec.AgentSeq == nil || rec.AgentSeq.AgentInstanceID != "inst-b" ||
+		rec.AgentSeq.Instances["inst-a"] == nil || rec.AgentSeq.Instances["inst-a"].HighestContiguous != 4 ||
+		rec.AgentSeq.Instances["inst-b"] == nil || rec.AgentSeq.Instances["inst-b"].HighestContiguous != 1 {
+		t.Fatalf("重启后应保留多个实例的序号状态: %+v", rec.AgentSeq)
+	}
+	// 重启后旧实例 inst-a 再迟到 5：仍只更新 inst-a。
+	if _, err := restarted.ApplyIncidents(mk("inst-a", 5, 6)); err != nil {
+		t.Fatal(err)
+	}
+	rec = restarted.incidentCommits["multi-inst-agent"]
+	if rec.AgentSeq.AgentInstanceID != "inst-b" || rec.AgentSeq.Instances["inst-a"].HighestContiguous != 5 {
+		t.Fatalf("重启后旧实例迟到批次仍不得覆盖当前实例: %+v", rec.AgentSeq)
+	}
+}

@@ -175,15 +175,17 @@ func Execute(args []string) int {
 		agentID = sanitizeID(host) + "-" + randomHex(4)
 	}
 	_ = saveAgentID(opt.StateDir, agentID)
-	// Agent 启动实例 ID：每次进程启动生成新值，用于服务端区分重启前后的批次序号空间。
-	agentInstanceID := randomHex(8)
+	// Agent 上报实例 ID 与批次序号持久化在状态目录：重启后沿用同一实例与单调递增序号，
+	// 使停机前 Spool 中未补发完的历史批次与重启后的新批次处于同一序号空间，
+	// 避免新实例批次与旧 Spool 批次交错导致服务端反复切换序号空间。
+	agentInstanceID, incSeqStart, seqLoaded := loadOrInitIncidentSeq(opt.StateDir)
 
 	root := fsutil.NewRoot(opt.Root)
 	tags := splitCSV(opt.Tags)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	fmt.Printf("[agent] id=%s instance=%s server=%s root=%s interval=%s\n", agentID, agentInstanceID, opt.Server, displayRoot(root), opt.Interval)
+	fmt.Printf("[agent] id=%s instance=%s seq_resume=%d seq_loaded=%v server=%s root=%s interval=%s\n", agentID, agentInstanceID, incSeqStart, seqLoaded, opt.Server, displayRoot(root), opt.Interval)
 
 	// 行为监测配置（v1.1）。
 	if opt.AuditLog == "" {
@@ -313,8 +315,8 @@ func Execute(args []string) int {
 
 	trigger := "startup"
 	var lastDeepSkipped int64
-	// Agent 侧上报批次序号（仅本启动实例内单调递增；与服务端 EventCommitSeq 无关）。
-	var incBatchSeq uint64
+	// Agent 侧上报批次序号（持久化且跨重启单调递增；与服务端 EventCommitSeq 无关）。
+	incBatchSeq := incSeqStart
 	for {
 		// 新一轮后台 I/O 预算：限制单轮目录扫描条目、哈希/读取字节与耗时。
 		defaultBackground.BeginRound()
@@ -527,6 +529,9 @@ func Execute(args []string) int {
 		incNodes := incTracker.PendingNodes()
 		if len(incNodes) > 0 {
 			incBatchSeq++
+			if err := saveIncidentSeq(opt.StateDir, agentInstanceID, incBatchSeq); err != nil {
+				fmt.Fprintf(os.Stderr, "[agent] 持久化上报批次序号失败(instance=%s seq=%d): %v\n", agentInstanceID, incBatchSeq, err)
+			}
 			ir := &model.IncidentReport{
 				AgentID:         agentID,
 				SentAt:          now,
@@ -968,6 +973,64 @@ func highSignalIDs(nodes []model.IntrusionNode) []string {
 		}
 	}
 	return out
+}
+
+// incidentSeqState 持久化的 Agent 上报实例 ID 与批次序号计数。
+type incidentSeqState struct {
+	InstanceID string `json:"instance_id"`
+	NextSeq    uint64 `json:"next_seq"`
+}
+
+func incidentSeqPath(stateDir string) string {
+	return filepath.Join(stateDir, "incident-seq.json")
+}
+
+// loadOrInitIncidentSeq 加载或初始化 Agent 上报实例 ID 与批次序号。
+// 实例 ID 与序号计数随状态目录持久化（并与 Spool 中的 IncidentReport 一起携带），
+// 重启后继续使用同一实例与递增序号；状态文件缺失/损坏时生成新实例并从 0 开始。
+func loadOrInitIncidentSeq(stateDir string) (instanceID string, nextSeq uint64, loaded bool) {
+	if b, err := os.ReadFile(incidentSeqPath(stateDir)); err == nil {
+		var st incidentSeqState
+		if json.Unmarshal(b, &st) == nil && st.InstanceID != "" {
+			return st.InstanceID, st.NextSeq, true
+		}
+	}
+	instanceID = randomHex(8)
+	_ = saveIncidentSeq(stateDir, instanceID, 0)
+	return instanceID, 0, false
+}
+
+// saveIncidentSeq 原子持久化实例 ID 与已使用的最大批次序号（临时文件 → fsync → rename）。
+func saveIncidentSeq(stateDir, instanceID string, nextSeq uint64) error {
+	data, err := json.Marshal(incidentSeqState{InstanceID: instanceID, NextSeq: nextSeq})
+	if err != nil {
+		return err
+	}
+	path := incidentSeqPath(stateDir)
+	tmp := path + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 func loadAgentID(stateDir string) string {
