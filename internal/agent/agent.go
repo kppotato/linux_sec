@@ -167,6 +167,13 @@ func Execute(args []string) int {
 		fmt.Fprintf(os.Stderr, "[agent] 创建状态目录失败: %v\n", err)
 		return 1
 	}
+	// 状态目录独占运行锁：同一 StateDir 只允许一个 Agent 进程，持有到进程退出。
+	stateLock, lockErr := acquireStateDirLock(opt.StateDir)
+	if lockErr != nil {
+		fmt.Fprintf(os.Stderr, "[agent][INTEGRITY] state_dir_locked: %v\n", lockErr)
+		return 1
+	}
+	defer func() { _ = stateLock.Release() }()
 	agentID := strings.TrimSpace(opt.AgentID)
 	if agentID == "" {
 		agentID = loadAgentID(opt.StateDir)
@@ -179,16 +186,53 @@ func Execute(args []string) int {
 	// Agent 上报实例 ID 与批次序号持久化在状态目录：重启后沿用同一实例与单调递增序号，
 	// 使停机前 Spool 中未补发完的历史批次与重启后的新批次处于同一序号空间，
 	// 避免新实例批次与旧 Spool 批次交错导致服务端反复切换序号空间。
+	// 序号状态文件缺失时，若仍存在 Pending Batch 或 Spool 中历史入侵批次，
+	// 不得自动生成新实例继续运行（旧批次可能尚未确认，会切换序号空间）；
+	// 必须拒绝启动并进入人工完整性恢复流程。
+	if _, statErr := os.Stat(incidentSeqPath(opt.StateDir)); errors.Is(statErr, os.ErrNotExist) {
+		pendingExists, spoolIncidents, checkErr := detectHistoricalIncidentData(opt.StateDir, opt.SpoolDir)
+		if checkErr != nil {
+			fmt.Fprintf(os.Stderr, "[agent][INTEGRITY] sequence_state_missing_check_failed: 检查历史待确认入侵批次失败，拒绝自动创建新实例: %v\n", checkErr)
+			return 1
+		}
+		if pendingExists || spoolIncidents > 0 {
+			fmt.Fprintf(os.Stderr, "[agent][INTEGRITY] sequence_state_missing_with_pending_data: 序号状态文件缺失，但存在历史待确认入侵批次（pending=%v spool_incident_files=%d）；拒绝自动生成新实例继续运行，请人工核对后恢复 incident-seq.json 或备份/移除历史批次数据再启动\n",
+				pendingExists, spoolIncidents)
+			return 1
+		}
+	} else if statErr != nil {
+		fmt.Fprintf(os.Stderr, "[agent][INTEGRITY] sequence_state_stat_failed: 检查序号状态文件失败，拒绝启动: %v\n", statErr)
+		return 1
+	}
 	agentInstanceID, incSeqStart, seqLoaded, seqInitErr := loadOrInitIncidentSeq(opt.StateDir)
 	if seqInitErr != nil {
 		fmt.Fprintf(os.Stderr, "[agent] 初始化上报序号状态失败（无法可靠持久化实例与批次序号，拒绝启动以避免序号复用）: %v\n", seqInitErr)
 		return 1
 	}
+	// 最近一次入侵节点批次状态（健康上报用）：delivered/spooled/allocated/content_persist_failed/uncertain。
+	batchState := ""
+	var batchSeq uint64
+	var batchLastErr string
+	// Pending Batch 完整性锁定：损坏或实例冲突时锁定，禁止创建新批次、禁止覆盖原文件，
+	// 仅人工核对修复/移除 pending 文件并重启后解除。
+	batchLocked := false
+	batchLockReason := ""
 	// 启动恢复：若存在未完成的 pending batch 且其序号高于已持久化序号（崩溃窗口：pending 已落盘、
-	// 序号文件尚未推进），先补持久化序号，避免后续复用同一序号；损坏/冲突文件留待主循环按不确定状态保留现场。
+	// 序号文件尚未推进），先补持久化序号，避免后续复用同一序号；损坏/冲突文件保持原样并进入锁定状态。
 	if pb, ok, perr := loadIncidentPendingBatch(opt.StateDir); perr != nil {
-		fmt.Fprintf(os.Stderr, "[agent][INTEGRITY] incident_batch_uncertain: 启动时 pending batch 无法解析（将保留现场并按不确定处理）: %v\n", perr)
-	} else if ok && pb.InstanceID == agentInstanceID && pb.BatchSeq > incSeqStart {
+		batchLocked = true
+		batchLockReason = perr.Error()
+		batchState = incidentBatchStateUncertain
+		batchLastErr = perr.Error()
+		fmt.Fprintf(os.Stderr, "[agent][INTEGRITY] incident_batch_locked: 启动时 pending batch 无法解析，进入批次完整性锁定状态（保留原文件，禁止创建新批次；请人工核对修复/移除 incident-pending-batch.json 并重启）: %v\n", perr)
+	} else if ok && pb.InstanceID != agentInstanceID {
+		batchLocked = true
+		batchLockReason = "pending batch 实例与当前实例不一致"
+		batchState = incidentBatchStateUncertain
+		batchLastErr = batchLockReason
+		fmt.Fprintf(os.Stderr, "[agent][INTEGRITY] incident_batch_locked: %s（pending_instance=%s current_instance=%s），保留原文件并禁止创建新批次，请人工核对\n",
+			batchLockReason, pb.InstanceID, agentInstanceID)
+	} else if ok && pb.BatchSeq > incSeqStart {
 		if serr := saveIncidentSeq(opt.StateDir, agentInstanceID, pb.BatchSeq); serr != nil {
 			fmt.Fprintf(os.Stderr, "[agent] 恢复 pending batch 序号失败（拒绝启动以避免序号复用）: %v\n", serr)
 			return 1
@@ -339,10 +383,6 @@ func Execute(args []string) int {
 	seqPersistFailed := false
 	var seqPersistFailedTotal int64
 	var seqPersistLastErr string
-	// 最近一次入侵节点批次状态（健康上报用）：delivered/spooled/allocated/content_persist_failed/uncertain。
-	batchState := ""
-	var batchSeq uint64
-	var batchLastErr string
 	for {
 		// 新一轮后台 I/O 预算：限制单轮目录扫描条目、哈希/读取字节与耗时。
 		defaultBackground.BeginRound()
@@ -501,6 +541,8 @@ func Execute(args []string) int {
 			BatchState:         batchState,
 			BatchSeq:           batchSeq,
 			BatchLastError:     batchLastErr,
+			BatchLocked:        batchLocked,
+			BatchLockReason:    batchLockReason,
 		})
 		deepSkippedThisRound := procRes.Truncated || procRes.Partial || deepSkipped > lastDeepSkipped
 		EvaluateCollectHealth(&status, perf, scanTruncated, deepSkippedThisRound)
@@ -564,156 +606,177 @@ func Execute(args []string) int {
 		// 否则为本轮新增/变化 + 上次未确认节点分配新序号：先落盘 pending batch，再持久化序号，最后发送/入 spool。
 		// 只有服务端 durable ACK 或可靠写入本地 spool 才 ACK 清除节点 pending。
 		incNodes := incTracker.PendingNodes()
-		pb, hasPending, pbErr := loadIncidentPendingBatch(opt.StateDir)
-		if pbErr != nil {
+		if batchLocked {
+			// 批次完整性锁定：禁止创建新批次、禁止覆盖/移动原始 pending 文件；
+			// 仅人工核对修复或移除 pending 文件并重启后解除。
 			batchState = incidentBatchStateUncertain
-			batchLastErr = pbErr.Error()
-			fmt.Fprintf(os.Stderr, "[agent][INTEGRITY] incident_batch_uncertain: %v\n", pbErr)
-			if preserved, perr := preserveCorruptPendingBatch(opt.StateDir, "corrupt"); perr != nil {
-				fmt.Fprintf(os.Stderr, "[agent] 保留损坏 pending batch 文件失败: %v\n", perr)
-			} else {
-				fmt.Fprintf(os.Stderr, "[agent] 损坏 pending batch 已保留到 %s\n", preserved)
+			if batchLastErr == "" {
+				batchLastErr = batchLockReason
 			}
-			pb, hasPending = nil, false
-		}
-		if hasPending && pb.InstanceID != agentInstanceID {
-			batchState = incidentBatchStateUncertain
-			batchLastErr = "pending batch 实例与当前实例不一致"
-			fmt.Fprintf(os.Stderr, "[agent][INTEGRITY] incident_batch_uncertain: %s pending_instance=%s current_instance=%s\n", batchLastErr, pb.InstanceID, agentInstanceID)
-			if preserved, perr := preserveCorruptPendingBatch(opt.StateDir, "conflict"); perr != nil {
-				fmt.Fprintf(os.Stderr, "[agent] 保留冲突 pending batch 文件失败: %v\n", perr)
-			} else {
-				fmt.Fprintf(os.Stderr, "[agent] 冲突 pending batch 已保留到 %s\n", preserved)
+		} else {
+			pb, hasPending, pbErr := loadIncidentPendingBatch(opt.StateDir)
+			if pbErr != nil {
+				batchLocked = true
+				batchLockReason = pbErr.Error()
+				batchState = incidentBatchStateUncertain
+				batchLastErr = pbErr.Error()
+				fmt.Fprintf(os.Stderr, "[agent][INTEGRITY] incident_batch_locked: pending batch 读取失败，进入批次完整性锁定状态（保留原文件不覆盖，禁止创建新批次；请人工核对修复/移除 incident-pending-batch.json 并重启）: %v\n", pbErr)
+				pb, hasPending = nil, false
+			} else if hasPending && pb.InstanceID != agentInstanceID {
+				batchLocked = true
+				batchLockReason = "pending batch 实例与当前实例不一致"
+				batchState = incidentBatchStateUncertain
+				batchLastErr = batchLockReason
+				fmt.Fprintf(os.Stderr, "[agent][INTEGRITY] incident_batch_locked: %s（pending_instance=%s current_instance=%s），保留原文件并禁止创建新批次，请人工核对\n",
+					batchLockReason, pb.InstanceID, agentInstanceID)
+				pb, hasPending = nil, false
 			}
-			pb, hasPending = nil, false
-		}
-		if hasPending {
-			batchSeq = pb.BatchSeq
-			if pb.BatchSeq > incBatchSeq {
-				// 崩溃窗口：pending batch 已落盘但序号文件尚未推进，先补持久化序号再发送。
-				if serr := saveIncidentSeq(opt.StateDir, agentInstanceID, pb.BatchSeq); serr != nil {
-					seqPersistFailed = true
-					seqPersistFailedTotal++
-					seqPersistLastErr = serr.Error()
-					batchState = incidentBatchStateAllocated
-					batchLastErr = serr.Error()
-					fmt.Fprintf(os.Stderr, "[agent][INTEGRITY] sequence_persistence_failed: 恢复 pending batch 序号失败 instance=%s batch_seq=%d err=%v\n", agentInstanceID, pb.BatchSeq, serr)
-				} else {
-					if seqPersistFailed {
-						fmt.Printf("[agent][INTEGRITY] 上报批次序号持久化已恢复，恢复正常序号上报 instance=%s seq=%d\n", agentInstanceID, pb.BatchSeq)
-					}
-					seqPersistFailed = false
-					seqPersistLastErr = ""
-					incBatchSeq = pb.BatchSeq
-				}
-			}
-			if !seqPersistFailed {
-				state, pushErr, spoolErr, spoolPath := sendOrSpoolIncidentBatch(ctx, opt, pb)
-				switch state {
-				case incidentBatchStateDelivered:
-					batchState = incidentBatchStateDelivered
-					batchLastErr = ""
-					if derr := deleteIncidentPendingBatch(opt.StateDir); derr != nil {
-						fmt.Fprintf(os.Stderr, "[agent] pending batch 清理失败(下轮将幂等重发): %v\n", derr)
-					}
-					fmt.Printf("[agent] 恢复 pending batch 上报成功 seq=%d nodes=%d\n", pb.BatchSeq, len(pb.Report.Nodes))
-					incTracker.Ack(incidentIDs(pb.Report.Nodes))
-					pump.AckReported(highSignalIDs(pb.Report.Nodes))
-				case incidentBatchStateSpooled:
-					batchState = incidentBatchStateSpooled
-					batchLastErr = ""
-					if derr := deleteIncidentPendingBatch(opt.StateDir); derr != nil {
-						fmt.Fprintf(os.Stderr, "[agent] pending batch 清理失败(下轮将幂等重发): %v\n", derr)
-					}
-					fmt.Fprintf(os.Stderr, "[agent] 恢复 pending batch 上报失败(%v)，已暂存到 %s，下个周期重试\n", pushErr, spoolPath)
-					incTracker.Ack(incidentIDs(pb.Report.Nodes))
-				default:
-					batchState = incidentBatchStateAllocated
-					batchLastErr = fmt.Sprintf("push=%v spool=%v", pushErr, spoolErr)
-					fmt.Fprintf(os.Stderr, "[agent] 恢复 pending batch 上报失败(%v)，暂存也失败(%v)，保留 pending batch seq=%d 下轮重试\n", pushErr, spoolErr, pb.BatchSeq)
-					pump.ReleaseHigh(highSignalIDs(pb.Report.Nodes))
-				}
-			}
-		} else if len(incNodes) > 0 {
-			if incBatchSeq == math.MaxUint64 {
-				seqPersistFailed = true
-				seqPersistFailedTotal++
-				seqPersistLastErr = "上报批次序号已达上限"
-				batchState = incidentBatchStateContentPersistFailed
-				batchLastErr = seqPersistLastErr
-				fmt.Fprintf(os.Stderr, "[agent][INTEGRITY] sequence_persistence_failed: %s instance=%s last_seq=%d\n", seqPersistLastErr, agentInstanceID, incBatchSeq)
-			} else {
-				nextSeq := incBatchSeq + 1
-				ir := &model.IncidentReport{
-					AgentID:         agentID,
-					SentAt:          now,
-					Nodes:           incNodes,
-					AgentInstanceID: agentInstanceID,
-					BatchSeq:        nextSeq,
-				}
-				pending := &incidentPendingBatch{
-					InstanceID: agentInstanceID,
-					BatchSeq:   nextSeq,
-					State:      incidentBatchStateAllocated,
-					Report:     ir,
-					CreatedAt:  now,
-					UpdatedAt:  now,
-				}
-				if perr := saveIncidentPendingBatch(opt.StateDir, pending); perr != nil {
-					// 已分配序号但未能持久化报告内容：不推进序号、不发送，保留 pending 节点下轮重试。
-					batchState = incidentBatchStateContentPersistFailed
-					batchSeq = nextSeq
-					batchLastErr = perr.Error()
-					fmt.Fprintf(os.Stderr, "[agent][INTEGRITY] incident_batch_content_persist_failed: 序号与报告内容未能持久化，暂停发送 batch_seq=%d err=%v\n", nextSeq, perr)
-				} else if serr := saveIncidentSeq(opt.StateDir, agentInstanceID, nextSeq); serr != nil {
-					// 序号持久化失败：pending batch 已保留（内容与序号绑定），不发送、不推进内存序号；
-					// 恢复后从 pending batch 继续，避免重启后复用同一序号。
-					seqPersistFailed = true
-					seqPersistFailedTotal++
-					seqPersistLastErr = serr.Error()
-					batchState = incidentBatchStateAllocated
-					batchSeq = nextSeq
-					batchLastErr = serr.Error()
-					fmt.Fprintf(os.Stderr, "[agent][INTEGRITY] sequence_persistence_failed: 上报批次序号持久化失败，暂停新批次上报 instance=%s last_seq=%d err=%v\n",
-						agentInstanceID, incBatchSeq, serr)
-				} else {
-					if seqPersistFailed {
-						fmt.Printf("[agent][INTEGRITY] 上报批次序号持久化已恢复，恢复正常序号上报 instance=%s seq=%d\n", agentInstanceID, nextSeq)
-					}
-					seqPersistFailed = false
-					seqPersistLastErr = ""
-					incBatchSeq = nextSeq
-					batchSeq = nextSeq
-					state, pushErr, spoolErr, spoolPath := sendOrSpoolIncidentBatch(ctx, opt, pending)
-					switch state {
-					case incidentBatchStateDelivered:
-						batchState = incidentBatchStateDelivered
-						batchLastErr = ""
-						if derr := deleteIncidentPendingBatch(opt.StateDir); derr != nil {
-							fmt.Fprintf(os.Stderr, "[agent] pending batch 清理失败(下轮将幂等重发): %v\n", derr)
-						}
-						fmt.Printf("[agent] 入侵节点上报成功 nodes=%d 活动入侵=%d 未知=%d\n", len(incNodes), rep.ActiveIncidents, rep.UnknownIncidents)
-						incTracker.Ack(incidentIDs(incNodes))
-						pump.AckReported(highSignalIDs(incNodes))
-					case incidentBatchStateSpooled:
-						batchState = incidentBatchStateSpooled
-						batchLastErr = ""
-						if derr := deleteIncidentPendingBatch(opt.StateDir); derr != nil {
-							fmt.Fprintf(os.Stderr, "[agent] pending batch 清理失败(下轮将幂等重发): %v\n", derr)
-						}
-						fmt.Fprintf(os.Stderr, "[agent] 入侵节点上报失败(%v)，已暂存到 %s，下个周期重试\n", pushErr, spoolPath)
-						incTracker.Ack(incidentIDs(incNodes))
-					default:
+			if !batchLocked && hasPending {
+				batchSeq = pb.BatchSeq
+				if pb.BatchSeq > incBatchSeq {
+					// 崩溃窗口：pending batch 已落盘但序号文件尚未推进，先补持久化序号再发送。
+					if serr := saveIncidentSeq(opt.StateDir, agentInstanceID, pb.BatchSeq); serr != nil {
+						seqPersistFailed = true
+						seqPersistFailedTotal++
+						seqPersistLastErr = serr.Error()
 						batchState = incidentBatchStateAllocated
-						batchLastErr = fmt.Sprintf("push=%v spool=%v", pushErr, spoolErr)
-						fmt.Fprintf(os.Stderr, "[agent] 入侵节点上报失败(%v)，暂存也失败(%v)，保留 pending batch seq=%d 下轮重试\n", pushErr, spoolErr, nextSeq)
-						pump.ReleaseHigh(highSignalIDs(incNodes))
+						batchLastErr = serr.Error()
+						fmt.Fprintf(os.Stderr, "[agent][INTEGRITY] sequence_persistence_failed: 恢复 pending batch 序号失败 instance=%s batch_seq=%d err=%v\n", agentInstanceID, pb.BatchSeq, serr)
+					} else {
+						if seqPersistFailed {
+							fmt.Printf("[agent][INTEGRITY] 上报批次序号持久化已恢复，恢复正常序号上报 instance=%s seq=%d\n", agentInstanceID, pb.BatchSeq)
+						}
+						seqPersistFailed = false
+						seqPersistLastErr = ""
+						incBatchSeq = pb.BatchSeq
+					}
+				}
+				if !seqPersistFailed {
+					state, pushErr, spoolErr, spoolPath := sendOrSpoolIncidentBatch(ctx, opt, pb)
+					if errors.Is(spoolErr, ErrIncidentBatchConflict) {
+						batchLocked = true
+						batchLockReason = spoolErr.Error()
+						batchState = incidentBatchStateUncertain
+						batchLastErr = spoolErr.Error()
+						fmt.Fprintf(os.Stderr, "[agent][INTEGRITY] incident_batch_conflict: 同实例同序号但 Spool 内容不同，进入批次完整性锁定状态（保留 pending 与 spool 原文件，禁止创建新批次，请人工核对）: %v\n", spoolErr)
+						pump.ReleaseHigh(highSignalIDs(pb.Report.Nodes))
+					} else {
+						switch state {
+						case incidentBatchStateDelivered:
+							batchState = incidentBatchStateDelivered
+							batchLastErr = ""
+							if derr := deleteIncidentPendingBatch(opt.StateDir); derr != nil {
+								fmt.Fprintf(os.Stderr, "[agent] pending batch 清理失败(下轮将幂等重发): %v\n", derr)
+							}
+							fmt.Printf("[agent] 恢复 pending batch 上报成功 seq=%d nodes=%d\n", pb.BatchSeq, len(pb.Report.Nodes))
+							incTracker.Ack(incidentIDs(pb.Report.Nodes))
+							pump.AckReported(highSignalIDs(pb.Report.Nodes))
+						case incidentBatchStateSpooled:
+							batchState = incidentBatchStateSpooled
+							batchLastErr = ""
+							if derr := deleteIncidentPendingBatch(opt.StateDir); derr != nil {
+								fmt.Fprintf(os.Stderr, "[agent] pending batch 清理失败(下轮将幂等重发): %v\n", derr)
+							}
+							fmt.Fprintf(os.Stderr, "[agent] 恢复 pending batch 上报失败(%v)，已暂存到 %s，下个周期重试\n", pushErr, spoolPath)
+							incTracker.Ack(incidentIDs(pb.Report.Nodes))
+						default:
+							batchState = incidentBatchStateAllocated
+							batchLastErr = fmt.Sprintf("push=%v spool=%v", pushErr, spoolErr)
+							fmt.Fprintf(os.Stderr, "[agent] 恢复 pending batch 上报失败(%v)，暂存也失败(%v)，保留 pending batch seq=%d 下轮重试\n", pushErr, spoolErr, pb.BatchSeq)
+							pump.ReleaseHigh(highSignalIDs(pb.Report.Nodes))
+						}
+					}
+				}
+			} else if !batchLocked && len(incNodes) > 0 {
+				if incBatchSeq == math.MaxUint64 {
+					seqPersistFailed = true
+					seqPersistFailedTotal++
+					seqPersistLastErr = "上报批次序号已达上限"
+					batchState = incidentBatchStateContentPersistFailed
+					batchLastErr = seqPersistLastErr
+					fmt.Fprintf(os.Stderr, "[agent][INTEGRITY] sequence_persistence_failed: %s instance=%s last_seq=%d\n", seqPersistLastErr, agentInstanceID, incBatchSeq)
+				} else {
+					nextSeq := incBatchSeq + 1
+					ir := &model.IncidentReport{
+						AgentID:         agentID,
+						SentAt:          now,
+						Nodes:           incNodes,
+						AgentInstanceID: agentInstanceID,
+						BatchSeq:        nextSeq,
+					}
+					pending := &incidentPendingBatch{
+						InstanceID: agentInstanceID,
+						BatchSeq:   nextSeq,
+						State:      incidentBatchStateAllocated,
+						Report:     ir,
+						CreatedAt:  now,
+						UpdatedAt:  now,
+					}
+					if perr := saveIncidentPendingBatch(opt.StateDir, pending); perr != nil {
+						// 已分配序号但未能持久化报告内容：不推进序号、不发送，保留 pending 节点下轮重试。
+						batchState = incidentBatchStateContentPersistFailed
+						batchSeq = nextSeq
+						batchLastErr = perr.Error()
+						fmt.Fprintf(os.Stderr, "[agent][INTEGRITY] incident_batch_content_persist_failed: 序号与报告内容未能持久化，暂停发送 batch_seq=%d err=%v\n", nextSeq, perr)
+					} else if serr := saveIncidentSeq(opt.StateDir, agentInstanceID, nextSeq); serr != nil {
+						// 序号持久化失败：pending batch 已保留（内容与序号绑定），不发送、不推进内存序号；
+						// 恢复后从 pending batch 继续，避免重启后复用同一序号。
+						seqPersistFailed = true
+						seqPersistFailedTotal++
+						seqPersistLastErr = serr.Error()
+						batchState = incidentBatchStateAllocated
+						batchSeq = nextSeq
+						batchLastErr = serr.Error()
+						fmt.Fprintf(os.Stderr, "[agent][INTEGRITY] sequence_persistence_failed: 上报批次序号持久化失败，暂停新批次上报 instance=%s last_seq=%d err=%v\n",
+							agentInstanceID, incBatchSeq, serr)
+					} else {
+						if seqPersistFailed {
+							fmt.Printf("[agent][INTEGRITY] 上报批次序号持久化已恢复，恢复正常序号上报 instance=%s seq=%d\n", agentInstanceID, nextSeq)
+						}
+						seqPersistFailed = false
+						seqPersistLastErr = ""
+						incBatchSeq = nextSeq
+						batchSeq = nextSeq
+						state, pushErr, spoolErr, spoolPath := sendOrSpoolIncidentBatch(ctx, opt, pending)
+						if errors.Is(spoolErr, ErrIncidentBatchConflict) {
+							batchLocked = true
+							batchLockReason = spoolErr.Error()
+							batchState = incidentBatchStateUncertain
+							batchLastErr = spoolErr.Error()
+							fmt.Fprintf(os.Stderr, "[agent][INTEGRITY] incident_batch_conflict: 同实例同序号但 Spool 内容不同，进入批次完整性锁定状态（保留 pending 与 spool 原文件，禁止创建新批次，请人工核对）: %v\n", spoolErr)
+							pump.ReleaseHigh(highSignalIDs(incNodes))
+						} else {
+							switch state {
+							case incidentBatchStateDelivered:
+								batchState = incidentBatchStateDelivered
+								batchLastErr = ""
+								if derr := deleteIncidentPendingBatch(opt.StateDir); derr != nil {
+									fmt.Fprintf(os.Stderr, "[agent] pending batch 清理失败(下轮将幂等重发): %v\n", derr)
+								}
+								fmt.Printf("[agent] 入侵节点上报成功 nodes=%d 活动入侵=%d 未知=%d\n", len(incNodes), rep.ActiveIncidents, rep.UnknownIncidents)
+								incTracker.Ack(incidentIDs(incNodes))
+								pump.AckReported(highSignalIDs(incNodes))
+							case incidentBatchStateSpooled:
+								batchState = incidentBatchStateSpooled
+								batchLastErr = ""
+								if derr := deleteIncidentPendingBatch(opt.StateDir); derr != nil {
+									fmt.Fprintf(os.Stderr, "[agent] pending batch 清理失败(下轮将幂等重发): %v\n", derr)
+								}
+								fmt.Fprintf(os.Stderr, "[agent] 入侵节点上报失败(%v)，已暂存到 %s，下个周期重试\n", pushErr, spoolPath)
+								incTracker.Ack(incidentIDs(incNodes))
+							default:
+								batchState = incidentBatchStateAllocated
+								batchLastErr = fmt.Sprintf("push=%v spool=%v", pushErr, spoolErr)
+								fmt.Fprintf(os.Stderr, "[agent] 入侵节点上报失败(%v)，暂存也失败(%v)，保留 pending batch seq=%d 下轮重试\n", pushErr, spoolErr, nextSeq)
+								pump.ReleaseHigh(highSignalIDs(incNodes))
+							}
+						}
 					}
 				}
 			}
 		}
 		// 序号/批次持久化失败或状态不确定：立即补发一次健康状态（--once 模式没有下一轮机会）。
-		if seqPersistFailed || batchState == incidentBatchStateContentPersistFailed || batchState == incidentBatchStateUncertain {
+		if seqPersistFailed || batchLocked || batchState == incidentBatchStateContentPersistFailed || batchState == incidentBatchStateUncertain {
 			status.AgentHealth = buildAgentHealth(now, opt, tailer, pump, procRes, rm, incidentSeqStatus{
 				InstanceID:         agentInstanceID,
 				LastSeq:            incBatchSeq,
@@ -752,7 +815,7 @@ func Execute(args []string) int {
 			report.RenderText(os.Stdout, rep.Report, !opt.NoColor, false)
 		}
 		if opt.Once {
-			if seqPersistFailed || batchState == incidentBatchStateContentPersistFailed || batchState == incidentBatchStateUncertain {
+			if seqPersistFailed || batchLocked || batchState == incidentBatchStateContentPersistFailed || batchState == incidentBatchStateUncertain {
 				fmt.Fprintf(os.Stderr, "[agent][INTEGRITY] 单次运行完整性失败: seq_persist_failed=%v batch_state=%s err=%s\n",
 					seqPersistFailed, batchState, firstNonEmpty(seqPersistLastErr, batchLastErr))
 				return 2
@@ -1076,6 +1139,8 @@ type incidentSeqStatus struct {
 	BatchState         string
 	BatchSeq           uint64
 	BatchLastError     string
+	BatchLocked        bool
+	BatchLockReason    string
 }
 
 func buildAgentHealth(now time.Time, opt Options, tailer *behavior.AuditTailer, pump *auditPump, procRes behavior.ProcScanResult, rm *ResourceManager, seq incidentSeqStatus) *model.AgentHealth {
@@ -1093,6 +1158,8 @@ func buildAgentHealth(now time.Time, opt Options, tailer *behavior.AuditTailer, 
 		IncidentBatchState:       seq.BatchState,
 		IncidentBatchSeq:         seq.BatchSeq,
 		IncidentBatchLastError:   seq.BatchLastError,
+		IncidentBatchLocked:      seq.BatchLocked,
+		IncidentBatchLockReason:  seq.BatchLockReason,
 	}
 	if seq.PersistFailed {
 		ah.IncidentSeqState = "sequence_persistence_failed"
@@ -1213,6 +1280,12 @@ func loadOrInitIncidentSeq(stateDir string) (instanceID string, nextSeq uint64, 
 		}
 		return st.InstanceID, st.NextSeq, true, nil
 	case errors.Is(rerr, os.ErrNotExist):
+		// 序号状态文件缺失但存在 Pending Batch：不得自动生成新实例，进入人工完整性恢复流程。
+		if _, perr := os.Stat(incidentPendingBatchPath(stateDir)); perr == nil {
+			return "", 0, false, fmt.Errorf("上报序号状态文件缺失，但存在待确认 Pending Batch（%s）：拒绝自动生成新实例，请人工核对恢复 incident-seq.json 或备份/移除 Pending Batch 后再启动", incidentPendingBatchPath(stateDir))
+		} else if !errors.Is(perr, os.ErrNotExist) {
+			return "", 0, false, fmt.Errorf("检查 Pending Batch 失败: %w", perr)
+		}
 		instanceID = randomHex(8)
 		if serr := saveIncidentSeq(stateDir, instanceID, 0); serr != nil {
 			return "", 0, false, fmt.Errorf("初始化上报序号状态失败: %w", serr)
@@ -1283,6 +1356,36 @@ func saveIncidentSeq(stateDir, instanceID string, nextSeq uint64) error {
 		return fmt.Errorf("序号文件父目录 fsync 失败（rename 结果未获持久化保证）: %w", err)
 	}
 	return nil
+}
+
+// detectHistoricalIncidentData 检查是否存在历史待确认入侵批次数据：
+// 包括 Pending Batch 文件（含已保留的损坏/冲突副本）与 Spool 中 incident-*.json 文件。
+// 序号状态文件缺失时若存在这些数据，必须拒绝自动生成新实例并进入人工恢复流程。
+func detectHistoricalIncidentData(stateDir, spoolDir string) (pendingExists bool, spoolIncidentFiles int, err error) {
+	matches, gerr := filepath.Glob(filepath.Join(stateDir, "incident-pending-batch*.json"))
+	if gerr != nil {
+		return false, 0, gerr
+	}
+	if len(matches) > 0 {
+		pendingExists = true
+	}
+	entries, rerr := os.ReadDir(spoolDir)
+	if errors.Is(rerr, os.ErrNotExist) {
+		return pendingExists, 0, nil
+	}
+	if rerr != nil {
+		return false, 0, rerr
+	}
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		if strings.HasPrefix(name, "incident-") && strings.HasSuffix(name, ".json") {
+			spoolIncidentFiles++
+		}
+	}
+	return pendingExists, spoolIncidentFiles, nil
 }
 
 func loadAgentID(stateDir string) string {

@@ -527,12 +527,10 @@ func pushIncidents(ctx context.Context, opt Options, rep *model.IncidentReport) 
 }
 
 // spoolIncidents 入侵节点上报失败时暂存本地，下周期补发。
+// 使用确定性文件名（实例 ID + 批次序号）并校验内容摘要，避免 Pending Batch 与 Spool 重复暂存，
+// 同实例同序号但内容不同时报完整性冲突。
 func spoolIncidents(dir string, rep *model.IncidentReport) (string, error) {
-	data, err := json.Marshal(rep)
-	if err != nil {
-		return "", err
-	}
-	return spoolWrite(dir, "incident-", data, true, 0)
+	return spoolIncidentBatch(dir, rep)
 }
 
 // spoolAnomalies 异常上报失败时暂存本地，下周期补发。

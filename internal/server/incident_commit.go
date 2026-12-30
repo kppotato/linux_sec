@@ -84,6 +84,50 @@ type agentInstanceArchive struct {
 	EvictReason            string          `json:"evict_reason"`
 	TrackingDegraded       bool            `json:"tracking_degraded,omitempty"`
 	TrackingDegradedReason string          `json:"tracking_degraded_reason,omitempty"`
+	// ArchiveDigest 为归档记录内容的 SHA-256 摘要（不含本字段），用于检测归档被意外修改或损坏。
+	// 注意：普通 SHA-256 只能检测与可信摘要不一致，不能防止可同时修改数据与摘要的攻击者。
+	ArchiveDigest string `json:"archive_digest,omitempty"`
+}
+
+// computeArchiveDigest 计算归档记录摘要（ArchiveDigest 字段置空后对规范化 JSON 求 SHA-256）。
+func computeArchiveDigest(a agentInstanceArchive) string {
+	cp := a
+	cp.ArchiveDigest = ""
+	data, err := json.Marshal(cp)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+// sealArchive 为归档记录写入内容摘要。
+func sealArchive(a *agentInstanceArchive) {
+	if a == nil {
+		return
+	}
+	a.ArchiveDigest = computeArchiveDigest(*a)
+}
+
+// verifyArchiveDigest 校验归档记录摘要；空摘要视为旧版本记录（兼容），非空不一致返回错误。
+func verifyArchiveDigest(a agentInstanceArchive) error {
+	if a.ArchiveDigest == "" {
+		return nil
+	}
+	if got := computeArchiveDigest(a); got != a.ArchiveDigest {
+		return fmt.Errorf("归档实例 %q 摘要不匹配（可能被修改或损坏）: stored=%s computed=%s", a.InstanceID, a.ArchiveDigest, got)
+	}
+	return nil
+}
+
+// verifyArchivedInstances 校验全部归档记录摘要，发现不一致时返回错误（启动加载 fail-closed）。
+func verifyArchivedInstances(list []agentInstanceArchive) error {
+	for i, a := range list {
+		if err := verifyArchiveDigest(a); err != nil {
+			return fmt.Errorf("归档记录[%d] 校验失败: %w", i, err)
+		}
+	}
+	return nil
 }
 
 // incidentAgentSequence 跟踪 Agent 上报的批次序号（按 Agent 启动实例隔离），
@@ -529,6 +573,7 @@ func nextAgentSequence(prev *incidentAgentSequence, rep *model.IncidentReport, n
 					TrackingDegraded:       v.TrackingDegraded,
 					TrackingDegradedReason: v.TrackingDegradedReason,
 				}
+				sealArchive(&archive)
 				st.ArchivedInstances = appendArchivedInstance(st.ArchivedInstances, archive)
 				st.EvictedInstanceCount++
 				st.LastEvictedInstanceID = victim
@@ -669,6 +714,11 @@ func (s *AnomalyStore) loadIncidentCommitRecords() error {
 		if record.EventCommitSeq != record.IncidentSnapshotVersion || record.EventCommitSeq != record.HostSnapshotVersion {
 			return fmt.Errorf("入侵提交记录 %s 的提交序号与快照版本不一致，拒绝启动", path)
 		}
+		if record.AgentSeq != nil {
+			if err := verifyArchivedInstances(record.AgentSeq.ArchivedInstances); err != nil {
+				return fmt.Errorf("入侵提交记录 %s 的归档实例校验失败，拒绝启动: %w", path, err)
+			}
+		}
 		if record.Pending != nil {
 			pending := record.Pending
 			if pending.EventCommitSeq != record.EventCommitSeq+1 ||
@@ -676,6 +726,11 @@ func (s *AnomalyStore) loadIncidentCommitRecords() error {
 				pending.HostSnapshotVersion != record.HostSnapshotVersion+1 ||
 				len(pending.HostSnapshot) == 0 || pending.IncidentSnapshotSHA256 == "" {
 				return fmt.Errorf("入侵提交记录 %s 的 pending 版本关系无效，拒绝启动", path)
+			}
+			if pending.AgentSeq != nil {
+				if err := verifyArchivedInstances(pending.AgentSeq.ArchivedInstances); err != nil {
+					return fmt.Errorf("入侵提交记录 %s 的 pending 归档实例校验失败，拒绝启动: %w", path, err)
+				}
 			}
 			var host model.HostState
 			if err := json.Unmarshal(pending.HostSnapshot, &host); err != nil || host.ID != record.AgentID ||

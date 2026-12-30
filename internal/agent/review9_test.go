@@ -414,6 +414,7 @@ func TestConcurrentWritePressureWithBackgroundBudget(t *testing.T) {
 				}
 				if _, err := spoolIncidents(spoolDir, &model.IncidentReport{
 					AgentID: "stress", SentAt: time.Now(),
+					AgentInstanceID: fmt.Sprintf("stress-%d-%d", id, i), BatchSeq: 1,
 					Nodes: []model.IntrusionNode{{IncidentID: fmt.Sprintf("inc-%d-%d", id, i)}},
 				}); err != nil {
 					errCh <- err

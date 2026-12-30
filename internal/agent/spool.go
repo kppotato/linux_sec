@@ -238,6 +238,11 @@ func spoolWrite(dir, prefix string, data []byte, highRisk bool, maxBytes int64) 
 
 // spoolWriteMeta 以结构化元数据 + 原子落盘（临时文件 → fsync → rename → 目录 fsync）写入 spool。
 func spoolWriteMeta(dir, prefix string, meta spoolMetadata, data []byte, highRisk bool, maxBytes int64) (string, error) {
+	return spoolWriteMetaNamed(dir, prefix, "", meta, data, highRisk, maxBytes)
+}
+
+// spoolWriteMetaNamed 与 spoolWriteMeta 相同，但支持指定确定性文件名 name（非空时使用）。
+func spoolWriteMetaNamed(dir, prefix, name string, meta spoolMetadata, data []byte, highRisk bool, maxBytes int64) (string, error) {
 	if meta.CreatedAt.IsZero() {
 		meta.CreatedAt = time.Now().UTC()
 	}
@@ -264,10 +269,15 @@ func spoolWriteMeta(dir, prefix string, meta spoolMetadata, data []byte, highRis
 	if err != nil {
 		return "", err
 	}
-	return spoolWriteBytes(dir, prefix, wrapped, highRisk, maxBytes)
+	return spoolWriteBytesNamed(dir, name, prefix, wrapped, highRisk, maxBytes)
 }
 
 func spoolWriteBytes(dir, prefix string, data []byte, highRisk bool, maxBytes int64) (string, error) {
+	return spoolWriteBytesNamed(dir, "", prefix, data, highRisk, maxBytes)
+}
+
+// spoolWriteBytesNamed 与 spoolWriteBytes 相同，但 name 非空时使用确定性文件名（而非时间戳命名）。
+func spoolWriteBytesNamed(dir, name, prefix string, data []byte, highRisk bool, maxBytes int64) (string, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
 	}
@@ -323,7 +333,10 @@ func spoolWriteBytes(dir, prefix string, data []byte, highRisk bool, maxBytes in
 		}
 	}
 
-	path := filepath.Join(dir, fmt.Sprintf("%s%d.json", prefix, now.UnixNano()))
+	if name == "" {
+		name = fmt.Sprintf("%s%d.json", prefix, now.UnixNano())
+	}
+	path := filepath.Join(dir, name)
 	tmp := path + ".tmp"
 	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {

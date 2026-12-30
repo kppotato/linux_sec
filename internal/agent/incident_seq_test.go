@@ -313,3 +313,46 @@ func TestEvaluateCollectHealthBatchPersistFailureAndInstanceReset(t *testing.T) 
 		t.Fatalf("应包含 incident_instance_reset 原因: %v", reasons)
 	}
 }
+
+func TestLoadOrInitIncidentSeqRejectsMissingStateWithPendingData(t *testing.T) {
+	dir := t.TempDir()
+	pb := testPendingBatch(3, "inst-old")
+	if err := saveIncidentPendingBatch(dir, pb); err != nil {
+		t.Fatal(err)
+	}
+	if inst, _, _, err := loadOrInitIncidentSeq(dir); err == nil {
+		t.Fatalf("序号状态文件缺失但存在 Pending Batch 时不得自动创建新实例: inst=%q", inst)
+	}
+	// 无任何历史待确认数据时允许首次初始化。
+	dir2 := t.TempDir()
+	if inst, _, loaded, err := loadOrInitIncidentSeq(dir2); err != nil || inst == "" || loaded {
+		t.Fatalf("首次启动应允许初始化新实例: inst=%q loaded=%v err=%v", inst, loaded, err)
+	}
+}
+
+func TestDetectHistoricalIncidentData(t *testing.T) {
+	dir := t.TempDir()
+	spool := filepath.Join(dir, "spool")
+	if err := os.MkdirAll(spool, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// 仅普通异常 spool 不算历史入侵批次。
+	if err := os.WriteFile(filepath.Join(spool, "anomaly-1.json"), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if p, n, err := detectHistoricalIncidentData(dir, spool); err != nil || p || n != 0 {
+		t.Fatalf("普通 spool 不应触发完整性恢复: pending=%v n=%d err=%v", p, n, err)
+	}
+	if err := os.WriteFile(filepath.Join(spool, "incident-inst-old-3.json"), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if p, n, err := detectHistoricalIncidentData(dir, spool); err != nil || p || n != 1 {
+		t.Fatalf("应检测到 Spool 历史入侵批次: pending=%v n=%d err=%v", p, n, err)
+	}
+	if err := os.WriteFile(incidentPendingBatchPath(dir), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if p, _, err := detectHistoricalIncidentData(dir, spool); err != nil || !p {
+		t.Fatalf("应检测到 Pending Batch: pending=%v err=%v", p, err)
+	}
+}

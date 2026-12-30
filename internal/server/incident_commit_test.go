@@ -995,3 +995,92 @@ func TestIncidentCommitAuditsInstanceSwitchRestoreAndEviction(t *testing.T) {
 		t.Fatalf("重启后应保留归档/恢复记录: %+v", rec2.AgentSeq)
 	}
 }
+
+func TestArchiveDigestDetectsTamperingAndStoreRefusesLoad(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	a := agentInstanceArchive{
+		InstanceID: "inst-digest", LastConfirmed: 5, HighestContiguous: 2,
+		MissingRanges:  []agentSeqRange{{From: 3, To: 4}},
+		UnresolvedGaps: []agentSeqGap{{InstanceID: "inst-digest", From: 3, To: 4, DetectedAt: now}},
+		FirstSeenAt:    now, LastSeenAt: now, EvictedAt: now,
+		EvictReason: "max_tracked_instances_exceeded",
+	}
+	sealArchive(&a)
+	if a.ArchiveDigest == "" || verifyArchiveDigest(a) != nil {
+		t.Fatalf("写入摘要后应校验通过: %q %v", a.ArchiveDigest, verifyArchiveDigest(a))
+	}
+	tampered := a
+	tampered.LastConfirmed = 99
+	if err := verifyArchiveDigest(tampered); err == nil {
+		t.Fatal("篡改归档字段后摘要校验必须失败")
+	}
+	legacy := a
+	legacy.ArchiveDigest = ""
+	if err := verifyArchiveDigest(legacy); err != nil {
+		t.Fatalf("旧记录空摘要应兼容: %v", err)
+	}
+
+	// 端到端：归档写入提交记录后篡改文件，服务端重启加载必须 fail-closed。
+	dir := t.TempDir()
+	store, err := NewAnomalyStore(filepath.Join(dir, "data"), time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := time.Now().Truncate(time.Second)
+	counter := 0
+	mk := func(inst string, seq uint64) *model.IncidentReport {
+		counter++
+		ts := base.Add(time.Duration(counter) * time.Second)
+		node := sampleIncident("seq-digest-node", model.StateOpen, ts)
+		node.AgentID = "digest-agent"
+		node.Count = counter
+		return &model.IncidentReport{
+			AgentID: "digest-agent", SentAt: ts, Nodes: []model.IntrusionNode{node},
+			AgentInstanceID: inst, BatchSeq: seq,
+		}
+	}
+	if _, err := store.ApplyIncidents(mk("inst-old", 1)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ApplyIncidents(mk("inst-old", 3)); err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= maxTrackedAgentInstances; i++ {
+		if _, err := store.ApplyIncidents(mk(fmt.Sprintf("inst-%d", i), 1)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rec := store.incidentCommits["digest-agent"]
+	if rec.AgentSeq == nil || len(rec.AgentSeq.ArchivedInstances) == 0 || rec.AgentSeq.ArchivedInstances[0].ArchiveDigest == "" {
+		t.Fatalf("归档记录应带摘要: %+v", rec.AgentSeq)
+	}
+	path := store.incidentCommitPath("digest-agent")
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(data, &raw); err != nil {
+		t.Fatal(err)
+	}
+	seqObj, _ := raw["agent_seq"].(map[string]any)
+	archives, _ := seqObj["archived_instances"].([]any)
+	if len(archives) == 0 {
+		t.Fatal("缺少 archived_instances")
+	}
+	first, _ := archives[0].(map[string]any)
+	first["last_confirmed_agent_batch_seq"] = float64(999)
+	tamperedData, err := json.Marshal(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, tamperedData, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewAnomalyStore(filepath.Join(dir, "data"), time.Minute); err == nil {
+		t.Fatal("归档摘要不匹配时服务端加载必须失败拒绝启动")
+	}
+}

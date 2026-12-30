@@ -676,6 +676,10 @@ func EvaluateCollectHealth(cs *model.CollectStatus, perf *model.PerfStatus, scan
 			batchFailed = true
 			reasons = append(reasons, "incident_batch_"+cs.AgentHealth.IncidentBatchState+"：Agent 入侵节点批次序号/报告内容未能可靠持久化或状态不确定，批次完整性无法保证")
 		}
+		if cs.AgentHealth.IncidentBatchLocked {
+			batchFailed = true
+			reasons = append(reasons, "incident_batch_locked：Pending Batch 损坏或实例冲突，已锁定批次完整性状态并禁止创建新批次，需人工核对恢复")
+		}
 		if cs.AgentHealth.IncidentSeqInstanceReset {
 			reasons = append(reasons, "incident_instance_reset：未找到上报序号状态文件，已生成新实例（若为首次安装可忽略；否则请核对 Spool 与历史序号空间）")
 		}
