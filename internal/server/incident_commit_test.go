@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -665,5 +666,168 @@ func TestIncidentCommitPersistsMultipleAgentInstanceStates(t *testing.T) {
 	rec = restarted.incidentCommits["multi-inst-agent"]
 	if rec.AgentSeq.AgentInstanceID != "inst-b" || rec.AgentSeq.Instances["inst-a"].HighestContiguous != 5 {
 		t.Fatalf("重启后旧实例迟到批次仍不得覆盖当前实例: %+v", rec.AgentSeq)
+	}
+}
+
+func TestSeqRangeOverflowBoundaryAtMaxUint64(t *testing.T) {
+	const maxU = ^uint64(0)
+	// normalizeSeqRanges 在 To==MaxUint64 时不得因 To+1 溢出而无法合并相邻区间。
+	rs := normalizeSeqRanges([]agentSeqRange{{From: maxU, To: maxU}, {From: maxU - 2, To: maxU - 2}, {From: maxU - 1, To: maxU - 1}})
+	if len(rs) != 1 || rs[0] != (agentSeqRange{From: maxU - 2, To: maxU}) {
+		t.Fatalf("MaxUint64 边界区间合并错误: %+v", rs)
+	}
+	// 已确认覆盖到 MaxUint64 时缺失区间计算不得回绕产生 From=0 的非法区间。
+	missing := computeMissingSeqRanges([]agentSeqRange{{From: 1, To: maxU - 1}, {From: maxU, To: maxU}}, maxU)
+	if len(missing) != 0 {
+		t.Fatalf("完整覆盖到 MaxUint64 时不应有缺失区间: %+v", missing)
+	}
+	missing = computeMissingSeqRanges([]agentSeqRange{{From: 1, To: maxU}}, maxU)
+	if len(missing) != 0 {
+		t.Fatalf("单区间覆盖到 MaxUint64 时不应有缺失区间: %+v", missing)
+	}
+	// nextAgentSequence 在最大序号边界不得因 prevMax+1 溢出误报缺口。
+	now := time.Now().Truncate(time.Second)
+	mk := func(seq uint64) *model.IncidentReport {
+		return &model.IncidentReport{AgentID: "a", SentAt: now, AgentInstanceID: "inst-max", BatchSeq: seq}
+	}
+	st, gap := nextAgentSequence(nil, mk(maxU), now)
+	if !gap || len(st.MissingRanges) != 1 || st.MissingRanges[0] != (agentSeqRange{From: 1, To: maxU - 1}) {
+		t.Fatalf("首个批次为 MaxUint64 时应缺 1..MaxUint64-1: gap=%v missing=%+v", gap, st.MissingRanges)
+	}
+	before := st.AgentSeqGapCount
+	st, gap = nextAgentSequence(st, mk(maxU), now)
+	if gap || st.AgentSeqGapCount != before {
+		t.Fatalf("重复 MaxUint64 批次不应计为新缺口: gap=%v %+v", gap, st)
+	}
+	// 当前最大序号为 MaxUint64 时再来任意批次都只能是重复，不得产生 From=0 的缺口。
+	if st.LastConfirmedAgentBatchSeq != maxU {
+		t.Fatalf("最大确认序号应为 MaxUint64: %d", st.LastConfirmedAgentBatchSeq)
+	}
+}
+
+func TestNextAgentSequenceRangeLimitMarksTrackingDegraded(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	mk := func(seq uint64) *model.IncidentReport {
+		return &model.IncidentReport{AgentID: "a", SentAt: now, AgentInstanceID: "inst-limit", BatchSeq: seq}
+	}
+	var st *incidentAgentSequence
+	st, _ = nextAgentSequence(st, mk(1), now)
+	// 持续发送不相邻的偶数批次，使确认区间数超过 maxSeqRangesPerInstance。
+	for i := 1; i <= maxSeqRangesPerInstance+10; i++ {
+		st, _ = nextAgentSequence(st, mk(uint64(2*i)), now)
+	}
+	cur := st.Instances["inst-limit"]
+	if cur == nil {
+		t.Fatal("缺少实例状态")
+	}
+	if !cur.TrackingDegraded || !st.TrackingDegraded {
+		t.Fatalf("区间数超限应标记 tracking_degraded: inst=%+v top=%+v", cur, st)
+	}
+	switch cur.TrackingDegradedReason {
+	case "confirmed_ranges_limit_exceeded", "missing_ranges_limit_exceeded", "seq_gaps_limit_exceeded":
+	default:
+		t.Fatalf("降级原因不正确: %q", cur.TrackingDegradedReason)
+	}
+	if cur.TrackingDegradedEvents == 0 || cur.TrackingDroppedRanges == 0 {
+		t.Fatalf("应记录降级触发次数与丢弃区间数: events=%d dropped=%d", cur.TrackingDegradedEvents, cur.TrackingDroppedRanges)
+	}
+	if len(cur.Confirmed) > maxSeqRangesPerInstance || len(cur.Missing) > maxSeqRangesPerInstance {
+		t.Fatalf("区间数量必须受上限约束: confirmed=%d missing=%d", len(cur.Confirmed), len(cur.Missing))
+	}
+	if st.LastConfirmedAgentBatchSeq != uint64(2*(maxSeqRangesPerInstance+10)) {
+		t.Fatalf("最大确认序号应保持最新值: %d", st.LastConfirmedAgentBatchSeq)
+	}
+	// 批次 1、2 连续，3 缺失，因此最高连续序号应为 2。
+	if st.HighestContiguousAgentBatchSeq != 2 {
+		t.Fatalf("最高连续序号不应因降级被误判: %d", st.HighestContiguousAgentBatchSeq)
+	}
+}
+
+func TestNextAgentSequenceGapLimitKeepsExistingGapsAndMarksDegraded(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	mk := func(seq uint64) *model.IncidentReport {
+		return &model.IncidentReport{AgentID: "a", SentAt: now, AgentInstanceID: "inst-gaps", BatchSeq: seq}
+	}
+	var st *incidentAgentSequence
+	// 每次跳过 1 个序号，持续制造新缺口，超过每实例缺口上限。
+	for i := 0; i <= maxSeqGapsPerInstance+5; i++ {
+		st, _ = nextAgentSequence(st, mk(uint64(2*i+1)), now)
+	}
+	cur := st.Instances["inst-gaps"]
+	if cur == nil {
+		t.Fatal("缺少实例状态")
+	}
+	if !cur.TrackingDegraded || cur.TrackingDroppedGaps == 0 {
+		t.Fatalf("缺口数超限应标记 tracking_degraded 并计入丢弃缺口: %+v", cur)
+	}
+	// 既有未补齐缺口不得被静默删除：缺口列表受上限约束且首条缺口仍保留。
+	instGaps := 0
+	for _, g := range st.Gaps {
+		if g.InstanceID == "inst-gaps" {
+			instGaps++
+		}
+	}
+	if instGaps > maxSeqGapsPerInstance || len(st.Gaps) > maxSeqGapsTotal {
+		t.Fatalf("缺口记录必须受上限约束: inst=%d total=%d", instGaps, len(st.Gaps))
+	}
+	if instGaps == 0 || st.Gaps[0] != (agentSeqGap{InstanceID: "inst-gaps", From: 2, To: 2, DetectedAt: now}) {
+		t.Fatalf("既有未补齐缺口应保留（首条应为 2..2）: %+v", st.Gaps[:min(len(st.Gaps), 2)])
+	}
+	if cur.TrackingDegradedReason == "" {
+		t.Fatal("降级原因不得为空")
+	}
+}
+
+func TestIncidentCommitWritesAuditOnTrackingDegraded(t *testing.T) {
+	dir := t.TempDir()
+	audit, err := NewAuditLog(filepath.Join(dir, "security-audit.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := NewAnomalyStore(filepath.Join(dir, "data"), time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	store.SetAuditLog(audit)
+	now := time.Now().Truncate(time.Second)
+	mk := func(seq uint64) *model.IncidentReport {
+		node := sampleIncident("seq-degrade", model.StateOpen, now)
+		node.AgentID = "degrade-agent"
+		node.Count = int(seq)
+		return &model.IncidentReport{
+			AgentID: "degrade-agent", SentAt: now, Nodes: []model.IntrusionNode{node},
+			AgentInstanceID: "inst-degrade", BatchSeq: seq,
+		}
+	}
+	if _, err := store.ApplyIncidents(mk(1)); err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= maxSeqRangesPerInstance+2; i++ {
+		if _, err := store.ApplyIncidents(mk(uint64(2 * i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rec := store.incidentCommits["degrade-agent"]
+	if rec.AgentSeq == nil || !rec.AgentSeq.TrackingDegraded {
+		t.Fatalf("超限后提交记录应标记 tracking_degraded: %+v", rec.AgentSeq)
+	}
+	events := audit.List(50, "integrity.tracking_degraded", "")
+	if len(events) == 0 {
+		t.Fatal("超限后应写入 tracking_degraded 安全审计记录")
+	}
+	for _, ev := range events {
+		if ev.Target != "degrade-agent" || ev.Reason == "" || ev.Result != "degraded" {
+			t.Fatalf("安全审计记录内容不正确: %+v", ev)
+		}
+	}
+	// 降级状态持续期间不重复追加审计（仅首次降级或降级原因变化时记录）。
+	before := len(audit.List(100, "integrity.tracking_degraded", ""))
+	if _, err := store.ApplyIncidents(mk(uint64(2 * (maxSeqRangesPerInstance + 3)))); err != nil {
+		t.Fatal(err)
+	}
+	after := len(audit.List(100, "integrity.tracking_degraded", ""))
+	if after != before {
+		t.Fatalf("降级原因未变化时不应重复写审计: before=%d after=%d", before, after)
 	}
 }

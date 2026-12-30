@@ -351,6 +351,12 @@ type AgentHealth struct {
 	DeliveryCleanupUncertain bool      `json:"delivery_cleanup_uncertain,omitempty"`
 	LastCleanupSyncFailedAt  time.Time `json:"last_cleanup_sync_failed_at,omitempty"`
 	LastCleanupSyncSuccessAt time.Time `json:"last_cleanup_sync_success_at,omitempty"`
+	// 上报批次序号状态：ok / sequence_persistence_failed（序号持久化失败时暂停新批次上报并产生完整性降级告警）。
+	IncidentSeqState         string `json:"incident_seq_state,omitempty"`
+	IncidentSeqInstanceID    string `json:"incident_seq_instance_id,omitempty"`
+	IncidentSeqLast          uint64 `json:"incident_seq_last,omitempty"`
+	IncidentSeqPersistFailed int64  `json:"incident_seq_persist_failed_total,omitempty"`
+	IncidentSeqLastError     string `json:"incident_seq_last_error,omitempty"`
 }
 
 // CollectStatus 统一采集健康状态（随心跳上报）。

@@ -41,6 +41,33 @@ type AnomalyStore struct {
 	incidentCommits       map[string]incidentCommitRecord
 	writeIncidentCommitFn func(path string, data []byte) error
 	online                time.Duration
+	// audit 为可选的安全审计日志：序号跟踪降级等完整性事件写入哈希链审计记录。
+	audit *AuditLog
+}
+
+// SetAuditLog 绑定安全审计日志（服务端启动时调用）；未绑定时仅输出告警日志。
+func (s *AnomalyStore) SetAuditLog(a *AuditLog) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.audit = a
+	s.mu.Unlock()
+}
+
+// writeSeqAudit 写入完整性相关安全审计记录；失败仅告警，不影响业务提交。
+func (s *AnomalyStore) writeSeqAudit(ev AuditEvent) {
+	if s == nil {
+		return
+	}
+	s.mu.RLock()
+	a := s.audit
+	s.mu.RUnlock()
+	if a == nil {
+		warnSecurity("序号跟踪降级未写入安全审计（审计日志未绑定）: %s %s", ev.Target, ev.After)
+		return
+	}
+	writeAudit(a, ev)
 }
 
 // NewAnomalyStore 打开/初始化异常存储。

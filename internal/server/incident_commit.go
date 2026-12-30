@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -47,6 +48,15 @@ type agentInstanceSeqState struct {
 	GapCount          uint64          `json:"gap_count,omitempty"`
 	FirstSeenAt       time.Time       `json:"first_seen_at,omitempty"`
 	LastSeenAt        time.Time       `json:"last_seen_at,omitempty"`
+	// TrackingDegraded 表示该实例的区间/缺口跟踪已因上限触发降级：
+	// 完整性核对不再保证精确（可能有区间被聚合或未单独记录），但不会静默发生，
+	// 每次降级/超限都计入计数并生成 [server][INTEGRITY] 日志与安全审计记录。
+	TrackingDegraded       bool      `json:"tracking_degraded,omitempty"`
+	TrackingDegradedReason string    `json:"tracking_degraded_reason,omitempty"`
+	TrackingDegradedAt     time.Time `json:"tracking_degraded_at,omitempty"`
+	TrackingDegradedEvents uint64    `json:"tracking_degraded_events,omitempty"`
+	TrackingDroppedRanges  uint64    `json:"tracking_dropped_ranges,omitempty"`
+	TrackingDroppedGaps    uint64    `json:"tracking_dropped_gaps,omitempty"`
 }
 
 // agentSeqGap 记录一个尚未补齐的缺口区间；补齐后从列表清除，累计计数保留。
@@ -68,6 +78,8 @@ type incidentAgentSequence struct {
 	HighestContiguousAgentBatchSeq uint64          `json:"highest_contiguous_agent_batch_seq,omitempty"` // 当前实例从 1 开始的最高连续已确认批次序号
 	ConfirmedRanges                []agentSeqRange `json:"confirmed_ranges,omitempty"`                   // 当前实例已确认区间（已合并）
 	MissingRanges                  []agentSeqRange `json:"missing_ranges,omitempty"`                     // 当前实例尚未补齐的缺口区间
+	TrackingDegraded               bool            `json:"tracking_degraded,omitempty"`                  // 当前实例序号跟踪已降级（超限）
+	TrackingDegradedReason         string          `json:"tracking_degraded_reason,omitempty"`           // 当前实例降级原因
 	AgentSeqGapCount               uint64          `json:"agent_seq_gap_count,omitempty"`                // 累计发现缺口次数（跨实例）
 	AgentSeqGapFilledCount         uint64          `json:"agent_seq_gap_filled_count,omitempty"`         // 累计补齐的缺口区间数（跨实例）
 	// Gaps 为当前尚未补齐的缺口区间列表（跨实例，含实例 ID 与发现时间），补齐后清除。
@@ -81,7 +93,41 @@ type incidentAgentSequence struct {
 	LastAgentSeqGapAt         time.Time `json:"last_agent_seq_gap_at,omitempty"`
 }
 
-const maxTrackedAgentInstances = 32
+const (
+	maxTrackedAgentInstances = 32
+	// 每个实例的已确认/缺失区间上限；超过后触发 tracking_degraded，保留首尾区间并计数。
+	maxSeqRangesPerInstance = 64
+	// 每个实例的未补齐缺口记录上限与全局缺口记录上限；超限时只拒绝新增单条记录，
+	// 绝不删除既有未补齐缺口，同时标记 tracking_degraded 并写入安全审计。
+	maxSeqGapsPerInstance = 64
+	maxSeqGapsTotal       = 256
+)
+
+// markTrackingDegraded 标记实例序号跟踪降级并累计触发次数。
+func markTrackingDegraded(cur *agentInstanceSeqState, reason string, now time.Time) {
+	if cur == nil {
+		return
+	}
+	cur.TrackingDegraded = true
+	cur.TrackingDegradedReason = reason
+	cur.TrackingDegradedAt = now
+	cur.TrackingDegradedEvents++
+}
+
+// boundSeqRanges 将区间列表限制在 limit 内：保留前 limit-1 个区间与最后一个区间（保持最大序号语义），
+// 被省略的中间区间数通过 dropped 返回并计入降级指标。仅在已标记 tracking_degraded 时使用。
+func boundSeqRanges(rs []agentSeqRange, limit int) (out []agentSeqRange, dropped int) {
+	if len(rs) <= limit {
+		return rs, 0
+	}
+	if limit <= 1 {
+		return rs[len(rs)-1:], len(rs) - 1
+	}
+	out = make([]agentSeqRange, 0, limit)
+	out = append(out, rs[:limit-1]...)
+	out = append(out, rs[len(rs)-1])
+	return out, len(rs) - limit
+}
 
 // normalizeSeqRanges 排序并合并相邻/重叠区间。
 func normalizeSeqRanges(rs []agentSeqRange) []agentSeqRange {
@@ -100,7 +146,8 @@ func normalizeSeqRanges(rs []agentSeqRange) []agentSeqRange {
 	})
 	out := cp[:0]
 	for _, r := range cp {
-		if len(out) > 0 && r.From <= out[len(out)-1].To+1 {
+		// 相邻/重叠合并：r.From-1 == last.To 等价于 r.From == last.To+1，但不会在 last.To==MaxUint64 时溢出。
+		if len(out) > 0 && (r.From <= out[len(out)-1].To || r.From-1 == out[len(out)-1].To) {
 			if r.To > out[len(out)-1].To {
 				out[len(out)-1].To = r.To
 			}
@@ -137,6 +184,9 @@ func computeMissingSeqRanges(confirmed []agentSeqRange, max uint64) []agentSeqRa
 			out = append(out, agentSeqRange{From: next, To: r.From - 1})
 		}
 		if r.To >= next {
+			if r.To == math.MaxUint64 {
+				return out
+			}
 			next = r.To + 1
 		}
 	}
@@ -177,7 +227,8 @@ func intersectSeqRanges(a, b []agentSeqRange) []agentSeqRange {
 // updateSeqGaps 维护尚未补齐的缺口记录列表：
 // 每个缺口记录保留最初发现时的区间与时间（不因后续部分补齐而被覆盖），
 // 当该缺口区间被已确认批次完全覆盖后清除并计入补齐数量。
-func updateSeqGaps(gaps []agentSeqGap, instanceID string, missing []agentSeqRange, newGap *agentSeqRange, now time.Time) ([]agentSeqGap, uint64) {
+// 返回 droppedNew=true 表示新增缺口因达到每实例/全局上限未单独记录（既有未补齐缺口保持不变）。
+func updateSeqGaps(gaps []agentSeqGap, instanceID string, missing []agentSeqRange, newGap *agentSeqRange, now time.Time) ([]agentSeqGap, uint64, bool) {
 	out := make([]agentSeqGap, 0, len(gaps)+1)
 	var filled uint64
 	for _, g := range gaps {
@@ -191,8 +242,20 @@ func updateSeqGaps(gaps []agentSeqGap, instanceID string, missing []agentSeqRang
 		}
 		out = append(out, g)
 	}
+	var droppedNew bool
 	if newGap != nil {
-		out = append(out, agentSeqGap{InstanceID: instanceID, From: newGap.From, To: newGap.To, DetectedAt: now})
+		instCount := 0
+		for _, g := range out {
+			if g.InstanceID == instanceID {
+				instCount++
+			}
+		}
+		if instCount >= maxSeqGapsPerInstance || len(out) >= maxSeqGapsTotal {
+			// 不删除任何既有未补齐缺口，也不静默丢弃新缺口：由调用方标记 tracking_degraded 并写审计。
+			droppedNew = true
+		} else {
+			out = append(out, agentSeqGap{InstanceID: instanceID, From: newGap.From, To: newGap.To, DetectedAt: now})
+		}
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].InstanceID != out[j].InstanceID {
@@ -203,7 +266,7 @@ func updateSeqGaps(gaps []agentSeqGap, instanceID string, missing []agentSeqRang
 		}
 		return out[i].To < out[j].To
 	})
-	return out, filled
+	return out, filled, droppedNew
 }
 
 func mirrorCurrentAgentSeq(st *incidentAgentSequence, cur *agentInstanceSeqState, batchSeq uint64) {
@@ -213,6 +276,8 @@ func mirrorCurrentAgentSeq(st *incidentAgentSequence, cur *agentInstanceSeqState
 	st.HighestContiguousAgentBatchSeq = cur.HighestContiguous
 	st.ConfirmedRanges = append([]agentSeqRange(nil), cur.Confirmed...)
 	st.MissingRanges = append([]agentSeqRange(nil), cur.Missing...)
+	st.TrackingDegraded = cur.TrackingDegraded
+	st.TrackingDegradedReason = cur.TrackingDegradedReason
 }
 
 // nextAgentSequence 根据 Agent 上报实例 ID/批次序号推进完整性状态。
@@ -271,13 +336,25 @@ func nextAgentSequence(prev *incidentAgentSequence, rep *model.IncidentReport, n
 	}
 	prevMax := cur.LastConfirmed
 	cur.Confirmed = addSeqPoint(cur.Confirmed, rep.BatchSeq)
+	if len(cur.Confirmed) > maxSeqRangesPerInstance {
+		var dropped int
+		cur.Confirmed, dropped = boundSeqRanges(cur.Confirmed, maxSeqRangesPerInstance)
+		cur.TrackingDroppedRanges += uint64(dropped)
+		markTrackingDegraded(cur, "confirmed_ranges_limit_exceeded", now)
+	}
 	cur.LastConfirmed = cur.Confirmed[len(cur.Confirmed)-1].To
 	cur.Missing = computeMissingSeqRanges(cur.Confirmed, cur.LastConfirmed)
+	if len(cur.Missing) > maxSeqRangesPerInstance {
+		var dropped int
+		cur.Missing, dropped = boundSeqRanges(cur.Missing, maxSeqRangesPerInstance)
+		cur.TrackingDroppedRanges += uint64(dropped)
+		markTrackingDegraded(cur, "missing_ranges_limit_exceeded", now)
+	}
 	cur.HighestContiguous = highestContiguousSeq(cur.Confirmed)
 
 	gap := false
 	var newGap *agentSeqRange
-	if rep.BatchSeq > prevMax+1 {
+	if prevMax != math.MaxUint64 && rep.BatchSeq > prevMax+1 {
 		// 批次序号越过已有最大确认序号：中间区间为新增缺口。
 		from := prevMax + 1
 		if prevMax == 0 {
@@ -293,9 +370,13 @@ func nextAgentSequence(prev *incidentAgentSequence, rep *model.IncidentReport, n
 		st.LastAgentSeqGapAt = now
 		gap = true
 	}
-	updated, filled := updateSeqGaps(st.Gaps, instanceID, cur.Missing, newGap, now)
+	updated, filled, droppedGap := updateSeqGaps(st.Gaps, instanceID, cur.Missing, newGap, now)
 	st.Gaps = updated
 	st.AgentSeqGapFilledCount += filled
+	if droppedGap {
+		cur.TrackingDroppedGaps++
+		markTrackingDegraded(cur, "seq_gaps_limit_exceeded", now)
+	}
 
 	// 控制跟踪实例数量：淘汰最久未活跃的实例（不淘汰当前实例与本次上报实例）。
 	if len(instances) > maxTrackedAgentInstances {
@@ -560,6 +641,37 @@ func (s *AnomalyStore) persistIncidentMutationLocked(agentID string, backup inci
 			agentID, seqState.AgentInstanceID,
 			seqState.AgentSeqGapFilledCount-committed.AgentSeq.AgentSeqGapFilledCount,
 			formatSeqRanges(seqState.MissingRanges), seqState.HighestContiguousAgentBatchSeq)
+	}
+	if seqState != nil && report != nil && report.BatchSeq > 0 {
+		iid := report.AgentInstanceID
+		if iid == "" {
+			iid = seqState.AgentInstanceID
+		}
+		curInst := seqState.Instances[iid]
+		var prevInst *agentInstanceSeqState
+		if committed.AgentSeq != nil {
+			prevInst = committed.AgentSeq.Instances[iid]
+		}
+		// 仅在首次降级或降级原因变化时写审计（避免降级期间每批上报都追加一条审计记录）；
+		// 后续超限次数与丢弃计数持续记录在序号状态中。
+		if curInst != nil && curInst.TrackingDegraded &&
+			(prevInst == nil || !prevInst.TrackingDegraded || curInst.TrackingDegradedReason != prevInst.TrackingDegradedReason) {
+			detail := fmt.Sprintf("instance=%s reason=%s degraded_events=%d dropped_ranges=%d dropped_gaps=%d confirmed_ranges=%d missing_ranges=%d gaps=%d",
+				iid, curInst.TrackingDegradedReason, curInst.TrackingDegradedEvents,
+				curInst.TrackingDroppedRanges, curInst.TrackingDroppedGaps,
+				len(curInst.Confirmed), len(curInst.Missing), len(seqState.Gaps))
+			log.Printf("[server][INTEGRITY] Agent %q 序号跟踪降级(tracking_degraded): %s", agentID, detail)
+			s.writeSeqAudit(AuditEvent{
+				Actor:  "system",
+				Role:   Role("system"),
+				Action: "integrity.tracking_degraded",
+				Target: agentID,
+				Reason: curInst.TrackingDegradedReason,
+				After:  detail,
+				Result: "degraded",
+				Source: "agent.report",
+			})
+		}
 	}
 	pending.AgentSeq = seqState
 	active, unknown := s.inc.statsLocked(agentID)

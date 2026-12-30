@@ -3,27 +3,36 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"mtime.com/linux_Sentinel_Sec/internal/behavior"
 	"mtime.com/linux_Sentinel_Sec/internal/model"
 )
 
 func TestLoadOrInitIncidentSeqPersistsAcrossRestart(t *testing.T) {
 	dir := t.TempDir()
-	inst, seq, loaded := loadOrInitIncidentSeq(dir)
+	inst, seq, loaded, err := loadOrInitIncidentSeq(dir)
+	if err != nil {
+		t.Fatalf("首次初始化序号状态失败: %v", err)
+	}
 	if inst == "" || seq != 0 || loaded {
 		t.Fatalf("首次启动应生成新实例且序号从 0 开始: inst=%q seq=%d loaded=%v", inst, seq, loaded)
 	}
 	if err := saveIncidentSeq(dir, inst, 3); err != nil {
 		t.Fatal(err)
 	}
-	inst2, seq2, loaded2 := loadOrInitIncidentSeq(dir)
+	inst2, seq2, loaded2, err := loadOrInitIncidentSeq(dir)
+	if err != nil {
+		t.Fatalf("重启加载序号状态失败: %v", err)
+	}
 	if inst2 != inst || seq2 != 3 || !loaded2 {
 		t.Fatalf("重启后应沿用同一实例与已持久化序号: inst=%q seq=%d loaded=%v", inst2, seq2, loaded2)
 	}
@@ -31,7 +40,10 @@ func TestLoadOrInitIncidentSeqPersistsAcrossRestart(t *testing.T) {
 	if err := os.WriteFile(incidentSeqPath(dir), []byte("{not-json"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	inst3, seq3, loaded3 := loadOrInitIncidentSeq(dir)
+	inst3, seq3, loaded3, err := loadOrInitIncidentSeq(dir)
+	if err != nil {
+		t.Fatalf("损坏状态重新初始化失败: %v", err)
+	}
 	if inst3 == "" || inst3 == inst || seq3 != 0 || loaded3 {
 		t.Fatalf("状态文件损坏时应初始化新实例: inst=%q seq=%d loaded=%v", inst3, seq3, loaded3)
 	}
@@ -69,8 +81,8 @@ func TestIncidentSpoolInterleavedWithLiveReportKeepsInstanceAndSequence(t *testi
 	opt := Options{Server: srv.URL, Token: "tok", Timeout: 5 * time.Second, SpoolDir: spoolDir, StateDir: stateDir}
 
 	// 模拟重启后恢复同一实例与序号。
-	inst, nextSeq, loaded := loadOrInitIncidentSeq(stateDir)
-	if loaded || inst == "" {
+	inst, nextSeq, loaded, err := loadOrInitIncidentSeq(stateDir)
+	if err != nil || loaded || inst == "" {
 		t.Fatalf("初始化实例失败: inst=%q loaded=%v", inst, loaded)
 	}
 	mkReport := func(seq uint64, id string) *model.IncidentReport {
@@ -126,8 +138,120 @@ func TestIncidentSpoolInterleavedWithLiveReportKeepsInstanceAndSequence(t *testi
 	if !seen[1] || !seen[2] || !seen[3] {
 		t.Fatalf("应收到批次 1、2、3: %v", seen)
 	}
-	inst2, seq2, loaded2 := loadOrInitIncidentSeq(stateDir)
+	inst2, seq2, loaded2, err := loadOrInitIncidentSeq(stateDir)
+	if err != nil {
+		t.Fatalf("重启加载序号状态失败: %v", err)
+	}
 	if inst2 != inst || seq2 != 3 || !loaded2 {
 		t.Fatalf("重启后应恢复同一实例与序号 3: inst=%q seq=%d loaded=%v", inst2, seq2, loaded2)
+	}
+}
+
+func TestSaveIncidentSeqDirSyncFailureReturnsError(t *testing.T) {
+	dir := t.TempDir()
+	orig := syncDirFn
+	syncDirFn = func(string) error { return errors.New("injected state dir sync failure") }
+	defer func() { syncDirFn = orig }()
+	if err := saveIncidentSeq(dir, "inst-sync", 1); err == nil {
+		t.Fatal("父目录 fsync 失败时 saveIncidentSeq 必须返回错误")
+	}
+	// 恢复目录同步后应能正常持久化。
+	syncDirFn = orig
+	if err := saveIncidentSeq(dir, "inst-sync", 2); err != nil {
+		t.Fatalf("恢复后持久化失败: %v", err)
+	}
+	inst, seq, loaded, err := loadOrInitIncidentSeq(dir)
+	if err != nil || !loaded || inst != "inst-sync" || seq != 2 {
+		t.Fatalf("恢复后状态不正确: inst=%q seq=%d loaded=%v err=%v", inst, seq, loaded, err)
+	}
+}
+
+func TestLoadOrInitIncidentSeqReturnsInitPersistError(t *testing.T) {
+	dir := t.TempDir()
+	orig := syncDirFn
+	syncDirFn = func(string) error { return errors.New("injected init sync failure") }
+	defer func() { syncDirFn = orig }()
+	if inst, seq, loaded, err := loadOrInitIncidentSeq(dir); err == nil {
+		t.Fatalf("初始化持久化失败必须返回错误: inst=%q seq=%d loaded=%v", inst, seq, loaded)
+	}
+}
+
+func TestPrepareIncidentSeqFailureDoesNotAdvanceAndRecovers(t *testing.T) {
+	dir := t.TempDir()
+	orig := syncDirFn
+	syncDirFn = func(string) error { return errors.New("injected state dir sync failure") }
+	defer func() { syncDirFn = orig }()
+	next, err := prepareIncidentSeq(dir, "inst-prep", 4)
+	if err == nil {
+		t.Fatal("持久化失败时 prepareIncidentSeq 必须返回错误")
+	}
+	if next != 4 {
+		t.Fatalf("持久化失败不得推进序号: got %d want 4", next)
+	}
+	syncDirFn = orig
+	next, err = prepareIncidentSeq(dir, "inst-prep", 4)
+	if err != nil || next != 5 {
+		t.Fatalf("恢复后应推进到 5: next=%d err=%v", next, err)
+	}
+	inst, seq, loaded, lerr := loadOrInitIncidentSeq(dir)
+	if lerr != nil || !loaded || inst != "inst-prep" || seq != 5 {
+		t.Fatalf("恢复后状态不正确: inst=%q seq=%d loaded=%v err=%v", inst, seq, loaded, lerr)
+	}
+}
+
+func TestPrepareIncidentSeqMaxUint64Rejected(t *testing.T) {
+	dir := t.TempDir()
+	next, err := prepareIncidentSeq(dir, "inst-max", ^uint64(0))
+	if err == nil || next != ^uint64(0) {
+		t.Fatalf("达到 uint64 上限时不得回绕: next=%d err=%v", next, err)
+	}
+}
+
+func TestBuildAgentHealthReportsSequencePersistenceFailure(t *testing.T) {
+	now := time.Now()
+	ah := buildAgentHealth(now, Options{SpoolDir: t.TempDir()}, nil, nil, behavior.ProcScanResult{}, nil, incidentSeqStatus{
+		InstanceID:         "inst-x",
+		LastSeq:            7,
+		PersistFailed:      true,
+		PersistFailedTotal: 2,
+		LastError:          "injected error",
+	})
+	if ah.IncidentSeqState != "sequence_persistence_failed" || ah.IncidentSeqInstanceID != "inst-x" ||
+		ah.IncidentSeqLast != 7 || ah.IncidentSeqPersistFailed != 2 || ah.IncidentSeqLastError != "injected error" {
+		t.Fatalf("健康上报应体现序号持久化失败: %+v", ah)
+	}
+	ok := buildAgentHealth(now, Options{SpoolDir: t.TempDir()}, nil, nil, behavior.ProcScanResult{}, nil, incidentSeqStatus{
+		InstanceID: "inst-x", LastSeq: 8,
+	})
+	if ok.IncidentSeqState != "ok" {
+		t.Fatalf("恢复后健康状态应为 ok: %+v", ok)
+	}
+}
+
+func TestCollectHealthDegradesWhenSequencePersistenceFailed(t *testing.T) {
+	cs := &model.CollectStatus{
+		ProcessSource: model.SourceStatus{State: "ok"},
+		FileSource:    model.SourceStatus{State: "ok"},
+		NetworkSource: model.SourceStatus{State: "ok"},
+		AgentHealth:   &model.AgentHealth{IncidentSeqState: "sequence_persistence_failed"},
+	}
+	health, reasons := EvaluateCollectHealth(cs, nil, false, false)
+	if health != model.HealthDegraded || cs.Confidence != model.ConfidencePersistFailed {
+		t.Fatalf("序号持久化失败应降级且置信度为 persist_failed: health=%s confidence=%s", health, cs.Confidence)
+	}
+	found := false
+	for _, r := range reasons {
+		if strings.Contains(r, "sequence_persistence_failed") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("降级原因应包含 sequence_persistence_failed: %v", reasons)
+	}
+	// 持久化恢复后应回到健康状态。
+	cs.AgentHealth.IncidentSeqState = "ok"
+	health, _ = EvaluateCollectHealth(cs, nil, false, false)
+	if health != model.HealthHealthy || cs.Confidence != model.ConfidenceComplete {
+		t.Fatalf("恢复后应回到健康状态: health=%s confidence=%s", health, cs.Confidence)
 	}
 }

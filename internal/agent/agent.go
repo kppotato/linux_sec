@@ -9,6 +9,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"math"
 	"net/http"
 	"os"
 	"os/signal"
@@ -178,7 +179,11 @@ func Execute(args []string) int {
 	// Agent 上报实例 ID 与批次序号持久化在状态目录：重启后沿用同一实例与单调递增序号，
 	// 使停机前 Spool 中未补发完的历史批次与重启后的新批次处于同一序号空间，
 	// 避免新实例批次与旧 Spool 批次交错导致服务端反复切换序号空间。
-	agentInstanceID, incSeqStart, seqLoaded := loadOrInitIncidentSeq(opt.StateDir)
+	agentInstanceID, incSeqStart, seqLoaded, seqInitErr := loadOrInitIncidentSeq(opt.StateDir)
+	if seqInitErr != nil {
+		fmt.Fprintf(os.Stderr, "[agent] 初始化上报序号状态失败（无法可靠持久化实例与批次序号，拒绝启动以避免序号复用）: %v\n", seqInitErr)
+		return 1
+	}
 
 	root := fsutil.NewRoot(opt.Root)
 	tags := splitCSV(opt.Tags)
@@ -317,6 +322,11 @@ func Execute(args []string) int {
 	var lastDeepSkipped int64
 	// Agent 侧上报批次序号（持久化且跨重启单调递增；与服务端 EventCommitSeq 无关）。
 	incBatchSeq := incSeqStart
+	// 序号持久化失败状态：失败时不得发送新批次（避免重启后复用同一序号），
+	// 以 sequence_persistence_failed 上报健康状态，持久化恢复后才继续推进序号。
+	seqPersistFailed := false
+	var seqPersistFailedTotal int64
+	var seqPersistLastErr string
 	for {
 		// 新一轮后台 I/O 预算：限制单轮目录扫描条目、哈希/读取字节与耗时。
 		defaultBackground.BeginRound()
@@ -465,7 +475,13 @@ func Execute(args []string) int {
 		// 采样后同步最新资源模式到统一后台调度器（下一轮生效：CRITICAL 暂停非关键任务）。
 		defaultBackground.SetMode(rm.Mode())
 		status.Perf = perf
-		status.AgentHealth = buildAgentHealth(now, opt, tailer, pump, procRes, rm)
+		status.AgentHealth = buildAgentHealth(now, opt, tailer, pump, procRes, rm, incidentSeqStatus{
+			InstanceID:         agentInstanceID,
+			LastSeq:            incBatchSeq,
+			PersistFailed:      seqPersistFailed,
+			PersistFailedTotal: seqPersistFailedTotal,
+			LastError:          seqPersistLastErr,
+		})
 		EvaluateCollectHealth(&status, perf, scanTruncated,
 			procRes.Truncated || procRes.Partial || deepSkipped > lastDeepSkipped)
 		lastDeepSkipped = deepSkipped
@@ -528,31 +544,44 @@ func Execute(args []string) int {
 		// 只有上报成功或成功写入本地 spool 才 ACK 清除 pending；都失败则保留，下轮重试。
 		incNodes := incTracker.PendingNodes()
 		if len(incNodes) > 0 {
-			incBatchSeq++
-			if err := saveIncidentSeq(opt.StateDir, agentInstanceID, incBatchSeq); err != nil {
-				fmt.Fprintf(os.Stderr, "[agent] 持久化上报批次序号失败(instance=%s seq=%d): %v\n", agentInstanceID, incBatchSeq, err)
-			}
-			ir := &model.IncidentReport{
-				AgentID:         agentID,
-				SentAt:          now,
-				Nodes:           incNodes,
-				AgentInstanceID: agentInstanceID,
-				BatchSeq:        incBatchSeq,
-			}
-			if err := pushIncidents(ctx, opt, ir); err != nil {
-				path, serr := spoolIncidents(opt.SpoolDir, ir)
-				if serr != nil {
-					fmt.Fprintf(os.Stderr, "[agent] 入侵节点上报失败(%v)，暂存也失败(%v)，保留待确认状态下轮重试\n", err, serr)
-					pump.ReleaseHigh(highSignalIDs(incNodes))
-				} else {
-					// 已进入 spool 的节点由 drainSpool 补发；WAL 高危信号保留到补发成功后再 ACK。
-					fmt.Fprintf(os.Stderr, "[agent] 入侵节点上报失败(%v)，已暂存到 %s，下个周期重试\n", err, path)
-					incTracker.Ack(incidentIDs(incNodes))
-				}
+			nextSeq, seqErr := prepareIncidentSeq(opt.StateDir, agentInstanceID, incBatchSeq)
+			if seqErr != nil {
+				// 序号未可靠持久化：不发送该批次、不推进序号、不 ACK pending；
+				// 否则重启后会用同一序号发送不同报告，服务端会误判为重复批次并掩盖真实缺口。
+				seqPersistFailed = true
+				seqPersistFailedTotal++
+				seqPersistLastErr = seqErr.Error()
+				fmt.Fprintf(os.Stderr, "[agent][INTEGRITY] sequence_persistence_failed: 上报批次序号持久化失败，暂停新批次上报 instance=%s last_seq=%d err=%v\n",
+					agentInstanceID, incBatchSeq, seqErr)
 			} else {
-				fmt.Printf("[agent] 入侵节点上报成功 nodes=%d 活动入侵=%d 未知=%d\n", len(incNodes), rep.ActiveIncidents, rep.UnknownIncidents)
-				incTracker.Ack(incidentIDs(incNodes))
-				pump.AckReported(highSignalIDs(incNodes))
+				if seqPersistFailed {
+					fmt.Printf("[agent][INTEGRITY] 上报批次序号持久化已恢复，恢复正常序号上报 instance=%s seq=%d\n", agentInstanceID, nextSeq)
+				}
+				seqPersistFailed = false
+				seqPersistLastErr = ""
+				incBatchSeq = nextSeq
+				ir := &model.IncidentReport{
+					AgentID:         agentID,
+					SentAt:          now,
+					Nodes:           incNodes,
+					AgentInstanceID: agentInstanceID,
+					BatchSeq:        incBatchSeq,
+				}
+				if err := pushIncidents(ctx, opt, ir); err != nil {
+					path, serr := spoolIncidents(opt.SpoolDir, ir)
+					if serr != nil {
+						fmt.Fprintf(os.Stderr, "[agent] 入侵节点上报失败(%v)，暂存也失败(%v)，保留待确认状态下轮重试\n", err, serr)
+						pump.ReleaseHigh(highSignalIDs(incNodes))
+					} else {
+						// 已进入 spool 的节点由 drainSpool 补发；WAL 高危信号保留到补发成功后再 ACK。
+						fmt.Fprintf(os.Stderr, "[agent] 入侵节点上报失败(%v)，已暂存到 %s，下个周期重试\n", err, path)
+						incTracker.Ack(incidentIDs(incNodes))
+					}
+				} else {
+					fmt.Printf("[agent] 入侵节点上报成功 nodes=%d 活动入侵=%d 未知=%d\n", len(incNodes), rep.ActiveIncidents, rep.UnknownIncidents)
+					incTracker.Ack(incidentIDs(incNodes))
+					pump.AckReported(highSignalIDs(incNodes))
+				}
 			}
 		}
 
@@ -883,12 +912,29 @@ func drainSpoolWithAck(ctx context.Context, opt Options, maxFiles int) (int, []s
 
 // buildAgentHealth 汇总 Agent 自身采集能力健康状态（随心跳上报）：
 // 不只报告发现了多少异常，还要报告是否仍有能力发现异常。
-func buildAgentHealth(now time.Time, opt Options, tailer *behavior.AuditTailer, pump *auditPump, procRes behavior.ProcScanResult, rm *ResourceManager) *model.AgentHealth {
+// incidentSeqStatus 上报批次序号运行状态，用于心跳/健康上报。
+type incidentSeqStatus struct {
+	InstanceID         string
+	LastSeq            uint64
+	PersistFailed      bool
+	PersistFailedTotal int64
+	LastError          string
+}
+
+func buildAgentHealth(now time.Time, opt Options, tailer *behavior.AuditTailer, pump *auditPump, procRes behavior.ProcScanResult, rm *ResourceManager, seq incidentSeqStatus) *model.AgentHealth {
 	ah := &model.AgentHealth{
 		LastProcSnapshotAt:       procRes.LastSnapshotAt,
 		LastProcSnapshotComplete: procRes.LastSnapshotComplete,
 		LastMapsCheckAt:          procRes.LastMapsCheck,
 		LastFDCheckAt:            procRes.LastFDCheck,
+		IncidentSeqInstanceID:    seq.InstanceID,
+		IncidentSeqLast:          seq.LastSeq,
+		IncidentSeqState:         "ok",
+		IncidentSeqPersistFailed: seq.PersistFailedTotal,
+		IncidentSeqLastError:     seq.LastError,
+	}
+	if seq.PersistFailed {
+		ah.IncidentSeqState = "sequence_persistence_failed"
 	}
 	if tailer != nil {
 		ah.AuditCursorOffset = tailer.CommittedOffset()
@@ -988,47 +1034,77 @@ func incidentSeqPath(stateDir string) string {
 // loadOrInitIncidentSeq 加载或初始化 Agent 上报实例 ID 与批次序号。
 // 实例 ID 与序号计数随状态目录持久化（并与 Spool 中的 IncidentReport 一起携带），
 // 重启后继续使用同一实例与递增序号；状态文件缺失/损坏时生成新实例并从 0 开始。
-func loadOrInitIncidentSeq(stateDir string) (instanceID string, nextSeq uint64, loaded bool) {
-	if b, err := os.ReadFile(incidentSeqPath(stateDir)); err == nil {
+// 初始化持久化失败必须返回错误，由启动流程决定终止，不得静默忽略。
+func loadOrInitIncidentSeq(stateDir string) (instanceID string, nextSeq uint64, loaded bool, err error) {
+	if b, rerr := os.ReadFile(incidentSeqPath(stateDir)); rerr == nil {
 		var st incidentSeqState
 		if json.Unmarshal(b, &st) == nil && st.InstanceID != "" {
-			return st.InstanceID, st.NextSeq, true
+			return st.InstanceID, st.NextSeq, true, nil
 		}
 	}
 	instanceID = randomHex(8)
-	_ = saveIncidentSeq(stateDir, instanceID, 0)
-	return instanceID, 0, false
+	if err := saveIncidentSeq(stateDir, instanceID, 0); err != nil {
+		return "", 0, false, fmt.Errorf("初始化上报序号状态失败: %w", err)
+	}
+	return instanceID, 0, false, nil
 }
 
-// saveIncidentSeq 原子持久化实例 ID 与已使用的最大批次序号（临时文件 → fsync → rename）。
+// prepareIncidentSeq 为下一份入侵节点报告分配并持久化批次序号。
+// 持久化（含父目录 fsync）成功后才推进序号；失败时返回原序号与错误，调用方不得发送该批次。
+func prepareIncidentSeq(stateDir, instanceID string, lastSeq uint64) (uint64, error) {
+	if lastSeq == math.MaxUint64 {
+		return lastSeq, errors.New("上报批次序号已达上限")
+	}
+	next := lastSeq + 1
+	if err := saveIncidentSeq(stateDir, instanceID, next); err != nil {
+		return lastSeq, err
+	}
+	return next, nil
+}
+
+// saveIncidentSeq 原子持久化实例 ID 与已使用的最大批次序号：
+// 独占临时文件 → 完整写入 → fsync 临时文件 → 关闭 → rename 原子替换 → fsync 父目录。
+// 父目录 fsync 失败同样返回错误（rename 后的目录项未获得掉电持久化保证，不能视为已可靠保存）。
 func saveIncidentSeq(stateDir, instanceID string, nextSeq uint64) error {
 	data, err := json.Marshal(incidentSeqState{InstanceID: instanceID, NextSeq: nextSeq})
 	if err != nil {
 		return err
 	}
-	path := incidentSeqPath(stateDir)
-	tmp := path + ".tmp"
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err := os.MkdirAll(stateDir, 0o755); err != nil {
+		return fmt.Errorf("创建状态目录失败: %w", err)
+	}
+	f, err := os.CreateTemp(stateDir, "incident-seq-*.tmp")
 	if err != nil {
-		return err
+		return fmt.Errorf("创建临时序号文件失败: %w", err)
+	}
+	tmp := f.Name()
+	cleanup := func() {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+	}
+	if err := f.Chmod(0o600); err != nil {
+		cleanup()
+		return fmt.Errorf("设置临时序号文件权限失败: %w", err)
 	}
 	if _, err := f.Write(data); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmp)
-		return err
+		cleanup()
+		return fmt.Errorf("写入临时序号文件失败: %w", err)
 	}
 	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmp)
-		return err
+		cleanup()
+		return fmt.Errorf("fsync 临时序号文件失败: %w", err)
 	}
 	if err := f.Close(); err != nil {
 		_ = os.Remove(tmp)
-		return err
+		return fmt.Errorf("关闭临时序号文件失败: %w", err)
 	}
+	path := incidentSeqPath(stateDir)
 	if err := os.Rename(tmp, path); err != nil {
 		_ = os.Remove(tmp)
-		return err
+		return fmt.Errorf("替换序号文件失败: %w", err)
+	}
+	if err := syncDirFn(stateDir); err != nil {
+		return fmt.Errorf("序号文件父目录 fsync 失败（rename 结果未获持久化保证）: %w", err)
 	}
 	return nil
 }

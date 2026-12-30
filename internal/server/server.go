@@ -245,6 +245,9 @@ func Execute(args []string) (exitCode int) {
 		fmt.Fprintf(os.Stderr, "[server] 初始化安全审计日志失败: %v\n", err)
 		return 1
 	}
+	if astore != nil {
+		astore.SetAuditLog(audit)
+	}
 	// 启动恢复核对只结清可证明已提交/未执行的操作；mismatch/unknown 保持 pending 并拒绝启动。
 	resolved, err := reconcileStartupAudit(audit, astore, creds)
 	if err != nil {

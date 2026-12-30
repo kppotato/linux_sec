@@ -665,6 +665,10 @@ func EvaluateCollectHealth(cs *model.CollectStatus, perf *model.PerfStatus, scan
 		return health, reasons
 	}
 	var reasons []string
+	seqFailed := cs.AgentHealth != nil && cs.AgentHealth.IncidentSeqState == "sequence_persistence_failed"
+	if seqFailed {
+		reasons = append(reasons, "sequence_persistence_failed：Agent 上报批次序号持久化失败，已暂停新批次上报（避免重启后序号复用），修复持久化前序号完整性无法保证")
+	}
 	for _, src := range []struct {
 		name string
 		st   model.SourceStatus
@@ -684,15 +688,15 @@ func EvaluateCollectHealth(cs *model.CollectStatus, perf *model.PerfStatus, scan
 	}
 	if perf != nil && perf.Mode == string(ModeCritical) {
 		confidence = model.ConfidenceBudgetSkipped
-		if perf.WALPersistFailed > 0 || perf.HighEventLost > 0 || perf.WALCorrupted > 0 || perf.WALIndexFailed > 0 || perf.WALQuarantineFailed > 0 || perf.SpoolHighDropped > 0 || perf.SpoolQuarantined > 0 || perf.SpoolQuarantineFailed > 0 {
+		if seqFailed || perf.WALPersistFailed > 0 || perf.HighEventLost > 0 || perf.WALCorrupted > 0 || perf.WALIndexFailed > 0 || perf.WALQuarantineFailed > 0 || perf.SpoolHighDropped > 0 || perf.SpoolQuarantined > 0 || perf.SpoolQuarantineFailed > 0 {
 			confidence = model.ConfidencePersistFailed
 		}
 		reasons = append(reasons, "严重资源压力：已暂停非关键深度检查，仅保留核心事件采集")
 		return finish(model.HealthOverloaded, reasons)
 	}
-	if cs.Degraded || cs.ProcessSource.State == "degraded" || (perf != nil && perf.Mode == string(ModePressure)) {
+	if seqFailed || cs.Degraded || cs.ProcessSource.State == "degraded" || (perf != nil && perf.Mode == string(ModePressure)) {
 		confidence = model.ConfidenceBudgetSkipped
-		if perf != nil && (perf.WALPersistFailed > 0 || perf.HighEventLost > 0 || perf.WALCorrupted > 0 || perf.WALIndexFailed > 0 || perf.WALQuarantineFailed > 0 || perf.SpoolHighDropped > 0 || perf.SpoolQuarantined > 0 || perf.SpoolQuarantineFailed > 0) {
+		if seqFailed || (perf != nil && (perf.WALPersistFailed > 0 || perf.HighEventLost > 0 || perf.WALCorrupted > 0 || perf.WALIndexFailed > 0 || perf.WALQuarantineFailed > 0 || perf.SpoolHighDropped > 0 || perf.SpoolQuarantined > 0 || perf.SpoolQuarantineFailed > 0)) {
 			confidence = model.ConfidencePersistFailed
 		}
 		if perf != nil && perf.DegradeReason != "" {
@@ -783,7 +787,7 @@ func EvaluateCollectHealth(cs *model.CollectStatus, perf *model.PerfStatus, scan
 	if len(reasons) > 0 {
 		// 事件已发现但未可靠保存（WAL 持久化失败/损坏隔离/高危 spool 失败）优先标记为 persist_failed；
 		// 预算截断/深检跳过标记为 budget_skipped；其余局部降级为 partial。
-		if perf != nil && (perf.WALPersistFailed > 0 || perf.HighEventLost > 0 || perf.WALCorrupted > 0 || perf.WALIndexFailed > 0 || perf.WALQuarantineFailed > 0 || perf.SpoolHighDropped > 0 || perf.SpoolQuarantined > 0 || perf.SpoolQuarantineFailed > 0) {
+		if seqFailed || (perf != nil && (perf.WALPersistFailed > 0 || perf.HighEventLost > 0 || perf.WALCorrupted > 0 || perf.WALIndexFailed > 0 || perf.WALQuarantineFailed > 0 || perf.SpoolHighDropped > 0 || perf.SpoolQuarantined > 0 || perf.SpoolQuarantineFailed > 0)) {
 			confidence = model.ConfidencePersistFailed
 		} else if scanTruncated || deepSkippedThisRound {
 			confidence = model.ConfidenceBudgetSkipped
