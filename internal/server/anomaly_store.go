@@ -63,7 +63,8 @@ func NewAnomalyStore(dir string, onlineWindow time.Duration) (*AnomalyStore, err
 		online: onlineWindow,
 	}
 	if err := s.load(); err != nil {
-		return nil, err
+		inc.Shutdown()
+		return nil, fmt.Errorf("加载服务端主机/异常数据失败: %w", err)
 	}
 	return s, nil
 }
@@ -77,51 +78,82 @@ func (s *AnomalyStore) anomalyPath(id string) string {
 }
 
 func (s *AnomalyStore) load() error {
-	if entries, err := os.ReadDir(filepath.Join(s.dir, "hosts")); err == nil {
-		for _, e := range entries {
-			if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
-				continue
-			}
-			data, err := os.ReadFile(filepath.Join(s.dir, "hosts", e.Name()))
-			if err != nil {
-				continue
-			}
-			var h model.HostState
-			if err := json.Unmarshal(data, &h); err != nil || h.ID == "" {
-				continue
-			}
-			s.hosts[h.ID] = &h
-		}
+	hostDir := filepath.Join(s.dir, "hosts")
+	hostEntries, err := os.ReadDir(hostDir)
+	if err != nil {
+		return fmt.Errorf("读取主机状态目录 %s 失败: %w", hostDir, err)
 	}
-	if entries, err := os.ReadDir(filepath.Join(s.dir, "anomalies")); err == nil {
-		for _, e := range entries {
-			if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
-				continue
-			}
-			data, err := os.ReadFile(filepath.Join(s.dir, "anomalies", e.Name()))
-			if err != nil {
-				continue
-			}
-			var f anomalyFile
-			if err := json.Unmarshal(data, &f); err != nil {
-				continue
-			}
-			// 优先用文件内 AgentID（safeName 会替换文件名中的特殊字符）。
-			agentID := f.AgentID
-			if agentID == "" {
-				for _, r := range f.Records {
-					if r != nil && r.AgentID != "" {
-						agentID = r.AgentID
-						break
-					}
+	for _, e := range hostEntries {
+		if !strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		path := filepath.Join(hostDir, e.Name())
+		fileAgentID := strings.TrimSuffix(e.Name(), ".json")
+		data, err := readAgentDataFile(path, fileAgentID)
+		if err != nil {
+			return err
+		}
+		var h model.HostState
+		if err := json.Unmarshal(data, &h); err != nil {
+			return fmt.Errorf("解析主机状态文件 %s (Agent %q) 失败: %w", path, fileAgentID, err)
+		}
+		if h.ID == "" {
+			return fmt.Errorf("主机状态文件 %s (Agent %q) 缺少内部 ID", path, fileAgentID)
+		}
+		if err := validateAgentDataFilename(path, h.ID); err != nil {
+			return err
+		}
+		s.hosts[h.ID] = &h
+	}
+
+	anomalyDir := filepath.Join(s.dir, "anomalies")
+	anomalyEntries, err := os.ReadDir(anomalyDir)
+	if err != nil {
+		return fmt.Errorf("读取异常记录目录 %s 失败: %w", anomalyDir, err)
+	}
+	for _, e := range anomalyEntries {
+		if !strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		path := filepath.Join(anomalyDir, e.Name())
+		fileAgentID := strings.TrimSuffix(e.Name(), ".json")
+		data, err := readAgentDataFile(path, fileAgentID)
+		if err != nil {
+			return err
+		}
+		if err := validateDataJSONArrays(path, fileAgentID, data, "records"); err != nil {
+			return err
+		}
+		var f anomalyFile
+		if err := json.Unmarshal(data, &f); err != nil {
+			return fmt.Errorf("解析异常记录文件 %s (Agent %q) 失败: %w", path, fileAgentID, err)
+		}
+		// 兼容早期格式：AgentID 可从文件记录恢复；完全缺失时只能使用安全文件名。
+		agentID := f.AgentID
+		if agentID == "" {
+			for _, r := range f.Records {
+				if r != nil && r.AgentID != "" {
+					agentID = r.AgentID
+					break
 				}
 			}
-			if agentID == "" {
-				agentID = strings.TrimSuffix(e.Name(), ".json")
-			}
-			f.AgentID = agentID
-			s.files[agentID] = &f
 		}
+		if agentID == "" {
+			agentID = fileAgentID
+		}
+		if err := validateAgentDataFilename(path, agentID); err != nil {
+			return err
+		}
+		for i, r := range f.Records {
+			if r == nil {
+				return fmt.Errorf("异常记录文件 %s (Agent %q) 第 %d 条记录为空", path, agentID, i)
+			}
+			if r.AgentID != "" && r.AgentID != agentID {
+				return fmt.Errorf("异常记录文件 %s (Agent %q) 内部记录 AgentID 不匹配: %q", path, agentID, r.AgentID)
+			}
+		}
+		f.AgentID = agentID
+		s.files[agentID] = &f
 	}
 	return nil
 }

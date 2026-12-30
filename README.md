@@ -261,6 +261,12 @@ install -m 640 deploy/sentinel-audit.rules /etc/audit/rules.d/sentinel.rules && 
 - 可选旧报告存储：`data/agents.json`、`data/index.json`、`data/reports/<agent>/<reportID>.json`（仅 `--full-report` 时产生）。
 - 安全凭据与审计：`data/agent-credentials.json`（`0600`，仅存 TokenHash / Enabled / CreatedAt / UpdatedAt / LastSeen / RevokedAt / ExpiresAt / LastOperationID，不存 Token 明文）、`data/incidents/<agent>.json` 原子快照含事件关闭操作 ID、`data/security-audit.jsonl` + `data/security-audit.jsonl.state`（均 `0600`、哈希链、逐条 fsync，记录事件关闭与凭据管理操作；哈希链不等同于 root 不可篡改，远端存储需外接实现）。
 
+### 业务数据损坏时的启动保护
+
+服务启动会严格加载 `data/hosts/`、`data/anomalies/` 与 `data/incidents/` 中的 Agent 快照。文件读取失败、非普通文件、JSON 解析失败、必要数组结构缺失/类型错误、关键记录无效，或文件名 Agent 与文件内部 AgentID 不一致，都会报告具体文件路径和 Agent 标识并拒绝正常启动；不会把故障当作空数据，也不会以空 Store 接收后续上报并覆盖原文件。加载失败时原业务文件保留不动，其他 Agent 的文件也不会因启动失败而被批量重写。
+
+遇到该错误时，应先停止重试写入并备份整个 `data/`（包括业务快照及 `security-audit.jsonl`、`.state`），根据日志定位文件后从可信备份恢复或由运维人员核对修复，再重新启动。不要删除损坏文件、清空审计日志或用空 JSON 替换证据。当前校验可发现结构损坏、关键字段错误和 Agent 身份错配；它不是业务快照的数字签名机制，无法单独证明一个语法和结构都有效的 JSON 内容未被有意改写。
+
 ## 服务端 API
 
 所有管理端 API 与 `/`、`/index.html` **默认鉴权**（GET 不豁免）：未认证 401、角色不足 403。Agent Token 仅能调用 `/api/v1/agent/*`，且必须与请求体 `agent_id` 绑定；管理端支持 `Authorization: Bearer <token>` 或浏览器 Basic Auth（`用户名:Token`）。

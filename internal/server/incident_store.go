@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -60,7 +61,9 @@ func newIncidentStoreWithInterval(dir string, interval time.Duration) (*incident
 		stopCh:        make(chan struct{}),
 		doneCh:        make(chan struct{}),
 	}
-	s.load()
+	if err := s.load(); err != nil {
+		return nil, err
+	}
 	if interval > 0 {
 		go s.flushLoop()
 	} else {
@@ -124,18 +127,67 @@ func (s *incidentStore) path(agentID string) string {
 	return filepath.Join(s.dir, safeName(agentID)+".json")
 }
 
-func (s *incidentStore) load() {
+func readAgentDataFile(path, agentID string) ([]byte, error) {
+	if agentID == "" {
+		agentID = strings.TrimSuffix(filepath.Base(path), ".json")
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, fmt.Errorf("读取业务数据文件 %s (Agent %q) 前检查失败: %w", path, agentID, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("业务数据文件 %s (Agent %q) 不是普通文件，拒绝加载", path, agentID)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("读取业务数据文件 %s (Agent %q) 失败: %w", path, agentID, err)
+	}
+	return data, nil
+}
+
+func validateAgentDataFilename(path, agentID string) error {
+	fileAgentID := strings.TrimSuffix(filepath.Base(path), ".json")
+	if agentID == "" || safeName(agentID) != fileAgentID {
+		return fmt.Errorf("业务数据文件名与内部 AgentID 不一致: path=%s filename_agent=%q internal_agent=%q", path, fileAgentID, agentID)
+	}
+	return nil
+}
+
+func validateDataJSONArrays(path, agentID string, data []byte, fields ...string) error {
+	var shape map[string]json.RawMessage
+	if err := json.Unmarshal(data, &shape); err != nil {
+		return fmt.Errorf("解析业务数据文件 %s (Agent %q) 失败: %w", path, agentID, err)
+	}
+	if shape == nil {
+		return fmt.Errorf("业务数据文件 %s (Agent %q) 顶层必须是 JSON 对象", path, agentID)
+	}
+	for _, field := range fields {
+		raw, ok := shape[field]
+		value := bytes.TrimSpace(raw)
+		if !ok || len(value) == 0 || value[0] != '[' {
+			return fmt.Errorf("业务数据文件 %s (Agent %q) 字段 %q 缺失或不是数组，拒绝当作空证据加载", path, agentID, field)
+		}
+	}
+	return nil
+}
+
+func (s *incidentStore) load() error {
 	entries, err := os.ReadDir(s.dir)
 	if err != nil {
-		return
+		return fmt.Errorf("读取入侵节点目录 %s 失败: %w", s.dir, err)
 	}
 	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+		if !strings.HasSuffix(e.Name(), ".json") {
 			continue
 		}
-		data, err := os.ReadFile(filepath.Join(s.dir, e.Name()))
+		path := filepath.Join(s.dir, e.Name())
+		fileAgentID := strings.TrimSuffix(e.Name(), ".json")
+		data, err := readAgentDataFile(path, fileAgentID)
 		if err != nil {
-			continue
+			return err
+		}
+		if err := validateDataJSONArrays(path, fileAgentID, data, "nodes"); err != nil {
+			return err
 		}
 		var f struct {
 			AgentID  string                 `json:"agent_id"`
@@ -143,20 +195,38 @@ func (s *incidentStore) load() {
 			CloseOps map[string]string      `json:"close_ops,omitempty"`
 		}
 		if err := json.Unmarshal(data, &f); err != nil {
-			continue
+			return fmt.Errorf("解析入侵节点文件 %s (Agent %q) 失败: %w", path, fileAgentID, err)
 		}
 		agentID := f.AgentID
 		if agentID == "" {
-			agentID = strings.TrimSuffix(e.Name(), ".json")
-		}
-		var valid []*model.IntrusionNode
-		for _, n := range f.Nodes {
-			if n != nil && n.IncidentID != "" {
-				if n.AgentID == "" {
-					n.AgentID = agentID
+			agentID = fileAgentID
+			for _, n := range f.Nodes {
+				if n != nil && n.AgentID != "" {
+					agentID = n.AgentID
+					break
 				}
-				sanitizeIncident(n)
-				valid = append(valid, n)
+			}
+		}
+		if err := validateAgentDataFilename(path, agentID); err != nil {
+			return err
+		}
+		valid := make([]*model.IntrusionNode, 0, len(f.Nodes))
+		for i, n := range f.Nodes {
+			if n == nil || n.IncidentID == "" {
+				return fmt.Errorf("入侵节点文件 %s (Agent %q) 第 %d 条记录缺少有效 incident_id", path, agentID, i)
+			}
+			if n.AgentID != "" && n.AgentID != agentID {
+				return fmt.Errorf("入侵节点文件 %s (Agent %q) 内部节点 AgentID 不匹配: %q", path, agentID, n.AgentID)
+			}
+			if n.AgentID == "" {
+				n.AgentID = agentID
+			}
+			sanitizeIncident(n)
+			valid = append(valid, n)
+		}
+		for incidentID, opID := range f.CloseOps {
+			if incidentID == "" || opID == "" {
+				return fmt.Errorf("入侵节点文件 %s (Agent %q) 含无效关闭操作标记", path, agentID)
 			}
 		}
 		s.nodes[agentID] = valid
@@ -164,6 +234,7 @@ func (s *incidentStore) load() {
 			s.closeOps[agentID] = f.CloseOps
 		}
 	}
+	return nil
 }
 
 func (s *incidentStore) flushLocked(agentID string) error {
@@ -214,6 +285,11 @@ func (s *incidentStore) Apply(rep *model.IncidentReport) (accepted int, err erro
 	nodes := rep.Nodes
 	if len(nodes) > incidentMaxNodesPerReport {
 		nodes = nodes[len(nodes)-incidentMaxNodesPerReport:]
+	}
+	for _, node := range nodes {
+		if node.AgentID != "" && node.AgentID != rep.AgentID {
+			return 0, fmt.Errorf("入侵节点 AgentID 与上报主体不一致: report_agent=%q node_agent=%q", rep.AgentID, node.AgentID)
+		}
 	}
 	for i := range nodes {
 		in := nodes[i]

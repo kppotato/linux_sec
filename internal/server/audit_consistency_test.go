@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -345,9 +346,9 @@ func newPendingIncidentClose(t *testing.T, dataDir string, currentState string) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	report := model.IncidentReport{AgentID: "agent-pending", SentAt: time.Now(), Nodes: []model.IntrusionNode{
-		sampleIncident("incident-pending", currentState, time.Now()),
-	}}
+	node := sampleIncident("incident-pending", currentState, time.Now())
+	node.AgentID = "agent-pending"
+	report := model.IncidentReport{AgentID: "agent-pending", SentAt: time.Now(), Nodes: []model.IntrusionNode{node}}
 	if _, err := astore.ApplyIncidents(&report); err != nil {
 		t.Fatal(err)
 	}
@@ -416,6 +417,29 @@ func TestReconcileMismatchAndUnknownRemainPending(t *testing.T) {
 				if err := os.WriteFile(incidentPath, []byte(`{"agent_id":"agent-pending","nodes":[`), 0o600); err != nil {
 					t.Fatal(err)
 				}
+			}
+			if tc.name == "partially_written_business_data" {
+				corruptBefore, err := os.ReadFile(incidentPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := NewAnomalyStore(dataDir, 10*time.Minute); err == nil {
+					t.Fatal("部分写入的业务 JSON 必须在加载阶段拒绝创建 Store")
+				} else if !strings.Contains(err.Error(), incidentPath) || !strings.Contains(err.Error(), "agent-pending") {
+					t.Fatalf("加载错误应包含损坏文件路径和 Agent: %v", err)
+				}
+				corruptAfter, err := os.ReadFile(incidentPath)
+				if err != nil || !bytes.Equal(corruptAfter, corruptBefore) {
+					t.Fatalf("损坏业务文件必须保持原样: err=%v", err)
+				}
+				pending, pendingErr := audit.PendingIntents()
+				if pendingErr != nil || len(pending) != 1 {
+					t.Fatalf("损坏业务文件不得清除审计 intent: pending=%d err=%v", len(pending), pendingErr)
+				}
+				if _, auditErr := audit.ListWithError(10, "", ""); auditErr != nil {
+					t.Fatalf("业务文件损坏处理后审计链应保持有效: %v", auditErr)
+				}
+				return
 			}
 			astore, err := NewAnomalyStore(dataDir, 10*time.Minute)
 			if err != nil {
