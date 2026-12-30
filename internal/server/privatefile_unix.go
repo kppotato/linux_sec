@@ -11,8 +11,8 @@ import (
 	"syscall"
 )
 
-// openPrivateFile 以 O_NOFOLLOW|O_NONBLOCK 安全打开敏感文件，避免 Lstat 与 Open 之间被替换为符号链接或 FIFO。
-func openPrivateFile(path string) (*os.File, error) {
+// openRegularFileNoFollow 在同一文件描述符上拒绝符号链接、FIFO 与非普通文件。
+func openRegularFileNoFollow(path string) (*os.File, error) {
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
@@ -24,7 +24,21 @@ func openPrivateFile(path string) (*os.File, error) {
 	}
 	if !info.Mode().IsRegular() {
 		_ = f.Close()
-		return nil, fmt.Errorf("敏感文件 %s 不是普通文件", path)
+		return nil, fmt.Errorf("文件 %s 不是普通文件", path)
+	}
+	return f, nil
+}
+
+// openPrivateFile 以 O_NOFOLLOW|O_NONBLOCK 安全打开敏感文件，并校验所有者与权限。
+func openPrivateFile(path string) (*os.File, error) {
+	f, err := openRegularFileNoFollow(path)
+	if err != nil {
+		return nil, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, err
 	}
 	if err := verifyPrivateOwner(path, info); err != nil {
 		_ = f.Close()

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -131,14 +132,12 @@ func readAgentDataFile(path, agentID string) ([]byte, error) {
 	if agentID == "" {
 		agentID = strings.TrimSuffix(filepath.Base(path), ".json")
 	}
-	info, err := os.Lstat(path)
+	f, err := openRegularFileNoFollow(path)
 	if err != nil {
-		return nil, fmt.Errorf("读取业务数据文件 %s (Agent %q) 前检查失败: %w", path, agentID, err)
+		return nil, fmt.Errorf("安全打开业务数据文件 %s (Agent %q) 失败: %w", path, agentID, err)
 	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("业务数据文件 %s (Agent %q) 不是普通文件，拒绝加载", path, agentID)
-	}
-	data, err := os.ReadFile(path)
+	defer f.Close()
+	data, err := io.ReadAll(f)
 	if err != nil {
 		return nil, fmt.Errorf("读取业务数据文件 %s (Agent %q) 失败: %w", path, agentID, err)
 	}

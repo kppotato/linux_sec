@@ -11,8 +11,8 @@ import (
 	"syscall"
 )
 
-// openPrivateFile 拒绝重解析点（符号链接/Junction）与非普通文件，避免 TOCTOU。
-func openPrivateFile(path string) (*os.File, error) {
+// openRegularFileNoFollow 使用 FILE_FLAG_OPEN_REPARSE_POINT 打开同一句柄，拒绝重解析点与目录。
+func openRegularFileNoFollow(path string) (*os.File, error) {
 	p, err := syscall.UTF16PtrFromString(path)
 	if err != nil {
 		return nil, err
@@ -29,9 +29,14 @@ func openPrivateFile(path string) (*os.File, error) {
 	}
 	if st.FileAttributes&(syscall.FILE_ATTRIBUTE_REPARSE_POINT|syscall.FILE_ATTRIBUTE_DIRECTORY) != 0 {
 		_ = syscall.CloseHandle(h)
-		return nil, fmt.Errorf("敏感文件 %s 不是普通文件或为重解析点", path)
+		return nil, fmt.Errorf("文件 %s 不是普通文件或为重解析点", path)
 	}
 	return os.NewFile(uintptr(h), path), nil
+}
+
+// openPrivateFile 拒绝重解析点（符号链接/Junction）与非普通文件，避免 TOCTOU。
+func openPrivateFile(path string) (*os.File, error) {
+	return openRegularFileNoFollow(path)
 }
 
 // verifyPrivateOwner Windows 无 POSIX 所有权/权限语义，检查完整父路径且拒绝重解析点。

@@ -236,6 +236,32 @@ func mustAnomalyJSON(agentID string) []byte {
 	return data
 }
 
+func TestAgentDataFileRejectsSymlink(t *testing.T) {
+	dataDir := t.TempDir()
+	incidentDir := filepath.Join(dataDir, "incidents")
+	if err := os.MkdirAll(incidentDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(t.TempDir(), "agent-target.json")
+	targetBytes := mustIncidentSnapshot(t, "agent-link", "incident-link")
+	if err := os.WriteFile(target, targetBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	linkPath := filepath.Join(incidentDir, "agent-link.json")
+	if err := os.Symlink(target, linkPath); err != nil {
+		t.Skipf("当前平台/权限不支持创建符号链接: %v", err)
+	}
+	if _, err := NewAnomalyStore(dataDir, time.Minute); err == nil {
+		t.Fatal("符号链接快照必须在安全打开时拒绝")
+	} else if !strings.Contains(err.Error(), linkPath) {
+		t.Fatalf("安全打开错误应包含链接路径: %v", err)
+	}
+	after, err := os.ReadFile(target)
+	if err != nil || !bytes.Equal(after, targetBytes) {
+		t.Fatalf("拒绝符号链接时不能修改链接目标: err=%v", err)
+	}
+}
+
 func TestExecuteRejectsUnreadableHostStateAndFileIdentityMismatch(t *testing.T) {
 	t.Run("host_state_not_regular", func(t *testing.T) {
 		dataDir := t.TempDir()
