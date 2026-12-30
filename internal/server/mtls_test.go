@@ -54,6 +54,30 @@ func makeTestCA(t *testing.T, cn string) *testCA {
 	return &testCA{cert: cert, key: key, pem: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})}
 }
 
+func makeTestIntermediateCA(t *testing.T, parent *testCA, cn string, serial int64) *testCA {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(serial), Subject: pkix.Name{CommonName: cn},
+		NotBefore: now.Add(-time.Hour), NotAfter: now.Add(24 * time.Hour),
+		IsCA: true, BasicConstraintsValid: true,
+		KeyUsage: x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, parent.cert, &key.PublicKey, parent.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &testCA{cert: cert, key: key, pem: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})}
+}
+
 func (ca *testCA) issue(t *testing.T, cn string, serial int64, notBefore, notAfter time.Time, isServer bool) ([]byte, []byte, *x509.Certificate) {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -232,6 +256,7 @@ func TestMTLSCertificateValidationAndIdentityBinding(t *testing.T) {
 	otherCA := makeTestCA(t, "untrusted-ca")
 	serverCert, serverKey, _ := ca.issue(t, "localhost", 10, time.Now().Add(-time.Hour), time.Now().Add(time.Hour), true)
 	agentACert, agentAKey, _ := ca.issue(t, "agent-a", 101, time.Now().Add(-time.Hour), time.Now().Add(time.Hour), false)
+	agentASameCN, agentASameCNKey, _ := ca.issue(t, "agent-a", 105, time.Now().Add(-time.Hour), time.Now().Add(time.Hour), false)
 	agentBCert, agentBKey, _ := ca.issue(t, "agent-b", 102, time.Now().Add(-time.Hour), time.Now().Add(time.Hour), false)
 	adminCert, adminKey, _ := ca.issue(t, "admin", 103, time.Now().Add(-time.Hour), time.Now().Add(time.Hour), false)
 	untrustedCert, untrustedKey, _ := otherCA.issue(t, "agent-a", 201, time.Now().Add(-time.Hour), time.Now().Add(time.Hour), false)
@@ -348,7 +373,17 @@ func TestMTLSCertificateValidationAndIdentityBinding(t *testing.T) {
 	resp, err = crlClient.Post(srvCRL.URL+"/api/v1/agent/heartbeat", "application/json", bytes.NewReader(mustJSON(hb)))
 	if err == nil {
 		resp.Body.Close()
-		t.Fatalf("已吊销证书应被拒绝（CRL），实际状态码 %d", resp.StatusCode)
+		t.Fatalf("已吊销证书即使携带有效 Agent Token 也必须在 TLS 层拒绝，状态码 %d", resp.StatusCode)
+	}
+	if _, res := creds.Authenticate("agent-a-secret-token-0123456789", "agent-a", time.Now()); res != AuthOK {
+		t.Fatalf("证书吊销不应偷偷撤销独立 Agent Token，本测试 Token 应仍有效: %s", res)
+	}
+	// 同 CN 但不同序列号/公钥的证书按自己的序列号判定，未吊销者可继续使用有效 Token。
+	sameCNClient := clientWithCert(t, ca.pem, agentASameCN, agentASameCNKey)
+	resp = post(sameCNClient, "/api/v1/agent/heartbeat", "agent-a-secret-token-0123456789", hb)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("同 CN 的另一张未吊销证书应通过 CRL 与 Token 检查，实际 %d", resp.StatusCode)
 	}
 	// 未吊销的 agent-b 证书在 CRL 开启时仍可握手（随后因身份不匹配返回 403）。
 	resp = post(clientWithCert(t, ca.pem, agentBCert, agentBKey), "/api/v1/agent/heartbeat", "agent-a-secret-token-0123456789", hb)
@@ -365,6 +400,7 @@ func TestVerifyClientCRLRequiresCurrentValidityWindow(t *testing.T) {
 		crl  *x509.RevocationList
 	}{
 		{"missing_next_update", &x509.RevocationList{ThisUpdate: now.Add(-time.Minute)}},
+		{"missing_this_update", &x509.RevocationList{NextUpdate: now.Add(time.Hour)}},
 		{"expired", &x509.RevocationList{ThisUpdate: now.Add(-2 * time.Hour), NextUpdate: now.Add(-time.Hour)}},
 		{"not_yet_valid", &x509.RevocationList{ThisUpdate: now.Add(time.Hour), NextUpdate: now.Add(2 * time.Hour)}},
 	} {
@@ -373,6 +409,115 @@ func TestVerifyClientCRLRequiresCurrentValidityWindow(t *testing.T) {
 				t.Fatal("过期、缺少有效期或尚未生效的 CRL 必须被拒绝")
 			}
 		})
+	}
+}
+
+func parseTestCRL(t *testing.T, data []byte) *x509.RevocationList {
+	t.Helper()
+	block, _ := pem.Decode(data)
+	if block == nil {
+		t.Fatal("测试 CRL PEM 无效")
+	}
+	crl, err := x509.ParseRevocationList(block.Bytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return crl
+}
+
+func TestClientCRLIssuerSignatureAndSerialChecks(t *testing.T) {
+	caA := makeTestCA(t, "client-ca-a")
+	caB := makeTestCA(t, "client-ca-b")
+	_, _, leaf := caA.issue(t, "agent-a", 401, time.Now().Add(-time.Hour), time.Now().Add(time.Hour), false)
+	chains := [][]*x509.Certificate{{leaf, caA.cert}}
+
+	if err := verifyClientCRL(parseTestCRL(t, caB.crl(t, nil)), chains); err == nil {
+		t.Fatal("由不匹配 CA 签发的 CRL 必须拒绝")
+	}
+	validCRL := parseTestCRL(t, caA.crl(t, nil))
+	if err := verifyClientCRL(validCRL, chains); err != nil {
+		t.Fatalf("有效 CRL 未列出客户端序列号时应通过: %v", err)
+	}
+	// 相同公钥但不同 Subject 的 CA 可以验证签名，却不是该证书链声明的 CRL issuer。
+	otherSubjectTemplate := &x509.Certificate{
+		SerialNumber: big.NewInt(402), Subject: pkix.Name{CommonName: "same-key-different-subject"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		IsCA: true, BasicConstraintsValid: true,
+		KeyUsage: x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+	}
+	otherSubjectDER, err := x509.CreateCertificate(rand.Reader, otherSubjectTemplate, otherSubjectTemplate, &caA.key.PublicKey, caA.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherSubjectCert, err := x509.ParseCertificate(otherSubjectDER)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrongIssuerCRL := parseTestCRL(t, (&testCA{cert: otherSubjectCert, key: caA.key}).crl(t, nil))
+	if err := verifyClientCRL(wrongIssuerCRL, chains); err == nil {
+		t.Fatal("同公钥但 Issuer DN 不匹配的 CRL 必须拒绝")
+	}
+	validCRL.Signature[len(validCRL.Signature)-1] ^= 0x01
+	if err := verifyClientCRL(validCRL, chains); err == nil {
+		t.Fatal("CRL 签名被修改后必须拒绝")
+	}
+}
+
+func TestClientCRLUsesLeafIssuingIntermediate(t *testing.T) {
+	root := makeTestCA(t, "root-ca")
+	intermediateA := makeTestIntermediateCA(t, root, "intermediate-a", 501)
+	intermediateB := makeTestIntermediateCA(t, root, "intermediate-b", 502)
+	_, _, leaf := intermediateA.issue(t, "agent-a", 503, time.Now().Add(-time.Hour), time.Now().Add(time.Hour), false)
+	chain := [][]*x509.Certificate{{leaf, intermediateA.cert, root.cert}}
+	if err := verifyClientCRL(parseTestCRL(t, intermediateA.crl(t, nil)), chain); err != nil {
+		t.Fatalf("直接签发客户端证书的中间 CA CRL 应有效: %v", err)
+	}
+	if err := verifyClientCRL(parseTestCRL(t, intermediateB.crl(t, nil)), chain); err == nil {
+		t.Fatal("不同中间 CA 的 CRL 必须拒绝")
+	}
+	if err := verifyClientCRL(parseTestCRL(t, root.crl(t, nil)), chain); err == nil {
+		t.Fatal("叶子由中间 CA 签发时，不得把根 CA CRL 当作叶子撤销列表")
+	}
+	_, _, leafFromB := intermediateB.issue(t, "agent-b", 504, time.Now().Add(-time.Hour), time.Now().Add(time.Hour), false)
+	chainFromB := [][]*x509.Certificate{{leafFromB, intermediateB.cert, root.cert}}
+	if err := verifyClientCRL(parseTestCRL(t, intermediateA.crl(t, nil)), chainFromB); err == nil {
+		t.Fatal("由另一中间 CA 签发的客户端证书不得使用 intermediate-a 的 CRL")
+	}
+	if err := verifyClientCRL(parseTestCRL(t, intermediateB.crl(t, nil)), chainFromB); err != nil {
+		t.Fatalf("客户端证书应使用其直接签发中间 CA 的 CRL: %v", err)
+	}
+}
+
+func TestClientCRLReloadRequiresServerRestart(t *testing.T) {
+	dir := t.TempDir()
+	ca := makeTestCA(t, "reload-ca")
+	serverCert, serverKey, _ := ca.issue(t, "localhost", 601, time.Now().Add(-time.Hour), time.Now().Add(time.Hour), true)
+	_, _, clientCert := ca.issue(t, "agent-a", 602, time.Now().Add(-time.Hour), time.Now().Add(time.Hour), false)
+	certPath := writeTestPEM(t, dir, "server.pem", serverCert)
+	keyPath := writeTestPEM(t, dir, "server-key.pem", serverKey)
+	caPath := writeTestPEM(t, dir, "client-ca.pem", ca.pem)
+	crlPath := writeTestPEM(t, dir, "client.crl", ca.crl(t, nil))
+	chains := [][]*x509.Certificate{{clientCert, ca.cert}}
+
+	oldConfig, err := buildServerTLSConfigWithCRL(certPath, keyPath, caPath, crlPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := oldConfig.VerifyPeerCertificate(nil, chains); err != nil {
+		t.Fatalf("启动时有效 CRL 应允许证书: %v", err)
+	}
+	if err := os.WriteFile(crlPath, ca.crl(t, []*big.Int{clientCert.SerialNumber}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := oldConfig.VerifyPeerCertificate(nil, chains); err != nil {
+		t.Fatalf("运行中的配置应继续使用启动时载入的 CRL 快照: %v", err)
+	}
+	newConfig, err := buildServerTLSConfigWithCRL(certPath, keyPath, caPath, crlPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := newConfig.VerifyPeerCertificate(nil, chains); err == nil {
+		t.Fatal("重启重载新 CRL 后已吊销证书必须拒绝")
 	}
 }
 

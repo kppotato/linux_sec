@@ -26,7 +26,10 @@ type Store struct {
 
 // NewStore 打开/初始化数据目录。
 func NewStore(dir string, maxKeepPerAgent int, onlineWindow time.Duration) (*Store, error) {
-	if err := os.MkdirAll(filepath.Join(dir, "reports"), 0o755); err != nil {
+	if err := ensurePrivateDirectory(dir, 0o700); err != nil {
+		return nil, fmt.Errorf("服务端数据目录不安全: %w", err)
+	}
+	if err := ensurePrivateDirectory(filepath.Join(dir, "reports"), 0o755); err != nil {
 		return nil, err
 	}
 	if maxKeepPerAgent <= 0 {

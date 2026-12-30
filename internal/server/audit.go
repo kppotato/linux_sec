@@ -16,11 +16,14 @@ import (
 )
 
 const (
-	auditGenesisHash = "genesis"
-	auditPhaseIntent = "intent"
-	auditPhaseDone   = "complete"
-	auditPhaseRecov  = "recovered"
+	auditGenesisHash   = "genesis"
+	auditPhaseIntent   = "intent"
+	auditPhaseDone     = "complete"
+	auditPhaseRecov    = "recovered" // 旧版本终态标记；不再用于清除 pending intent。
+	auditPhaseResolved = "resolved"
 )
+
+var ErrAuditReconcileUnresolved = errors.New("审计 intent 恢复结果无法确认")
 
 // AuditEvent 独立安全审计记录。该日志 append-only，不依赖 IntrusionNode 等
 // 可被普通 API 修改的数据，并通过递增序号与哈希链检测历史篡改。
@@ -118,8 +121,8 @@ func NewAuditLog(path string) (*AuditLog, error) {
 // NewAuditLogWithHooks 初始化审计日志并校验既有哈希链。
 // 损坏的审计文件绝不被当成空日志：始终返回明确错误，由调用方拒绝启动。
 func NewAuditLogWithHooks(path string, hooks persistHooks) (*AuditLog, error) {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return nil, fmt.Errorf("创建审计目录失败: %w", err)
+	if err := ensurePrivateDirectory(filepath.Dir(path), 0o700); err != nil {
+		return nil, fmt.Errorf("创建或校验审计目录失败: %w", err)
 	}
 	l := &AuditLog{path: path, lastHash: auditGenesisHash, hooks: hooks}
 	info, err := os.Lstat(path)
@@ -252,6 +255,9 @@ func (l *AuditLog) appendLocal(ev AuditEvent) (AuditEvent, RemoteAuditSink, erro
 }
 
 func appendAuditLine(path string, line []byte) error {
+	if err := verifyPrivateDirectoryPath(filepath.Dir(path), false); err != nil {
+		return fmt.Errorf("审计日志目录不安全: %w", err)
+	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return err
@@ -345,7 +351,12 @@ func (l *AuditLog) PendingIntents() ([]AuditEvent, error) {
 	}
 	done := map[string]bool{}
 	for _, ev := range evs {
-		if ev.OpID != "" && (ev.Phase == auditPhaseDone || ev.Phase == auditPhaseRecov) {
+		terminal := ev.Phase == auditPhaseDone
+		if ev.Phase == auditPhaseResolved && (ev.Result == "committed" || ev.Result == "not_applied") {
+			terminal = true
+		}
+		// 旧版本 recovered 可能将 mismatch/unknown 当成已恢复，故一律不视为终态。
+		if ev.OpID != "" && terminal {
 			done[ev.OpID] = true
 		}
 	}
@@ -358,35 +369,46 @@ func (l *AuditLog) PendingIntents() ([]AuditEvent, error) {
 	return pending, nil
 }
 
-// Reconcile 在启动时核对未完成的 intent 与业务当前状态，补写 recovered 审计记录。
-// check 返回 (afterState, status, err)，status 为 consistent / mismatch / unknown。
+// Reconcile 只对可证明的最终状态结清 intent：consistent 表示操作已提交，
+// not_applied 表示持久化状态可证明操作未执行。mismatch/unknown 保持 pending 并返回错误。
 func (l *AuditLog) Reconcile(check func(AuditEvent) (after, status string, err error)) (int, error) {
+	if check == nil {
+		return 0, fmt.Errorf("%w: 未提供业务状态检查器", ErrAuditReconcileUnresolved)
+	}
 	pending, err := l.PendingIntents()
 	if err != nil {
 		return 0, err
 	}
-	recovered := 0
+	resolved := 0
 	for _, intent := range pending {
-		after, status, err := check(intent)
-		if err != nil {
+		after, status, checkErr := check(intent)
+		if checkErr != nil {
 			status = "unknown"
-			after = ""
+		}
+		result := ""
+		switch status {
+		case "consistent":
+			result = "committed"
+		case "not_applied":
+			result = "not_applied"
+		default:
+			if checkErr != nil {
+				return resolved, fmt.Errorf("%w: op_id=%s action=%s status=%s: %v", ErrAuditReconcileUnresolved, intent.OpID, intent.Action, status, checkErr)
+			}
+			return resolved, fmt.Errorf("%w: op_id=%s action=%s status=%s", ErrAuditReconcileUnresolved, intent.OpID, intent.Action, status)
 		}
 		ev := intent
-		ev.Phase = auditPhaseRecov
+		ev.Phase = auditPhaseResolved
 		ev.After = after
-		ev.Result = status
-		ev.Detail = "启动恢复核对"
-		if err != nil {
-			ev.Detail = "启动恢复核对失败: " + err.Error()
-		}
+		ev.Result = result
+		ev.Detail = "启动恢复核对已确认操作结果"
 		ev.ID = ""
 		if _, err := l.Append(ev); err != nil {
-			return recovered, err
+			return resolved, err
 		}
-		recovered++
+		resolved++
 	}
-	return recovered, nil
+	return resolved, nil
 }
 
 // allEventsWithError 读取全部审计记录，用于关键操作完成与启动恢复核对，不能受 API 分页上限影响。

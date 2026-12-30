@@ -1,10 +1,14 @@
 package server
 
 import (
+	"bufio"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -283,22 +287,215 @@ func TestPrivateFileSecurityChecks(t *testing.T) {
 		if _, err := readPrivateFile(p); err == nil || !strings.Contains(err.Error(), "目录") {
 			t.Fatalf("不可信父目录应拒绝，实际 %v", err)
 		}
+
+		ancestor := filepath.Join(dir, "safe-ancestor")
+		if err := os.Mkdir(ancestor, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Chmod(ancestor, 0o700)
+		unsafeAncestor := filepath.Join(ancestor, "writable-parent")
+		if err := os.Mkdir(unsafeAncestor, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Chmod(unsafeAncestor, 0o777)
+		child := filepath.Join(unsafeAncestor, "private-child")
+		if err := os.Mkdir(child, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Chmod(child, 0o700)
+		ancestorFile := filepath.Join(child, "creds.txt")
+		if err := os.WriteFile(ancestorFile, []byte("secret"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := readPrivateFile(ancestorFile); err == nil {
+			t.Fatal("中间路径组件可被组/其他用户写时必须拒绝")
+		}
+
+		linkRoot := filepath.Join(dir, "ancestor-link")
+		if err := os.Symlink(ancestor, linkRoot); err == nil {
+			linkedFile := filepath.Join(linkRoot, "writable-parent", "private-child", "creds.txt")
+			if _, err := readPrivateFile(linkedFile); err == nil {
+				t.Fatal("中间路径组件是符号链接时必须拒绝")
+			}
+			if err := atomicWritePrivate(filepath.Join(linkRoot, "new.json"), []byte("{}")); err == nil {
+				t.Fatal("原子写入不得通过中间符号链接目录")
+			}
+		}
 	}
 }
 
-func TestCredentialReconcileChecksIntentSnapshot(t *testing.T) {
-	s, _ := newLifecycleStore(t, []string{"agent-a:existing-agent-token-0123456789"})
-	intent := AuditEvent{
-		Action: "credential.rotate", Target: "agent-a", Before: s.Fingerprint("agent-a"),
+func TestEnsurePrivateDataDirectoryRejectsUnsafeComponents(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX owner/write permission checks apply to Linux production")
 	}
-	if _, status := reconcileCredentialState(s, intent); status != "mismatch" {
-		t.Fatalf("未执行 rotate 时，旧 active 凭据不能冒充操作已完成: %s", status)
-	}
-	if _, err := s.Register("agent-a", "new-agent-token-0123456789", time.Now(), 5*time.Minute); err != nil {
+	base := t.TempDir()
+	unsafe := filepath.Join(base, "writable-data")
+	if err := os.Mkdir(unsafe, 0o777); err != nil {
 		t.Fatal(err)
 	}
-	if after, status := reconcileCredentialState(s, intent); status != "consistent" || after != "credential_active" {
-		t.Fatalf("提交 rotate 后应可恢复识别: after=%s status=%s", after, status)
+	_ = os.Chmod(unsafe, 0o777)
+	if err := ensurePrivateDirectory(unsafe, 0o700); err == nil {
+		t.Fatal("组/其他用户可写的数据目录必须拒绝")
+	}
+	link := filepath.Join(base, "data-link")
+	if err := os.Symlink(base, link); err == nil {
+		if err := ensurePrivateDirectory(filepath.Join(link, "nested"), 0o700); err == nil {
+			t.Fatal("通过中间符号链接创建数据目录必须拒绝")
+		}
+	}
+}
+
+func TestCredentialLockRejectsUnsafeLockFiles(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("生产环境使用 Unix flock；Windows 仅用于开发机兼容")
+	}
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "agent-credentials.json")
+	target := filepath.Join(dir, "attacker-controlled")
+	if err := os.WriteFile(target, []byte("lock target"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	lockPath := dbPath + ".lock"
+	if err := os.Symlink(target, lockPath); err == nil {
+		if _, err := lockCredentialDB(dbPath); err == nil {
+			t.Fatal("凭据锁不得跟随符号链接")
+		}
+		if err := os.Remove(lockPath); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Link(target, lockPath); err == nil {
+		if _, err := lockCredentialDB(dbPath); err == nil {
+			t.Fatal("凭据锁不得接受硬链接")
+		}
+		if err := os.Remove(lockPath); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// Helper subprocess used by TestCredentialDBLockSerializesProcesses.
+func TestCredentialDBLockHelperProcess(t *testing.T) {
+	if os.Getenv("SENTINEL_CREDENTIAL_LOCK_HELPER") != "1" {
+		return
+	}
+	fmt.Fprintln(os.Stdout, "ready")
+	unlock, err := lockCredentialDB(os.Getenv("SENTINEL_CREDENTIAL_DB_PATH"))
+	if err != nil {
+		fmt.Fprintln(os.Stdout, "error:", err)
+		t.FailNow()
+	}
+	defer unlock()
+	fmt.Fprintln(os.Stdout, "acquired")
+	_, _ = io.Copy(io.Discard, os.Stdin)
+}
+
+func TestCredentialDBLockSerializesProcesses(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("生产环境使用 Unix flock；Windows 仅验证开发机兼容")
+	}
+	dbPath := filepath.Join(t.TempDir(), "agent-credentials.json")
+	unlock, err := lockCredentialDB(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parentLocked := true
+	defer func() {
+		if parentLocked {
+			unlock()
+		}
+	}()
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestCredentialDBLockHelperProcess$")
+	cmd.Env = append(os.Environ(), "SENTINEL_CREDENTIAL_LOCK_HELPER=1", "SENTINEL_CREDENTIAL_DB_PATH="+dbPath)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	childDone := false
+	defer func() {
+		if childDone {
+			return
+		}
+		_ = stdin.Close()
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		_ = cmd.Wait()
+	}()
+
+	reader := bufio.NewReader(stdout)
+	ready, err := reader.ReadString('\n')
+	if err != nil || strings.TrimSpace(ready) != "ready" {
+		t.Fatalf("子进程未进入凭据锁测试: line=%q err=%v", ready, err)
+	}
+	acquiredCh := make(chan string, 1)
+	go func() {
+		line, _ := reader.ReadString('\n')
+		acquiredCh <- strings.TrimSpace(line)
+	}()
+	select {
+	case got := <-acquiredCh:
+		if strings.HasPrefix(got, "error:") {
+			t.Fatalf("子进程锁失败: %s", got)
+		}
+		if got == "acquired" {
+			t.Fatal("第二个进程必须等待第一个进程释放凭据锁")
+		}
+	case <-time.After(200 * time.Millisecond):
+	}
+	unlock()
+	parentLocked = false
+	select {
+	case got := <-acquiredCh:
+		if got != "acquired" {
+			t.Fatalf("释放后子进程应取得锁，实际 %q", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("父进程释放锁后子进程仍未取得锁")
+	}
+	_ = stdin.Close()
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("凭据锁辅助子进程退出失败: %v", err)
+	}
+	childDone = true
+}
+
+func TestCredentialReconcileChecksOperationMarkerAndStableFingerprint(t *testing.T) {
+	_, path := newLifecycleStore(t, []string{"agent-a:existing-agent-token-0123456789"})
+	reloaded, err := NewCredentialStore(path, nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	intent := AuditEvent{
+		OpID: "credential-operation-test", Action: "credential.rotate", Target: "agent-a", Before: reloaded.Fingerprint("agent-a"),
+	}
+	fingerprint := reloaded.Fingerprint("agent-a")
+	if _, res := reloaded.Authenticate("existing-agent-token-0123456789", "agent-a", time.Now().Add(2*time.Minute)); res != AuthOK {
+		t.Fatalf("LastSeen 更新前认证应成功: %s", res)
+	}
+	if reloaded.Fingerprint("agent-a") != fingerprint {
+		t.Fatal("LastSeen 统计变化不得污染凭据恢复指纹")
+	}
+	if _, status := reconcileCredentialState(reloaded, intent); status != "not_applied" {
+		t.Fatalf("Before 指纹未变可证明 rotate 尚未执行，实际 %s", status)
+	}
+	if _, err := reloaded.RegisterWithOperationID("agent-a", "new-agent-token-0123456789", time.Now(), 5*time.Minute, intent.OpID); err != nil {
+		t.Fatal(err)
+	}
+	reloadedAfter, err := NewCredentialStore(path, nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after, status := reconcileCredentialState(reloadedAfter, intent); status != "consistent" || after != "credential_active" {
+		t.Fatalf("同一事务持久化的 operation ID 应证明 rotate 已提交: after=%s status=%s", after, status)
 	}
 }
 
@@ -331,5 +528,72 @@ func TestConcurrentRegisterSameTokenOnlyOneSucceeds(t *testing.T) {
 	}
 	if _, res := s.Authenticate(token, "agent-race", time.Now()); res != AuthOK {
 		t.Fatalf("唯一成功注册的 Token 应可认证: %s", res)
+	}
+}
+
+func TestConcurrentCredentialInitializationDoesNotOverwriteSeed(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "agent-credentials.json")
+	seeds := [][]string{
+		{"agent-a:seed-agent-a-token-0123456789"},
+		{"agent-b:seed-agent-b-token-0123456789"},
+	}
+	const workers = 12
+	results := make(chan *CredentialStore, workers)
+	errs := make(chan error, workers)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(seed []string) {
+			defer wg.Done()
+			s, err := NewCredentialStore(path, seed, false)
+			if err != nil {
+				errs <- err
+				return
+			}
+			results <- s
+		}(seeds[i%len(seeds)])
+	}
+	wg.Wait()
+	close(results)
+	close(errs)
+	for err := range errs {
+		t.Fatalf("并发初始化失败: %v", err)
+	}
+	var winner string
+	for s := range results {
+		list := s.List()
+		if len(list) != 1 {
+			t.Fatalf("每个初始化实例都应读取同一个完整库，凭据数=%d", len(list))
+		}
+		if winner == "" {
+			winner = list[0].AgentID
+		} else if list[0].AgentID != winner {
+			t.Fatalf("并发 seed 导致实例读到不同状态: winner=%s got=%s", winner, list[0].AgentID)
+		}
+	}
+	final, err := NewCredentialStore(path, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !final.LoadedFromDisk() || len(final.List()) != 1 || final.List()[0].AgentID != winner {
+		t.Fatalf("并发初始化不得覆盖或混合权威数据: loaded=%v agents=%+v", final.LoadedFromDisk(), final.List())
+	}
+}
+
+func TestCredentialLockRejectsSymlink(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows 开发机重解析点行为单独由 CreateFile 实现覆盖")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "agent-credentials.json")
+	target := filepath.Join(dir, "other.lock")
+	if err := os.WriteFile(target, []byte("not a lock"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, path+".lock"); err != nil {
+		t.Skipf("当前环境不支持符号链接: %v", err)
+	}
+	if _, err := NewCredentialStore(path, []string{"agent-a:agent-safe-token-0123456789"}, false); err == nil {
+		t.Fatal("凭据锁符号链接必须拒绝")
 	}
 }

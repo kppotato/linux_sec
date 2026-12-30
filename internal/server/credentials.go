@@ -36,6 +36,8 @@ type AgentCredential struct {
 	// ExpiresAt 仅用于凭据轮换宽限期：旧 Token 在宽限期内仍可完成在途 WAL 重试，避免丢事件。
 	// 一旦过期，永远不允许通过 Enable 或 Register 清空并复活。
 	ExpiresAt time.Time `json:"expires_at,omitempty"`
+	// LastOperationID 与凭据状态在同一原子快照落盘，用于将审计 intent 与已提交事务精确关联。
+	LastOperationID string `json:"last_operation_id,omitempty"`
 }
 
 type credentialFile struct {
@@ -47,15 +49,15 @@ type credentialFile struct {
 // 所有状态变更采用事务式持久化：先写副本到临时文件并 fsync/rename/目录 fsync，
 // 全部成功后才提交内存；任何失败都不提交内存状态，且撤销失败必须返回明确错误。
 type CredentialStore struct {
-	mu            sync.RWMutex
-	path          string
-	byHash        map[string]*AgentCredential
-	byAgent       map[string][]*AgentCredential
-	pendingHashes map[string]bool // --token 兼容模式：首次上报时绑定对应 AgentID
-	autoBind      bool
-	dbExists      bool // 磁盘凭据库是否为权威已有数据源
-	tokenGuard    func(hash string) error
-	hooks         persistHooks
+	mu             sync.RWMutex
+	path           string
+	byHash         map[string]*AgentCredential
+	byAgent        map[string][]*AgentCredential
+	pendingHashes  map[string]bool // --token 兼容模式：首次上报时绑定对应 AgentID
+	autoBind       bool
+	loadedFromDisk bool // 本次启动是否加载了既有权威凭据库；缺失后由 seed 重建不能用于恢复证明
+	tokenGuard     func(hash string) error
+	hooks          persistHooks
 }
 
 // NewCredentialStore 加载凭据库；seedLines 仅在凭据库首次初始化时生效。
@@ -71,8 +73,8 @@ func NewCredentialStore(path string, seedLines []string, autoBind bool) (*Creden
 		hooks:         defaultPersistHooks(),
 	}
 	if path != "" {
-		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-			return nil, fmt.Errorf("创建凭据目录失败: %w", err)
+		if err := ensurePrivateDirectory(filepath.Dir(path), 0o700); err != nil {
+			return nil, fmt.Errorf("创建或校验凭据目录失败: %w", err)
 		}
 		unlock, err := lockCredentialDB(path)
 		if err != nil {
@@ -95,7 +97,7 @@ func NewCredentialStore(path string, seedLines []string, autoBind bool) (*Creden
 				}
 				s.putLocked(c)
 			}
-			s.dbExists = true
+			s.loadedFromDisk = true
 			// 关键：已有凭据库为权威数据源，完全忽略 seed，禁止复活撤销/禁用 Token。
 			return s, nil
 		} else if !errors.Is(err, os.ErrNotExist) {
@@ -365,6 +367,11 @@ func (s *CredentialStore) Authenticate(token, agentID string, now time.Time) (Pr
 // 已存在的 Token（无论启用/禁用/撤销/过期）一律拒绝，绝不复活；
 // 现有有效凭据进入 grace 宽限期，避免轮询重试中的 WAL 事件因轮换丢失。
 func (s *CredentialStore) Register(agentID, token string, now time.Time, grace time.Duration) (string, error) {
+	return s.RegisterWithOperationID(agentID, token, now, grace, "")
+}
+
+// RegisterWithOperationID 将审计操作 ID 与凭据变更在同一持久化事务中提交。
+func (s *CredentialStore) RegisterWithOperationID(agentID, token string, now time.Time, grace time.Duration, operationID string) (string, error) {
 	if agentID == "" {
 		return "", errors.New("缺少 agent_id")
 	}
@@ -399,11 +406,12 @@ func (s *CredentialStore) Register(agentID, token string, now time.Time, grace t
 		return "", fmt.Errorf("%w: %v", ErrTokenConflict, err)
 	}
 	c := AgentCredential{
-		AgentID:   agentID,
-		TokenHash: h,
-		Enabled:   true,
-		CreatedAt: now,
-		UpdatedAt: now,
+		AgentID:         agentID,
+		TokenHash:       h,
+		Enabled:         true,
+		CreatedAt:       now,
+		UpdatedAt:       now,
+		LastOperationID: operationID,
 	}
 	if err := s.mutateLocked("注册/轮换 Agent 凭据", func(f *credentialFile) error {
 		for _, x := range f.Agents {
@@ -413,6 +421,7 @@ func (s *CredentialStore) Register(agentID, token string, now time.Time, grace t
 			if x.AgentID == agentID && x.RevokedAt.IsZero() && x.ExpiresAt.IsZero() {
 				x.ExpiresAt = now.Add(grace)
 				x.UpdatedAt = now
+				x.LastOperationID = operationID
 			}
 		}
 		f.Agents = append(f.Agents, c)
@@ -425,6 +434,11 @@ func (s *CredentialStore) Register(agentID, token string, now time.Time, grace t
 
 // SetEnabled 禁用或启用单台 Agent。启用不清空 ExpiresAt，已过期或已撤销凭据一律拒绝复活。
 func (s *CredentialStore) SetEnabled(agentID string, enabled bool, now time.Time) error {
+	return s.SetEnabledWithOperationID(agentID, enabled, now, "")
+}
+
+// SetEnabledWithOperationID 将审计操作 ID 与启用状态在同一持久化事务中提交。
+func (s *CredentialStore) SetEnabledWithOperationID(agentID string, enabled bool, now time.Time, operationID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if len(s.byAgent[agentID]) == 0 {
@@ -448,6 +462,9 @@ func (s *CredentialStore) SetEnabled(agentID string, enabled bool, now time.Time
 				c.Enabled = false
 			}
 			c.UpdatedAt = now
+			if operationID != "" {
+				c.LastOperationID = operationID
+			}
 		}
 		if !found {
 			return fmt.Errorf("Agent %s 不存在", agentID)
@@ -458,6 +475,11 @@ func (s *CredentialStore) SetEnabled(agentID string, enabled bool, now time.Time
 
 // Revoke 撤销单台 Agent 的全部凭据，立即拒绝后续请求；持久化失败必须返回明确错误。
 func (s *CredentialStore) Revoke(agentID string, now time.Time) error {
+	return s.RevokeWithOperationID(agentID, now, "")
+}
+
+// RevokeWithOperationID 将审计操作 ID 与撤销状态在同一持久化事务中提交。
+func (s *CredentialStore) RevokeWithOperationID(agentID string, now time.Time, operationID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if len(s.byAgent[agentID]) == 0 {
@@ -473,6 +495,9 @@ func (s *CredentialStore) Revoke(agentID string, now time.Time) error {
 			f.Agents[i].Enabled = false
 			f.Agents[i].RevokedAt = now
 			f.Agents[i].UpdatedAt = now
+			if operationID != "" {
+				f.Agents[i].LastOperationID = operationID
+			}
 		}
 		if !found {
 			return fmt.Errorf("Agent %s 不存在", agentID)
@@ -490,12 +515,14 @@ func (s *CredentialStore) List() []AgentCredential {
 	defer s.mu.RUnlock()
 	out := make([]AgentCredential, 0, len(s.byHash))
 	for _, c := range s.byHash {
-		out = append(out, *c)
+		cp := *c
+		cp.LastOperationID = ""
+		out = append(out, cp)
 	}
 	return out
 }
 
-// Fingerprint 返回指定 Agent 当前凭据快照的 SHA-256，用于审计恢复核对；不输出 TokenHash 或明文 Token。
+// Fingerprint 返回指定 Agent 当前凭据快照的 SHA-256，用于审计恢复核对；忽略 LastSeen 统计字段，不输出 TokenHash 或明文 Token。
 func (s *CredentialStore) Fingerprint(agentID string) string {
 	if s == nil {
 		return ""
@@ -503,7 +530,9 @@ func (s *CredentialStore) Fingerprint(agentID string) string {
 	s.mu.RLock()
 	records := make([]AgentCredential, 0, len(s.byAgent[agentID]))
 	for _, c := range s.byAgent[agentID] {
-		records = append(records, *c)
+		cp := *c
+		cp.LastSeen = time.Time{} // 认证活动不是凭据变更，不得制造审计恢复指纹漂移。
+		records = append(records, cp)
 	}
 	s.mu.RUnlock()
 	sort.Slice(records, func(i, j int) bool { return records[i].TokenHash < records[j].TokenHash })
@@ -513,6 +542,31 @@ func (s *CredentialStore) Fingerprint(agentID string) string {
 	}
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:])
+}
+
+// OperationCommitted 仅当既有权威磁盘库中的目标 Agent 记录携带同一操作 ID 时返回 true。
+func (s *CredentialStore) OperationCommitted(agentID, operationID string) bool {
+	if s == nil || operationID == "" {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, c := range s.byAgent[agentID] {
+		if c.LastOperationID == operationID {
+			return true
+		}
+	}
+	return false
+}
+
+// LoadedFromDisk 指示启动时是否读到了权威数据库，而非在文件缺失时由 seed 重建。
+func (s *CredentialStore) LoadedFromDisk() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.loadedFromDisk
 }
 
 // Count 返回当前凭据数量。

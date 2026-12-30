@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
@@ -126,8 +127,8 @@ func buildServerTLSConfigWithCRL(certFile, keyFile, clientCAFile, clientCRLFile 
 			return nil, fmt.Errorf("解析 --client-crl 失败: %w", err)
 		}
 		now := time.Now()
-		if crl.NextUpdate.IsZero() || now.After(crl.NextUpdate) {
-			return nil, errors.New("--client-crl 已过期或缺少 NextUpdate")
+		if crl.ThisUpdate.IsZero() || crl.NextUpdate.IsZero() || now.After(crl.NextUpdate) {
+			return nil, errors.New("--client-crl 已过期或缺少 ThisUpdate/NextUpdate")
 		}
 		if now.Before(crl.ThisUpdate) {
 			return nil, errors.New("--client-crl 尚未生效")
@@ -140,30 +141,37 @@ func buildServerTLSConfigWithCRL(certFile, keyFile, clientCAFile, clientCRLFile 
 }
 
 func verifyClientCRL(crl *x509.RevocationList, chains [][]*x509.Certificate) error {
+	if crl == nil {
+		return errors.New("客户端 CRL 未加载")
+	}
 	now := time.Now()
-	if crl.NextUpdate.IsZero() || now.After(crl.NextUpdate) {
-		return errors.New("客户端 CRL 已过期或缺少 NextUpdate")
+	if crl.ThisUpdate.IsZero() || crl.NextUpdate.IsZero() || now.After(crl.NextUpdate) {
+		return errors.New("客户端 CRL 已过期或缺少 ThisUpdate/NextUpdate")
 	}
 	if now.Before(crl.ThisUpdate) {
 		return errors.New("客户端 CRL 尚未生效")
 	}
 	for _, chain := range chains {
-		if len(chain) == 0 {
+		if len(chain) < 2 {
 			continue
 		}
-		for i := 1; i < len(chain); i++ {
-			if err := crl.CheckSignatureFrom(chain[i]); err != nil {
-				continue
-			}
-			for _, revoked := range crl.RevokedCertificateEntries {
-				if revoked.SerialNumber.Cmp(chain[0].SerialNumber) == 0 {
-					return errors.New("客户端证书已吊销")
-				}
-			}
-			return nil
+		// 普通 CRL 必须由叶子证书的直接签发者签名。不能把更上层 CA 的 CRL
+		// 误当成中间 CA 的撤销列表，也不支持未配置的 delegated CRL signer。
+		issuer := chain[1]
+		if !bytes.Equal(crl.RawIssuer, issuer.RawSubject) {
+			continue
 		}
+		if err := crl.CheckSignatureFrom(issuer); err != nil {
+			continue
+		}
+		for _, revoked := range crl.RevokedCertificateEntries {
+			if revoked.SerialNumber.Cmp(chain[0].SerialNumber) == 0 {
+				return errors.New("客户端证书已吊销")
+			}
+		}
+		return nil
 	}
-	return errors.New("客户端 CRL 签发者不可信")
+	return errors.New("客户端 CRL 签发者与客户端证书直接签发 CA 不匹配或签名无效")
 }
 
 // verifiedClientCert 返回 mTLS 已验证的客户端叶子证书。

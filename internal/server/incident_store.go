@@ -32,6 +32,7 @@ type incidentStore struct {
 	mu            sync.RWMutex
 	dir           string
 	nodes         map[string][]*model.IntrusionNode // agentID -> nodes
+	closeOps      map[string]map[string]string      // agentID -> incidentID -> 审计操作 ID
 	dirty         map[string]bool                   // 待刷盘的主机
 	writeSnapshot func(path string, data []byte) error
 	flushInterval time.Duration
@@ -46,12 +47,13 @@ func newIncidentStore(dir string) (*incidentStore, error) {
 
 // newIncidentStoreWithInterval interval<=0 表示关闭后台刷盘（每次 Apply 同步落盘，便于测试/调试）。
 func newIncidentStoreWithInterval(dir string, interval time.Duration) (*incidentStore, error) {
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := ensurePrivateDirectory(dir, 0o755); err != nil {
 		return nil, err
 	}
 	s := &incidentStore{
 		dir:           dir,
 		nodes:         map[string][]*model.IntrusionNode{},
+		closeOps:      map[string]map[string]string{},
 		dirty:         map[string]bool{},
 		writeSnapshot: atomicWritePrivate,
 		flushInterval: interval,
@@ -136,8 +138,9 @@ func (s *incidentStore) load() {
 			continue
 		}
 		var f struct {
-			AgentID string                 `json:"agent_id"`
-			Nodes   []*model.IntrusionNode `json:"nodes"`
+			AgentID  string                 `json:"agent_id"`
+			Nodes    []*model.IntrusionNode `json:"nodes"`
+			CloseOps map[string]string      `json:"close_ops,omitempty"`
 		}
 		if err := json.Unmarshal(data, &f); err != nil {
 			continue
@@ -157,6 +160,9 @@ func (s *incidentStore) load() {
 			}
 		}
 		s.nodes[agentID] = valid
+		if len(f.CloseOps) > 0 {
+			s.closeOps[agentID] = f.CloseOps
+		}
 	}
 }
 
@@ -165,11 +171,21 @@ func (s *incidentStore) flushLocked(agentID string) error {
 	if nodes == nil {
 		nodes = []*model.IntrusionNode{}
 	}
-	data, err := json.MarshalIndent(map[string]any{"agent_id": agentID, "nodes": nodes}, "", "  ")
+	ops := make(map[string]string)
+	for _, n := range nodes {
+		if opID := s.closeOps[agentID][n.IncidentID]; opID != "" {
+			ops[n.IncidentID] = opID
+		}
+	}
+	data, err := json.MarshalIndent(struct {
+		AgentID  string                 `json:"agent_id"`
+		Nodes    []*model.IntrusionNode `json:"nodes"`
+		CloseOps map[string]string      `json:"close_ops,omitempty"`
+	}{AgentID: agentID, Nodes: nodes, CloseOps: ops}, "", "  ")
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(s.dir, 0o755); err != nil {
+	if err := ensurePrivateDirectory(s.dir, 0o755); err != nil {
 		return err
 	}
 	write := s.writeSnapshot
@@ -494,10 +510,14 @@ func (s *incidentStore) Get(agentID, id string) (model.IntrusionNode, bool) {
 	return model.IntrusionNode{}, false
 }
 
-// Close 人工关闭入侵节点。关闭状态必须以 0600 原子写、文件 fsync、rename 与目录 fsync 持久化成功后才提交；失败时回滚内存并返回错误。
-func (s *incidentStore) Close(agentID, id, by, reason string, now time.Time) (model.IntrusionNode, bool, error) {
+// Close 人工关闭入侵节点。状态与审计操作 ID 在同一原子快照内持久化；失败时回滚内存并返回错误。
+func (s *incidentStore) Close(agentID, id, by, reason string, now time.Time, operationIDs ...string) (model.IntrusionNode, bool, error) {
 	if now.IsZero() {
 		now = time.Now()
+	}
+	operationID := ""
+	if len(operationIDs) > 0 {
+		operationID = operationIDs[0]
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -512,25 +532,42 @@ func (s *incidentStore) Close(agentID, id, by, reason string, now time.Time) (mo
 			if n.IncidentID != id {
 				continue
 			}
-			if n.State == model.StateClosed {
+			before := *n
+			oldOpID := s.closeOps[aid][id]
+			wasDirty := s.dirty[aid]
+			changed := false
+			if n.State != model.StateClosed {
+				n.State = model.StateClosed
+				n.ClosedBy = by
+				n.ClosedAt = now
+				n.StateReason = reason
+				n.StateHistory = append(n.StateHistory, model.StateChange{State: model.StateClosed, Reason: reason, At: now})
+				changed = true
+			}
+			if operationID != "" && oldOpID != operationID {
+				if s.closeOps[aid] == nil {
+					s.closeOps[aid] = map[string]string{}
+				}
+				s.closeOps[aid][id] = operationID
+				changed = true
+			}
+			if !changed {
 				return *n, true, nil
 			}
-			before := *n
-			wasDirty := s.dirty[aid]
-			n.State = model.StateClosed
-			n.ClosedBy = by
-			n.ClosedAt = now
-			n.StateReason = reason
-			n.StateHistory = append(n.StateHistory, model.StateChange{State: model.StateClosed, Reason: reason, At: now})
 			if err := s.flushLocked(aid); err != nil {
 				*n = before
+				if oldOpID == "" {
+					delete(s.closeOps[aid], id)
+				} else {
+					s.closeOps[aid][id] = oldOpID
+				}
 				if wasDirty {
 					s.dirty[aid] = true
 				} else {
 					delete(s.dirty, aid)
 				}
 				if errors.Is(err, errDirSync) {
-					// rename 已生效但目录 fsync 失败：尽力把磁盘恢复为原状态。
+					// rename 已生效但目录 fsync 失败：尽力把磁盘恢复为原状态和原操作标记。
 					if rollbackErr := s.flushLocked(aid); rollbackErr != nil {
 						s.dirty[aid] = true
 						log.Printf("[server][SECURITY] 事件关闭持久化回滚失败，需恢复核对 agent=%s incident=%s: %v", aid, id, rollbackErr)
@@ -546,6 +583,12 @@ func (s *incidentStore) Close(agentID, id, by, reason string, now time.Time) (mo
 		}
 	}
 	return model.IntrusionNode{}, false, nil
+}
+
+func (s *incidentStore) CloseOperationID(agentID, incidentID string) string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.closeOps[agentID][incidentID]
 }
 
 // Stats 返回某主机活动/未知入侵节点数。

@@ -28,6 +28,16 @@ type persistHooks struct {
 	Append     func(path string, data []byte) error // 审计日志追加故障注入
 }
 
+func ensurePrivateDirectory(path string, mode os.FileMode) error {
+	if err := verifyPrivateDirectoryPath(path, true); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(path, mode); err != nil {
+		return err
+	}
+	return verifyPrivateDirectoryPath(path, false)
+}
+
 func defaultPersistHooks() persistHooks {
 	return persistHooks{
 		CreateTemp: os.CreateTemp,
@@ -49,6 +59,9 @@ func atomicWritePrivate(path string, data []byte) error {
 // rename、父目录 fsync。任一步失败都返回明确错误，父目录 fsync 失败标记为 errDirSync。
 func atomicWritePrivateWithHooks(path string, data []byte, h persistHooks) error {
 	dir := filepath.Dir(path)
+	if err := verifyPrivateDirectoryPath(dir, false); err != nil {
+		return fmt.Errorf("敏感文件父目录不安全: %w", err)
+	}
 	tmp, err := h.CreateTemp(dir, ".sentinel-private-*")
 	if err != nil {
 		return fmt.Errorf("创建临时文件失败: %w", err)

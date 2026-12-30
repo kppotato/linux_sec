@@ -20,7 +20,7 @@ func newAuditedTestServer(t *testing.T, audit *AuditLog, seed []string) (*httpte
 	dir := t.TempDir()
 	store, _ := NewStore(dir, 5, 10*time.Minute)
 	astore, _ := NewAnomalyStore(dir, 10*time.Minute)
-	creds, err := NewCredentialStore("", seed, false)
+	creds, err := NewCredentialStore(filepath.Join(dir, "agent-credentials.json"), seed, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -119,7 +119,7 @@ func TestAuditCompleteFailureAndReconcile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv, astore, _ := newAuditedTestServer(t, audit, []string{
+	srv, astore, creds := newAuditedTestServer(t, audit, []string{
 		"agent-a:agent-a-secret-token-0123456789",
 		"web-01:" + webAgentToken,
 	})
@@ -137,28 +137,31 @@ func TestAuditCompleteFailureAndReconcile(t *testing.T) {
 		t.Fatalf("业务已提交，事件应为 closed")
 	}
 
-	// 模拟重启：重新加载审计链并核对未完成的 intent。
+	// 模拟重启：从业务文件、权威凭据库与审计文件重新加载后进行恢复核对。
 	reloaded, err := NewAuditLog(path)
 	if err != nil {
 		t.Fatalf("重启后 intent 审计链应有效: %v", err)
+	}
+	reloadedStore, err := NewAnomalyStore(astore.dir, 10*time.Minute)
+	if err != nil {
+		t.Fatalf("重载入侵节点失败: %v", err)
+	}
+	defer reloadedStore.Close()
+	reloadedCreds, err := NewCredentialStore(creds.path, nil, false)
+	if err != nil {
+		t.Fatalf("重载权威凭据库失败: %v", err)
 	}
 	pending, err := reloaded.PendingIntents()
 	if err != nil || len(pending) != 1 || pending[0].IncidentID != "inc-crash" {
 		t.Fatalf("应识别出 1 条未完成 intent: %d %v", len(pending), err)
 	}
-	recovered, err := reloaded.Reconcile(func(op AuditEvent) (after, status string, err error) {
-		n, ok := astore.GetIncident(op.Target, op.IncidentID)
-		if !ok {
-			return "", "unknown", nil
-		}
-		return n.State, "consistent", nil
-	})
-	if err != nil || recovered != 1 {
-		t.Fatalf("恢复核对应补写 1 条记录: %d %v", recovered, err)
+	resolved, err := reconcileStartupAudit(reloaded, reloadedStore, reloadedCreds)
+	if err != nil || resolved != 1 {
+		t.Fatalf("重启后应依据持久化操作标记确认已提交关闭: %d %v", resolved, err)
 	}
 	pending, _ = reloaded.PendingIntents()
 	if len(pending) != 0 {
-		t.Fatalf("恢复后不应有未完成 intent: %d", len(pending))
+		t.Fatalf("已验证完成后不应有未完成 intent: %d", len(pending))
 	}
 	evs, err := reloaded.ListWithError(10, "", "")
 	if err != nil || len(evs) < 2 {
@@ -207,12 +210,18 @@ func TestCredentialAuditCompleteFailureReturnsCommittedTokenForRecovery(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	recovered, err := reloaded.Reconcile(func(op AuditEvent) (string, string, error) {
-		after, status := reconcileCredentialState(creds, op)
-		return after, status, nil
-	})
-	if err != nil || recovered != 1 {
-		t.Fatalf("重启恢复核对应识别已提交凭据: recovered=%d err=%v", recovered, err)
+	reloadedCreds, err := NewCredentialStore(creds.path, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reloadedStore, err := NewAnomalyStore(filepath.Dir(creds.path), 10*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reloadedStore.Close()
+	resolved, err := reconcileStartupAudit(reloaded, reloadedStore, reloadedCreds)
+	if err != nil || resolved != 1 {
+		t.Fatalf("重启恢复核对应识别已提交凭据: resolved=%d err=%v", resolved, err)
 	}
 }
 
@@ -327,5 +336,231 @@ func TestAuditNeverContainsPlaintextToken(t *testing.T) {
 	evs, err := audit.ListWithError(10, "", "")
 	if err != nil || len(evs) == 0 {
 		t.Fatalf("审计记录应可读取: %d %v", len(evs), err)
+	}
+}
+
+func newPendingIncidentClose(t *testing.T, dataDir string, currentState string) (*AuditLog, *AnomalyStore, string) {
+	t.Helper()
+	astore, err := NewAnomalyStore(dataDir, 10*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	report := model.IncidentReport{AgentID: "agent-pending", SentAt: time.Now(), Nodes: []model.IntrusionNode{
+		sampleIncident("incident-pending", currentState, time.Now()),
+	}}
+	if _, err := astore.ApplyIncidents(&report); err != nil {
+		t.Fatal(err)
+	}
+	audit, err := NewAuditLog(filepath.Join(dataDir, "security-audit.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	opID, err := audit.Begin(AuditEvent{
+		Actor: "root-admin", Role: RoleSuperAdmin, Action: "incident.close", Target: "agent-pending",
+		IncidentID: "incident-pending", Before: model.StateOpen, Timestamp: time.Now(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return audit, astore, opID
+}
+
+func TestReconcileNotAppliedIsTerminalButNotSuccessful(t *testing.T) {
+	dataDir := t.TempDir()
+	audit, astore, _ := newPendingIncidentClose(t, dataDir, model.StateOpen)
+	defer astore.Close()
+	resolved, err := reconcileStartupAudit(audit, astore, nil)
+	if err != nil || resolved != 1 {
+		t.Fatalf("Before 状态未变化时应记录已证明未执行: resolved=%d err=%v", resolved, err)
+	}
+	pending, err := audit.PendingIntents()
+	if err != nil || len(pending) != 0 {
+		t.Fatalf("明确 not_applied 后应结清待核实项: pending=%d err=%v", len(pending), err)
+	}
+	events, err := audit.ListWithError(10, "", "")
+	if err != nil || len(events) < 2 {
+		t.Fatalf("应保留 intent 与结果记录: events=%d err=%v", len(events), err)
+	}
+	foundNotApplied := false
+	for _, ev := range events {
+		if ev.OpID != "" && ev.Phase == auditPhaseResolved && ev.Result == "not_applied" {
+			foundNotApplied = true
+		}
+	}
+	if !foundNotApplied {
+		t.Fatal("未执行的操作不得记录为成功恢复")
+	}
+}
+
+func TestReconcileMismatchAndUnknownRemainPending(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		state string
+		want  string
+	}{
+		{name: "intermediate_business_state", state: model.StateOngoing, want: "mismatch"},
+		{name: "missing_business_data_file", state: model.StateOpen, want: "unknown"},
+		{name: "partially_written_business_data", state: model.StateOpen, want: "unknown"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dataDir := t.TempDir()
+			audit, initialStore, _ := newPendingIncidentClose(t, dataDir, tc.state)
+			initialStore.Close() // 模拟进程退出，确保业务快照已同步。
+			incidentPath := filepath.Join(dataDir, "incidents", safeName("agent-pending")+".json")
+			switch tc.name {
+			case "missing_business_data_file":
+				if err := os.Remove(incidentPath); err != nil {
+					t.Fatal(err)
+				}
+			case "partially_written_business_data":
+				if err := os.WriteFile(incidentPath, []byte(`{"agent_id":"agent-pending","nodes":[`), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			astore, err := NewAnomalyStore(dataDir, 10*time.Minute)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer astore.Close()
+			resolved, err := reconcileStartupAudit(audit, astore, nil)
+			if !errors.Is(err, ErrAuditReconcileUnresolved) {
+				t.Fatalf("%s 状态必须拒绝启动核对成功: resolved=%d err=%v", tc.want, resolved, err)
+			}
+			pending, pendingErr := audit.PendingIntents()
+			if pendingErr != nil || len(pending) != 1 {
+				t.Fatalf("未确定结果必须保持 pending: pending=%d err=%v", len(pending), pendingErr)
+			}
+		})
+	}
+}
+
+func TestLegacyRecoveredMismatchDoesNotClearPending(t *testing.T) {
+	audit, err := NewAuditLog(filepath.Join(t.TempDir(), "audit.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	opID, err := audit.Begin(AuditEvent{Action: "incident.close", Target: "agent-a", IncidentID: "inc-a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := audit.Append(AuditEvent{OpID: opID, Phase: auditPhaseRecov, Result: "mismatch"}); err != nil {
+		t.Fatal(err)
+	}
+	pending, err := audit.PendingIntents()
+	if err != nil || len(pending) != 1 {
+		t.Fatalf("旧版 mismatch recovered 不能清除 intent: pending=%d err=%v", len(pending), err)
+	}
+}
+
+func TestExecuteRejectsMismatchAndUnknownDuringStartupReconcile(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		state string
+		lose  bool
+	}{
+		{name: "mismatch", state: model.StateOngoing},
+		{name: "unknown", state: model.StateOpen, lose: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dataDir := t.TempDir()
+			_, astore, _ := newPendingIncidentClose(t, dataDir, tc.state)
+			astore.Close()
+			if tc.lose {
+				incidentPath := filepath.Join(dataDir, "incidents", safeName("agent-pending")+".json")
+				if err := os.Remove(incidentPath); err != nil {
+					t.Fatal(err)
+				}
+			}
+			code := Execute([]string{
+				"--mode", "development", "--listen", "127.0.0.1:0", "--allow-insecure-http", "--data", dataDir,
+				"--token", "agent-startup-token-0123456789", "--superadmin-token", "super-startup-token-0123456789",
+			})
+			if code != 1 {
+				t.Fatalf("Reconcile %s 时服务必须在监听前拒绝启动，退出码=%d", tc.name, code)
+			}
+		})
+	}
+}
+
+func TestCredentialReconcileStateMismatchRemainsPending(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "agent-credentials.json")
+	creds, err := NewCredentialStore(path, []string{"agent-a:seed-agent-token-0123456789"}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	audit, err := NewAuditLog(filepath.Join(dir, "security-audit.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := creds.Fingerprint("agent-a")
+	opID, err := audit.Begin(AuditEvent{Actor: "root-admin", Action: "credential.rotate", Target: "agent-a", Before: before})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 模拟另一个未关联该 intent 的状态写入：快照变化，但没有 operation ID 证明是本次操作。
+	if _, err := creds.Register("agent-a", "unrelated-agent-token-0123456789", time.Now(), 5*time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := NewCredentialStore(path, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after, status := reconcileCredentialState(reloaded, AuditEvent{
+		OpID: opID, Action: "credential.rotate", Target: "agent-a", Before: before,
+	}); status != "mismatch" || after != "" {
+		t.Fatalf("未关联 operation ID 的凭据状态变化必须为 mismatch: after=%q status=%s", after, status)
+	}
+	resolved, err := reconcileStartupAudit(audit, nil, reloaded)
+	if !errors.Is(err, ErrAuditReconcileUnresolved) || resolved != 0 {
+		t.Fatalf("凭据状态无法关联到 intent 时必须拒绝启动: resolved=%d err=%v", resolved, err)
+	}
+	pending, err := audit.PendingIntents()
+	if err != nil || len(pending) != 1 {
+		t.Fatalf("凭据状态 mismatch 必须保持 pending: pending=%d err=%v", len(pending), err)
+	}
+}
+
+func TestCredentialReconcileMissingOrMismatchedDBStaysPending(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "agent-credentials.json")
+	seed := []string{"agent-a:seed-agent-token-0123456789"}
+	creds, err := NewCredentialStore(path, seed, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	audit, err := NewAuditLog(filepath.Join(dir, "security-audit.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	opID, err := audit.Begin(AuditEvent{Actor: "root-admin", Action: "credential.rotate", Target: "agent-a", Before: creds.Fingerprint("agent-a")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := creds.RegisterWithOperationID("agent-a", "replacement-agent-token-0123456789", time.Now(), 5*time.Minute, opID); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	// 缺失后从 seed 重建的文件不是权威原快照，不能用于推断 intent 结果。
+	rebuilt, err := NewCredentialStore(path, seed, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rebuilt.LoadedFromDisk() {
+		t.Fatal("缺失数据库由 seed 重建，不得误标为从权威磁盘加载")
+	}
+	_, status := reconcileCredentialState(rebuilt, AuditEvent{OpID: opID, Action: "credential.rotate", Target: "agent-a", Before: creds.Fingerprint("agent-a")})
+	if status != "unknown" {
+		t.Fatalf("凭据库缺失/重建时应为 unknown，实际 %s", status)
+	}
+	resolved, err := reconcileStartupAudit(audit, nil, rebuilt)
+	if !errors.Is(err, ErrAuditReconcileUnresolved) || resolved != 0 {
+		t.Fatalf("凭据库与审计状态不一致必须拒绝启动: resolved=%d err=%v", resolved, err)
+	}
+	pending, err := audit.PendingIntents()
+	if err != nil || len(pending) != 1 {
+		t.Fatalf("未能核实的凭据 intent 必须保持 pending: %d %v", len(pending), err)
 	}
 }

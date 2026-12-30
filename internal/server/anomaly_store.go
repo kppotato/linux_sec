@@ -43,8 +43,11 @@ func NewAnomalyStore(dir string, onlineWindow time.Duration) (*AnomalyStore, err
 	if onlineWindow <= 0 {
 		onlineWindow = 15 * time.Minute
 	}
+	if err := ensurePrivateDirectory(dir, 0o700); err != nil {
+		return nil, fmt.Errorf("服务端数据目录不安全: %w", err)
+	}
 	for _, sub := range []string{"hosts", "anomalies", "incidents"} {
-		if err := os.MkdirAll(filepath.Join(dir, sub), 0o755); err != nil {
+		if err := ensurePrivateDirectory(filepath.Join(dir, sub), 0o755); err != nil {
 			return nil, err
 		}
 	}
@@ -256,12 +259,19 @@ func (s *AnomalyStore) GetIncident(agentID, id string) (model.IntrusionNode, boo
 	return s.inc.Get(agentID, id)
 }
 
+func (s *AnomalyStore) CloseOperationID(agentID, incidentID string) string {
+	if s == nil || s.inc == nil {
+		return ""
+	}
+	return s.inc.CloseOperationID(agentID, incidentID)
+}
+
 // CloseIncident 人工关闭入侵节点。持久化失败时返回错误，不报告成功。
-func (s *AnomalyStore) CloseIncident(agentID, id, by, reason string) (model.IntrusionNode, bool, error) {
+func (s *AnomalyStore) CloseIncident(agentID, id, by, reason string, operationIDs ...string) (model.IntrusionNode, bool, error) {
 	if s.inc == nil {
 		return model.IntrusionNode{}, false, errors.New("入侵节点存储不可用")
 	}
-	n, ok, err := s.inc.Close(agentID, id, by, reason, time.Now())
+	n, ok, err := s.inc.Close(agentID, id, by, reason, time.Now(), operationIDs...)
 	if err != nil || !ok {
 		return n, ok, err
 	}

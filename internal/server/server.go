@@ -68,7 +68,7 @@ func Execute(args []string) int {
 	fs.StringVar(&opt.TLSCert, "tls-cert", envOr("SENTINEL_TLS_CERT", ""), "启用 HTTPS 的服务端证书文件（PEM），需与 --tls-key 同时配置")
 	fs.StringVar(&opt.TLSKey, "tls-key", envOr("SENTINEL_TLS_KEY", ""), "启用 HTTPS 的服务端私钥文件（PEM）")
 	fs.StringVar(&opt.ClientCA, "client-ca", envOr("SENTINEL_CLIENT_CA", ""), "客户端 CA 文件（PEM）：开启 mTLS，要求并校验客户端证书")
-	fs.StringVar(&opt.ClientCRL, "client-crl", envOr("SENTINEL_CLIENT_CRL", ""), "客户端证书吊销列表（PEM，可选；需同时配置 --client-ca）")
+	fs.StringVar(&opt.ClientCRL, "client-crl", envOr("SENTINEL_CLIENT_CRL", ""), "客户端证书吊销列表（PEM；需同时配置 --client-ca；更新后重启服务生效）")
 	fs.StringVar(&opt.Mode, "mode", envOr("SENTINEL_MODE", "production"), "运行模式：production（强制 HTTPS+mTLS）或 development（仅本机开发测试）")
 	fs.BoolVar(&opt.AllowInsecureHTTP, "allow-insecure-http", false, "仅 development 模式且绑定 127.0.0.1/::1 时允许明文 HTTP")
 	fs.IntVar(&opt.MaxReports, "max-reports", 50, "每个 Agent 保留的历史报告数")
@@ -138,6 +138,10 @@ func Execute(args []string) int {
 		fmt.Fprintf(os.Stderr, "[server] %v\n", err)
 		return 2
 	}
+	if err := ensurePrivateDirectory(opt.DataDir, 0o700); err != nil {
+		fmt.Fprintf(os.Stderr, "[server] 服务端数据目录不安全: %v\n", err)
+		return 1
+	}
 
 	store, err := NewStore(opt.DataDir, opt.MaxReports, opt.OnlineWindow)
 	if err != nil {
@@ -172,32 +176,14 @@ func Execute(args []string) int {
 		fmt.Fprintf(os.Stderr, "[server] 初始化安全审计日志失败: %v\n", err)
 		return 1
 	}
-	// 启动恢复核对：对进程中断时仅写入 intent 的关键操作补写 recovered 记录，
-	// 确保业务状态与审计证据可恢复、可核对。
-	recovered, err := audit.Reconcile(func(op AuditEvent) (after, status string, err error) {
-		switch {
-		case op.Action == "incident.close":
-			n, ok := astore.GetIncident(op.Target, op.IncidentID)
-			if !ok {
-				return "", "unknown", nil
-			}
-			if n.State == model.StateClosed {
-				return n.State, "consistent", nil
-			}
-			return n.State, "mismatch", nil
-		case strings.HasPrefix(op.Action, "credential."):
-			after, status = reconcileCredentialState(am.agentCreds, op)
-			return after, status, nil
-		default:
-			return "", "unknown", nil
-		}
-	})
+	// 启动恢复核对只结清可证明已提交/未执行的操作；mismatch/unknown 保持 pending 并拒绝启动。
+	resolved, err := reconcileStartupAudit(audit, astore, creds)
 	if err != nil {
 		warnSecurity("审计恢复核对失败，拒绝启动以避免关键操作处于未核实状态: %v", err)
 		return 1
 	}
-	if recovered > 0 {
-		log.Printf("[server] 审计恢复核对完成: 补写 %d 条 recovered 记录", recovered)
+	if resolved > 0 {
+		log.Printf("[server] 审计恢复核对完成: 确认 %d 条关键操作结果", resolved)
 	}
 
 	srv := &http.Server{
@@ -405,7 +391,7 @@ func NewHandlerWithAuth(store *Store, astore *AnomalyStore, am *AuthManager, aud
 			return
 		}
 		// 操作人强制取已认证主体，忽略请求体中的 by 字段，防止伪造审计记录。
-		n, closed, closeErr := astore.CloseIncident(agentID, id, actor.Subject, body.Reason)
+		n, closed, closeErr := astore.CloseIncident(agentID, id, actor.Subject, body.Reason, opID)
 		if closeErr != nil {
 			warnSecurity("事件关闭持久化失败: agent=%s incident=%s err=%v", agentID, id, closeErr)
 			if errors.Is(closeErr, errIncidentPersistenceIndeterminate) {
@@ -565,25 +551,25 @@ func registerCredentialAction(w http.ResponseWriter, r *http.Request, am *AuthMa
 	var err error
 	switch action {
 	case "register", "rotate":
-		tok, err = am.agentCreds.Register(body.AgentID, strings.TrimSpace(body.Token), now, 5*time.Minute)
+		tok, err = am.agentCreds.RegisterWithOperationID(body.AgentID, strings.TrimSpace(body.Token), now, 5*time.Minute, opID)
 		result = action + "_success"
 		if err == nil {
 			after = "credential_active"
 		}
 	case "disable":
-		err = am.agentCreds.SetEnabled(body.AgentID, false, now)
+		err = am.agentCreds.SetEnabledWithOperationID(body.AgentID, false, now, opID)
 		result = "disable_success"
 		if err == nil {
 			after = "disabled"
 		}
 	case "enable":
-		err = am.agentCreds.SetEnabled(body.AgentID, true, now)
+		err = am.agentCreds.SetEnabledWithOperationID(body.AgentID, true, now, opID)
 		result = "enable_success"
 		if err == nil {
 			after = "enabled"
 		}
 	case "revoke":
-		err = am.agentCreds.Revoke(body.AgentID, now)
+		err = am.agentCreds.RevokeWithOperationID(body.AgentID, now, opID)
 		result = "revoke_success"
 		if err == nil {
 			after = "revoked"
@@ -798,15 +784,54 @@ func validateTransportOptions(opt *Options) (*tls.Config, bool, error) {
 	return cfg, true, nil
 }
 
+func reconcileStartupAudit(audit *AuditLog, astore *AnomalyStore, creds *CredentialStore) (int, error) {
+	return audit.Reconcile(func(op AuditEvent) (string, string, error) {
+		switch {
+		case op.Action == "incident.close":
+			if astore == nil {
+				return "", "unknown", errors.New("入侵节点存储不可用")
+			}
+			n, ok := astore.GetIncident(op.Target, op.IncidentID)
+			if !ok {
+				return "", "unknown", errors.New("审计 intent 对应的入侵节点不存在或业务文件不可读")
+			}
+			closeOpID := astore.CloseOperationID(op.Target, op.IncidentID)
+			if closeOpID == op.OpID && op.OpID != "" {
+				return n.State, "consistent", nil
+			}
+			if closeOpID != "" && closeOpID != op.OpID {
+				return n.State, "mismatch", fmt.Errorf("节点记录了不同的关闭操作 ID")
+			}
+			if op.Before != "" && n.State == op.Before {
+				return n.State, "not_applied", nil
+			}
+			if n.State == model.StateClosed {
+				return n.State, "unknown", errors.New("节点已关闭但缺少与该 intent 匹配的持久化操作标记")
+			}
+			return n.State, "mismatch", nil
+		case strings.HasPrefix(op.Action, "credential."):
+			after, status := reconcileCredentialState(creds, op)
+			if status == "unknown" {
+				return after, status, errors.New("凭据库未从既有权威文件加载或不可用")
+			}
+			return after, status, nil
+		default:
+			return "", "unknown", fmt.Errorf("未知关键操作类型 %q", op.Action)
+		}
+	})
+}
+
 func reconcileCredentialState(creds *CredentialStore, op AuditEvent) (string, string) {
-	if creds == nil {
+	if creds == nil || !creds.LoadedFromDisk() || op.OpID == "" {
 		return "", "unknown"
 	}
-	// intent 中只保存快照指纹（非 TokenHash），验证操作确实提交了状态变化；
-	// 单纯存在某个 active credential 不能证明本次 register/rotate 已执行。
-	if op.Before == "" || creds.Fingerprint(op.Target) == op.Before {
+	if !creds.OperationCommitted(op.Target, op.OpID) {
+		if op.Before != "" && creds.Fingerprint(op.Target) == op.Before {
+			return "unchanged", "not_applied"
+		}
 		return "", "mismatch"
 	}
+
 	var active, revoked, disabled int
 	for _, c := range creds.List() {
 		if c.AgentID != op.Target {
@@ -830,7 +855,11 @@ func reconcileCredentialState(creds *CredentialStore, op AuditEvent) (string, st
 		if disabled+revoked > 0 && active == 0 {
 			return "disabled", "consistent"
 		}
-	case "credential.enable", "credential.register", "credential.rotate":
+	case "credential.enable":
+		if active > 0 {
+			return "enabled", "consistent"
+		}
+	case "credential.register", "credential.rotate":
 		if active > 0 {
 			return "credential_active", "consistent"
 		}
