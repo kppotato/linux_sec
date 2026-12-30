@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"compress/gzip"
 	"encoding/json"
+	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -382,5 +385,167 @@ func TestReportPushGzip(t *testing.T) {
 	resp2.Body.Close()
 	if resp2.StatusCode != http.StatusBadRequest {
 		t.Fatalf("损坏 gzip 应返回 400，实际 %d", resp2.StatusCode)
+	}
+}
+
+func TestIncidentEndpointDurableAckRequiresBothSnapshots(t *testing.T) {
+	t.Run("durable success", func(t *testing.T) {
+		_, astore, srv := newTestServer(t, "secret-token")
+		report := model.IncidentReport{
+			AgentID: "web-01",
+			SentAt:  time.Now(),
+			Nodes:   []model.IntrusionNode{sampleIncident("inc-durable", model.StateOpen, time.Now())},
+		}
+		resp := postJSON(t, srv.URL+"/api/v1/agent/incident", "secret-token", report)
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("持久化成功应返回 200，实际 %d", resp.StatusCode)
+		}
+		var ack struct {
+			Status string `json:"ack"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&ack); err != nil {
+			t.Fatal(err)
+		}
+		if ack.Status != "durable" {
+			t.Fatalf("成功响应必须明确确认 durable，得到 %q", ack.Status)
+		}
+		for _, path := range []string{astore.inc.path("web-01"), astore.hostPath("web-01")} {
+			if _, err := os.Stat(path); err != nil {
+				t.Fatalf("返回 durable ACK 前两份快照都必须存在: %s: %v", path, err)
+			}
+		}
+	})
+
+	t.Run("incident snapshot failure", func(t *testing.T) {
+		_, astore, srv := newTestServer(t, "secret-token")
+		persistErr := errors.New("injected incident snapshot failure")
+		astore.inc.writeSnapshot = func(string, []byte) error { return persistErr }
+		report := model.IncidentReport{
+			AgentID: "web-01",
+			SentAt:  time.Now(),
+			Nodes:   []model.IntrusionNode{sampleIncident("inc-not-durable", model.StateOpen, time.Now())},
+		}
+		resp := postJSON(t, srv.URL+"/api/v1/agent/incident", "secret-token", report)
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusInternalServerError {
+			t.Fatalf("事件快照持久化失败不得返回成功，实际 %d", resp.StatusCode)
+		}
+		var failure struct {
+			Error string `json:"error"`
+			Ack   string `json:"ack"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&failure); err != nil {
+			t.Fatal(err)
+		}
+		if failure.Ack == "durable" || !strings.Contains(failure.Error, persistErr.Error()) {
+			t.Fatalf("事件快照写入失败不得发 durable ACK: %+v", failure)
+		}
+		astore.inc.writeSnapshot = atomicWritePrivate
+		if err := astore.Flush(); err != nil {
+			t.Fatalf("存储恢复后应能重试事件快照: %v", err)
+		}
+	})
+
+	t.Run("host snapshot failure", func(t *testing.T) {
+		_, astore, srv := newTestServer(t, "secret-token")
+		persistErr := errors.New("injected host snapshot failure")
+		astore.writeHostSnapshot = func(string, []byte) error { return persistErr }
+		report := model.IncidentReport{
+			AgentID: "web-01",
+			SentAt:  time.Now(),
+			Nodes:   []model.IntrusionNode{sampleIncident("inc-partial", model.StateOpen, time.Now())},
+		}
+		resp := postJSON(t, srv.URL+"/api/v1/agent/incident", "secret-token", report)
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusInternalServerError {
+			t.Fatalf("主机统计持久化失败不得返回成功，实际 %d", resp.StatusCode)
+		}
+		var failure struct {
+			Error string `json:"error"`
+			Ack   string `json:"ack"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&failure); err != nil {
+			t.Fatal(err)
+		}
+		if failure.Ack == "durable" || !strings.Contains(failure.Error, persistErr.Error()) || !strings.Contains(failure.Error, "部分提交") {
+			t.Fatalf("部分提交错误必须明确返回且不得发 durable ACK: %+v", failure)
+		}
+		if _, err := os.Stat(astore.inc.path("web-01")); err != nil {
+			t.Fatalf("事件快照应可先于主机统计独立提交: %v", err)
+		}
+		astore.mu.RLock()
+		dirty := astore.hostDirty["web-01"]
+		astore.mu.RUnlock()
+		if !dirty {
+			t.Fatal("主机统计快照失败必须保留 dirty 状态以便重试")
+		}
+		astore.writeHostSnapshot = atomicWrite
+		if err := astore.Flush(); err != nil {
+			t.Fatalf("修复存储后 Flush 应重试主机统计快照: %v", err)
+		}
+		if _, err := os.Stat(astore.hostPath("web-01")); err != nil {
+			t.Fatalf("Flush 重试成功后主机统计快照应存在: %v", err)
+		}
+	})
+}
+
+func TestShutdownHTTPServerWaitsForHandlersBeforeStorageClose(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	tracker := newHTTPConnTracker()
+	srv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			close(entered)
+			<-release
+			w.WriteHeader(http.StatusOK)
+		}),
+		ConnState: tracker.ConnState,
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	serveDone := make(chan struct{})
+	go func() {
+		defer close(serveDone)
+		_ = srv.Serve(listener)
+	}()
+	go func() {
+		resp, err := http.Get("http://" + listener.Addr().String())
+		if err == nil {
+			_ = resp.Body.Close()
+		}
+	}()
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("测试 handler 未启动")
+	}
+
+	shutdownDone := make(chan error, 1)
+	storageClosed := make(chan struct{})
+	var stderr bytes.Buffer
+	go func() {
+		err := shutdownHTTPServer(srv, serveDone, tracker, 20*time.Millisecond, &stderr)
+		close(storageClosed) // 模拟 Execute 在安全关闭 helper 返回后才 Flush/Close 存储。
+		shutdownDone <- err
+	}()
+	select {
+	case <-storageClosed:
+		t.Fatal("handler 仍运行时不得关闭存储")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case err := <-shutdownDone:
+		if err == nil {
+			t.Fatal("优雅关闭超时必须被报告，即使强制关闭已完成")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("handler 结束后关闭流程仍未完成")
+	}
+	if !strings.Contains(stderr.String(), "执行强制关闭") {
+		t.Fatalf("超时应记录强制关闭动作: %s", stderr.String())
 	}
 }

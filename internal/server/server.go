@@ -11,11 +11,13 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -50,6 +52,58 @@ type Options struct {
 	TLSKey            string // --tls-key：服务端私钥（PEM）
 	ClientCA          string // --client-ca：开启 mTLS 并校验客户端证书的 CA（PEM）
 	ClientCRL         string // --client-crl：可选客户端证书吊销列表（PEM）
+}
+
+type httpConnTracker struct {
+	mu    sync.Mutex
+	cond  *sync.Cond
+	conns map[net.Conn]struct{}
+}
+
+func newHTTPConnTracker() *httpConnTracker {
+	tracker := &httpConnTracker{conns: make(map[net.Conn]struct{})}
+	tracker.cond = sync.NewCond(&tracker.mu)
+	return tracker
+}
+
+func (t *httpConnTracker) ConnState(conn net.Conn, state http.ConnState) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	switch state {
+	case http.StateNew:
+		t.conns[conn] = struct{}{}
+	case http.StateClosed:
+		delete(t.conns, conn)
+		t.cond.Broadcast()
+	}
+}
+
+func (t *httpConnTracker) Wait() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for len(t.conns) > 0 {
+		t.cond.Wait()
+	}
+}
+
+// shutdownHTTPServer closes the listener, force-closes remaining connections on timeout,
+// and waits for every accepted connection to finish before storage may be closed.
+func shutdownHTTPServer(srv *http.Server, serveDone <-chan struct{}, tracker *httpConnTracker, timeout time.Duration, stderr io.Writer) error {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	shutdownErr := srv.Shutdown(ctx)
+	cancel()
+	if shutdownErr != nil {
+		fmt.Fprintf(stderr, "[server] HTTP 优雅关闭失败，执行强制关闭: %v\n", shutdownErr)
+		shutdownErr = fmt.Errorf("HTTP 优雅关闭失败: %w", shutdownErr)
+		if err := srv.Close(); err != nil {
+			shutdownErr = errors.Join(shutdownErr, fmt.Errorf("强制关闭 HTTP 服务失败: %w", err))
+		}
+	}
+	<-serveDone
+	if tracker != nil {
+		tracker.Wait()
+	}
+	return shutdownErr
 }
 
 func closeAnomalyStoreOnExit(astore *AnomalyStore, exitCode int, stderr io.Writer) int {
@@ -201,21 +255,25 @@ func Execute(args []string) (exitCode int) {
 		log.Printf("[server] 审计恢复核对完成: 确认 %d 条关键操作结果", resolved)
 	}
 
+	connTracker := newHTTPConnTracker()
 	srv := &http.Server{
 		Addr:              opt.Listen,
 		Handler:           NewHandlerWithAuth(store, astore, am, audit),
 		ReadHeaderTimeout: 10 * time.Second,
 		TLSConfig:         tlsCfg,
+		ConnState:         connTracker.ConnState,
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	errCh := make(chan error, 1)
+	serveDone := make(chan struct{})
 	scheme := "http"
 	if useTLS {
 		scheme = "https"
 	}
 	go func() {
+		defer close(serveDone)
 		if useTLS {
 			mode := "HTTPS"
 			if tlsCfg.ClientAuth == tls.RequireAndVerifyClientCert {
@@ -234,13 +292,21 @@ func Execute(args []string) (exitCode int) {
 	select {
 	case <-ctx.Done():
 		log.Println("[server] 收到退出信号，正在关闭...")
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = srv.Shutdown(shutdownCtx)
+		if err := shutdownHTTPServer(srv, serveDone, connTracker, 5*time.Second, os.Stderr); err != nil {
+			fmt.Fprintf(os.Stderr, "[server] HTTP 服务强制关闭后已等待所有请求结束: %v\n", err)
+			return 1
+		}
 		return 0
 	case err := <-errCh:
 		if err != nil && err != http.ErrServerClosed {
-			fmt.Fprintf(os.Stderr, "[server] 启动失败: %v\n", err)
+			fmt.Fprintf(os.Stderr, "[server] 监听服务异常退出: %v\n", err)
+			if shutdownErr := shutdownHTTPServer(srv, serveDone, connTracker, 5*time.Second, os.Stderr); shutdownErr != nil {
+				fmt.Fprintf(os.Stderr, "[server] HTTP 关闭异常: %v\n", shutdownErr)
+			}
+			return 1
+		}
+		if shutdownErr := shutdownHTTPServer(srv, serveDone, connTracker, 5*time.Second, os.Stderr); shutdownErr != nil {
+			fmt.Fprintf(os.Stderr, "[server] HTTP 关闭异常: %v\n", shutdownErr)
 			return 1
 		}
 		return 0
@@ -696,10 +762,10 @@ func handleIncident(astore *AnomalyStore, w http.ResponseWriter, r *http.Request
 	}
 	accepted, err := astore.ApplyIncidents(&rep)
 	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "agent_id": rep.AgentID, "accepted": accepted})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "ack": "durable", "agent_id": rep.AgentID, "accepted": accepted})
 }
 
 func handleReport(store *Store, w http.ResponseWriter, r *http.Request) {

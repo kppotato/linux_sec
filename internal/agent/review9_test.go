@@ -384,7 +384,7 @@ func TestQuarantine10000CorruptFilesBoundedRecovery(t *testing.T) {
 func TestConcurrentWritePressureWithBackgroundBudget(t *testing.T) {
 	withBackgroundMode(t, ModeNormal)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(`{"ok":true}`))
+		_, _ = w.Write([]byte(`{"ok":true,"ack":"durable"}`))
 	}))
 	defer srv.Close()
 	dir := t.TempDir()

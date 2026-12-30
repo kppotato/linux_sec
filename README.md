@@ -215,7 +215,7 @@ install -m 640 deploy/sentinel-audit.rules /etc/audit/rules.d/sentinel.rules && 
    - **高危独立预算**（`spool_high_max_bytes`，默认 32MB）：先检查高危独立预算，满时**直接拒绝且不先淘汰普通事件**；高危写入只淘汰可丢弃的普通事件，**绝不淘汰其他未确认高危事件**；累计 `spool_high_dropped_total`（显式告警，不声称绝对不丢）。
    - **损坏/无法解析不删除、不永久积压**：校验失败文件移入 `<spool>/quarantine/`（统一隔离流程）并累计 `spool_quarantined_total`；隔离失败（文件仍在原目录）时保留容量索引（按高危保护、不参与淘汰）；补发时 payload hash 通过但 JSON 解析失败/结构不兼容的文件同样隔离（记录原因）——**所有 spool 隔离入口（含解析失败）统一经过本轮隔离数量/哈希预算**，预算耗尽时保留文件待下轮，不再 `continue` 无限重试；服务端暂时不可用才保留重试。
    - **批量删除目录同步**：补发成功删除文件后统一 fsync spool 目录一次（不逐文件同步），失败累计 `spool_delete_sync_failed_total`；服务端需对事件 ID / IncidentID 幂等以兜底重启后重复上报。
-   - **责任交接清晰**：高危上报失败写入 spool 后**不 ACK WAL**；只有 `drainSpoolWithAck` 补发成功（服务端确认）才返回事件 ID 并 ACK 对应 WAL，避免“WAL 已删、spool 又淘汰”导致无副本。
+   - **责任交接清晰**：高危上报失败写入 spool 后**不 ACK WAL**；`/api/v1/agent/incident` 仅在事件快照与主机统计快照分别完成持久化后返回 `ack: "durable"`。Agent 必须解析并确认该值才删除 spool、返回事件 ID 并 ACK 对应 WAL；HTTP 2xx、`ack: "received"`、缺少 ACK、格式错误或服务端错误均保留 spool/WAL。旧服务端不提供 durable ACK 时会安全地持续重试，不会误删本地证据。
    - **增量容量索引**：首次访问校验一次目录，之后写入/删除增量维护容量，按 5 分钟或 1024 次操作定期校准；单次写入最多淘汰 32 个普通文件，避免积压恢复时集中删除造成 I/O 尖峰。
    - `<state-dir>/baseline/YYYY-MM-DD.json` 每天写一份完整巡检报告、仅留本地 7 天；`anomalies.json` 持久化异常状态机；入侵节点待确认 ID 持久化，仅上报成功或 spool 成功才 ACK。
 4. **异常优先上报与幂等**
@@ -257,7 +257,7 @@ install -m 640 deploy/sentinel-audit.rules /etc/audit/rules.d/sentinel.rules && 
 
 - `data/hosts/<agent>.json`：最新主机画像、评分、在线状态、活动异常数、被控制原因。
 - `data/anomalies/<agent>.json`：异常记录（每台 ≤200 条，优先淘汰已恢复/超 30 天）+ 最近 300 个 `event_id` 幂等记录。
-- `data/incidents/<agent>.json`：入侵节点时间线，单次上报 ≤100 节点、单节点证据序列化 ≤64KB（保证 UTF-8 完整，超限裁剪最旧证据）、后台 500ms 批量刷盘、人工关闭同步落盘；关闭后出现新 EventID 或 Count 增长时重新打开。
+- `data/incidents/<agent>.json`：入侵节点时间线，单次上报 ≤100 节点、单节点证据序列化 ≤64KB（保证 UTF-8 完整，超限裁剪最旧证据）；后台 500ms 刷盘用于兜底，Agent 入侵上报会强制同步写入事件快照和独立的主机统计快照后才返回 `ack: "durable"`。两份文件不是跨文件原子事务：第二份失败时返回 5xx、不发 durable ACK、保留 host dirty 供 Flush/Close 重试；Agent 幂等重试。人工关闭同步落盘；关闭后出现新 EventID 或 Count 增长时重新打开。
 - 可选旧报告存储：`data/agents.json`、`data/index.json`、`data/reports/<agent>/<reportID>.json`（仅 `--full-report` 时产生）。
 - 安全凭据与审计：`data/agent-credentials.json`（`0600`，仅存 TokenHash / Enabled / CreatedAt / UpdatedAt / LastSeen / RevokedAt / ExpiresAt / LastOperationID，不存 Token 明文）、`data/incidents/<agent>.json` 原子快照含事件关闭操作 ID、`data/security-audit.jsonl` + `data/security-audit.jsonl.state`（均 `0600`、哈希链、逐条 fsync，记录事件关闭与凭据管理操作；哈希链不等同于 root 不可篡改，远端存储需外接实现）。
 
@@ -267,7 +267,7 @@ install -m 640 deploy/sentinel-audit.rules /etc/audit/rules.d/sentinel.rules && 
 
 遇到该错误时，应先停止重试写入并备份整个 `data/`（包括业务快照及 `security-audit.jsonl`、`.state`），根据日志定位文件后从可信备份恢复或由运维人员核对修复，再重新启动。不要删除损坏文件、清空审计日志或用空 JSON 替换证据。当前校验可发现结构损坏、关键字段错误和 Agent 身份错配；它不是业务快照的数字签名机制，无法单独证明一个语法和结构都有效的 JSON 内容未被有意改写。单独保存的摘要若与快照、审计链处于同一可写信任域，也不能抵御有权同时改写这些文件的攻击者；有意义的密码学完整性需要独立密钥/外部信任锚（例如受限密钥服务或远端不可变审计），需先明确威胁模型与密钥生命周期后再实施。
 
-服务正常退出时，服务端会停止后台刷盘并执行最后一次同步。若入侵快照最终刷盘失败，会向标准错误输出明确告警，并以非零退出码结束；失败主机仍保留脏标记供进程内诊断，运维应检查错误路径与磁盘空间/权限，并在重启前确认快照已恢复持久化。不能把该错误视为正常关闭。
+服务正常退出时，先停止接受新请求并执行 HTTP 优雅关闭；若 `Shutdown` 超时，会记录错误、强制关闭连接并等待已接收连接对应的 handler 全部结束，之后才停止存储 worker 并执行最终 Flush/Close。优雅关闭超时或最终刷盘失败均会导致非零退出，避免 handler 仍写存储时提前关闭数据层。incident worker 停止仅执行一次，但每次 `Shutdown` / `Close` 都会重新尝试失败快照；host 与 incident 脏状态保留到写盘成功。运维应依据报错中的 Agent 与路径检查磁盘空间/权限，并在重启前确认快照已恢复持久化。
 
 ## 服务端 API
 
@@ -277,7 +277,7 @@ install -m 640 deploy/sentinel-audit.rules /etc/audit/rules.d/sentinel.rules && 
 |---|---|---|---|
 | POST | `/api/v1/agent/heartbeat` | Agent | 心跳（需 `Authorization: Bearer <token>`），Token 与 `agent_id` 必须一致 |
 | POST | `/api/v1/agent/anomaly` | Agent | 上报异常事件（`open` / `resolve`），按 `event_id` 幂等 |
-| POST | `/api/v1/agent/incident` | Agent | 上报入侵节点增量，按 `incident_id` 幂等、按 `event_id` 去重信号 |
+| POST | `/api/v1/agent/incident` | Agent | 上报入侵节点增量，按 `incident_id` 幂等、按 `event_id` 去重信号；只有事件及主机统计快照均持久化后才返回 `ack: "durable"` |
 | POST | `/api/v1/agent/report` | Agent | 旧接口：完整报告上报（`--full-report` 调试用） |
 | GET | `/api/v1/overview` | `admin`+ | 总览：在线/离线、疑似被控制、活动/已恢复异常、严重度分布、活动异常 Top |
 | GET | `/api/v1/agents`、`/api/v1/agents/{id}` | `admin`+ | 主机列表 / 主机画像与该主机异常 |

@@ -275,8 +275,9 @@ func TestClosedIncidentReopensWhenCountIncreasesWithoutNewEventID(t *testing.T) 
 	}
 }
 
-func TestShutdownFlushErrorIsReturnedAndReported(t *testing.T) {
-	inc, err := newIncidentStoreWithInterval(t.TempDir(), time.Hour)
+func TestShutdownRetriesFinalFlushAfterFailure(t *testing.T) {
+	dir := t.TempDir()
+	inc, err := newIncidentStoreWithInterval(dir, time.Hour)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -293,19 +294,27 @@ func TestShutdownFlushErrorIsReturnedAndReported(t *testing.T) {
 	if code := closeAnomalyStoreOnExit(astore, 0, &stderr); code != 1 {
 		t.Fatalf("最终刷盘失败时正常退出码必须改为非零: %d", code)
 	}
-	if !errors.Is(inc.shutdownErr, persistErr) {
-		t.Fatalf("Shutdown 必须返回最终刷盘错误: %v", inc.shutdownErr)
-	}
 	if !strings.Contains(stderr.String(), "最终刷盘失败") || !strings.Contains(stderr.String(), persistErr.Error()) {
 		t.Fatalf("服务退出必须报告刷盘失败: %s", stderr.String())
-	}
-	if err := inc.Shutdown(); !errors.Is(err, persistErr) {
-		t.Fatalf("重复 Shutdown 应再次返回缓存的最终刷盘错误: %v", err)
 	}
 	inc.mu.RLock()
 	stillDirty := inc.dirty["web-01"]
 	inc.mu.RUnlock()
 	if !stillDirty {
 		t.Fatal("最终刷盘失败的入侵数据必须保留脏状态供诊断/重试")
+	}
+
+	inc.writeSnapshot = atomicWritePrivate
+	if err := inc.Shutdown(); err != nil {
+		t.Fatalf("恢复存储后重复 Shutdown 应重新尝试并成功刷盘: %v", err)
+	}
+	if _, err := os.Stat(inc.path("web-01")); err != nil {
+		t.Fatalf("重试成功后快照应存在: %v", err)
+	}
+	inc.mu.RLock()
+	stillDirty = inc.dirty["web-01"]
+	inc.mu.RUnlock()
+	if stillDirty {
+		t.Fatal("重试成功后脏标记应清除")
 	}
 }

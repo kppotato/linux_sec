@@ -141,7 +141,7 @@ func TestDrainSpoolIncidents(t *testing.T) {
 		if r.URL.Path == "/api/v1/agent/incident" {
 			_ = json.NewDecoder(r.Body).Decode(&got)
 		}
-		_, _ = w.Write([]byte(`{"ok":true}`))
+		_, _ = w.Write([]byte(`{"ok":true,"ack":"durable"}`))
 	}))
 	defer srv.Close()
 
@@ -169,5 +169,57 @@ func TestDrainSpoolIncidents(t *testing.T) {
 	}
 	if entries, _ := os.ReadDir(spoolDir); len(entries) != 0 {
 		t.Fatalf("补发成功后暂存应删除，剩余 %d", len(entries))
+	}
+}
+
+func TestIncidentSpoolRequiresDurableAck(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		statusCode int
+		body       string
+		wantSent   int
+	}{
+		{name: "durable", statusCode: http.StatusOK, body: `{"ok":true,"ack":"durable"}`, wantSent: 1},
+		{name: "received only", statusCode: http.StatusOK, body: `{"ok":true,"ack":"received"}`},
+		{name: "missing ack", statusCode: http.StatusOK, body: `{"ok":true}`},
+		{name: "server error", statusCode: http.StatusInternalServerError, body: `{"error":"disk failure"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resetSpoolIndexes()
+			dir := t.TempDir()
+			spoolDir := filepath.Join(dir, "spool")
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.statusCode)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+			ir := &model.IncidentReport{
+				AgentID: "web-01",
+				SentAt:  time.Now(),
+				Nodes: []model.IntrusionNode{{
+					IncidentID: "inc-durable-ack", AgentID: "web-01", State: model.StateOpen, Severity: model.Critical,
+				}},
+			}
+			path, err := spoolIncidents(spoolDir, ir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			opt := Options{Server: srv.URL, Token: "t", Timeout: 5 * time.Second, SpoolDir: spoolDir}
+			sent, acked := drainSpoolWithAck(context.Background(), opt, 0)
+			if sent != tc.wantSent {
+				t.Fatalf("补发计数错误: got=%d want=%d", sent, tc.wantSent)
+			}
+			_, statErr := os.Stat(path)
+			if tc.wantSent == 1 {
+				if statErr == nil || !os.IsNotExist(statErr) {
+					t.Fatalf("durable ACK 后 spool 应被删除，stat err=%v", statErr)
+				}
+			} else if statErr != nil {
+				t.Fatalf("未收到 durable ACK 时必须保留 spool: %v", statErr)
+			}
+			if tc.wantSent == 0 && len(acked) != 0 {
+				t.Fatalf("未收到 durable ACK 不得 ACK WAL: %v", acked)
+			}
+		})
 	}
 }

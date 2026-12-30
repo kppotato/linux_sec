@@ -444,9 +444,14 @@ func buildHeartbeat(rep *model.AgentReport, activeAnomalies int) *model.Heartbea
 
 // postJSON 向服务端上报 JSON（>2KB 自动 gzip）。
 func postJSON(ctx context.Context, opt Options, path string, v any) error {
+	_, err := postJSONResponse(ctx, opt, path, v)
+	return err
+}
+
+func postJSONResponse(ctx context.Context, opt Options, path string, v any) ([]byte, error) {
 	body, err := json.Marshal(v)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	var payload io.Reader = bytes.NewReader(body)
 	compressed := false
@@ -463,7 +468,7 @@ func postJSON(ctx context.Context, opt Options, path string, v any) error {
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, url, payload)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if compressed {
@@ -472,7 +477,7 @@ func postJSON(ctx context.Context, opt Options, path string, v any) error {
 	req.Header.Set("User-Agent", "sentinel-agent/"+scan.Version)
 	tok, err := resolveToken(opt)
 	if err != nil {
-		return fmt.Errorf("读取 Agent 凭据失败: %w", err)
+		return nil, fmt.Errorf("读取 Agent 凭据失败: %w", err)
 	}
 	if tok != "" {
 		req.Header.Set("Authorization", "Bearer "+tok)
@@ -483,14 +488,17 @@ func postJSON(ctx context.Context, opt Options, path string, v any) error {
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer resp.Body.Close()
-	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-	if resp.StatusCode/100 != 2 {
-		return fmt.Errorf("服务端返回 HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBody)))
+	respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if readErr != nil {
+		return nil, fmt.Errorf("读取服务端响应失败: %w", readErr)
 	}
-	return nil
+	if resp.StatusCode/100 != 2 {
+		return nil, fmt.Errorf("服务端返回 HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBody)))
+	}
+	return respBody, nil
 }
 
 func pushHeartbeat(ctx context.Context, opt Options, hb *model.Heartbeat) error {
@@ -502,7 +510,20 @@ func pushAnomalies(ctx context.Context, opt Options, rep *model.AnomalyReport) e
 }
 
 func pushIncidents(ctx context.Context, opt Options, rep *model.IncidentReport) error {
-	return postJSON(ctx, opt, "/api/v1/agent/incident", rep)
+	respBody, err := postJSONResponse(ctx, opt, "/api/v1/agent/incident", rep)
+	if err != nil {
+		return err
+	}
+	var ack struct {
+		Status string `json:"ack"`
+	}
+	if err := json.Unmarshal(respBody, &ack); err != nil {
+		return fmt.Errorf("服务端未返回有效的事件持久化确认: %w", err)
+	}
+	if ack.Status != "durable" {
+		return fmt.Errorf("服务端未确认事件已持久化: ack=%q", ack.Status)
+	}
+	return nil
 }
 
 // spoolIncidents 入侵节点上报失败时暂存本地，下周期补发。

@@ -40,8 +40,7 @@ type incidentStore struct {
 	flushInterval time.Duration
 	stopCh        chan struct{}
 	doneCh        chan struct{}
-	closeOnce     sync.Once
-	shutdownErr   error
+	stopOnce      sync.Once
 }
 
 func newIncidentStore(dir string) (*incidentStore, error) {
@@ -99,16 +98,32 @@ func (s *incidentStore) Flush() error {
 	return s.flushDirtyLocked()
 }
 
-// Shutdown 停止后台刷盘并把剩余脏数据落盘，可重复调用；最终刷盘失败会返回错误。
+// FlushAgent 立即持久化指定主机的入侵节点快照，供持久化 ACK 路径使用。
+func (s *incidentStore) FlushAgent(agentID string) error {
+	if agentID == "" {
+		return os.ErrInvalid
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.dirty[agentID] {
+		return nil
+	}
+	if err := s.flushLocked(agentID); err != nil {
+		return fmt.Errorf("刷新入侵节点快照失败 Agent=%q path=%s: %w", agentID, s.path(agentID), err)
+	}
+	delete(s.dirty, agentID)
+	return nil
+}
+
+// Shutdown 停止后台刷盘，并在每次调用时重试剩余脏数据的最终刷盘。
 func (s *incidentStore) Shutdown() error {
-	s.closeOnce.Do(func() {
+	s.stopOnce.Do(func() {
 		if s.flushInterval > 0 {
 			close(s.stopCh)
 			<-s.doneCh
 		}
-		s.shutdownErr = s.Flush()
 	})
-	return s.shutdownErr
+	return s.Flush()
 }
 
 // flushDirtyLocked 写入所有标记为脏的主机；失败的主机保留脏标记，下个周期重试。
@@ -117,7 +132,7 @@ func (s *incidentStore) flushDirtyLocked() error {
 	for agentID := range s.dirty {
 		if err := s.flushLocked(agentID); err != nil {
 			if firstErr == nil {
-				firstErr = err
+				firstErr = fmt.Errorf("刷新入侵节点快照失败 Agent=%q path=%s: %w", agentID, s.path(agentID), err)
 			}
 			continue
 		}
@@ -324,10 +339,13 @@ func (s *incidentStore) Apply(rep *model.IncidentReport) (accepted int, err erro
 	}
 	list = pruneIncidents(list, now)
 	s.nodes[rep.AgentID] = list
-	if s.flushInterval <= 0 {
-		return accepted, s.flushLocked(rep.AgentID)
-	}
 	s.dirty[rep.AgentID] = true
+	if s.flushInterval <= 0 {
+		if err := s.flushLocked(rep.AgentID); err != nil {
+			return accepted, fmt.Errorf("刷新入侵节点快照失败 Agent=%q path=%s: %w", rep.AgentID, s.path(rep.AgentID), err)
+		}
+		delete(s.dirty, rep.AgentID)
+	}
 	return accepted, nil
 }
 
