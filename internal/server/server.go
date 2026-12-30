@@ -52,8 +52,21 @@ type Options struct {
 	ClientCRL         string // --client-crl：可选客户端证书吊销列表（PEM）
 }
 
-// Execute 解析参数并启动服务端。
-func Execute(args []string) int {
+func closeAnomalyStoreOnExit(astore *AnomalyStore, exitCode int, stderr io.Writer) int {
+	if astore == nil {
+		return exitCode
+	}
+	if err := astore.Close(); err != nil {
+		fmt.Fprintf(stderr, "[server] 退出时入侵记录最终刷盘失败（数据可能未持久化）: %v\n", err)
+		if exitCode == 0 {
+			return 1
+		}
+	}
+	return exitCode
+}
+
+// Execute 解析参数并启动服务端；退出时最终刷盘失败会返回非零状态。
+func Execute(args []string) (exitCode int) {
 	fs := flag.NewFlagSet("sentinel server", flag.ContinueOnError)
 	var opt Options
 	fs.StringVar(&opt.Listen, "listen", envOr("SENTINEL_LISTEN", ":8443"), "监听地址，如 :8443 或 127.0.0.1:8443")
@@ -153,7 +166,9 @@ func Execute(args []string) int {
 		fmt.Fprintf(os.Stderr, "[server] 初始化异常存储失败: %v\n", err)
 		return 1
 	}
-	defer astore.Close()
+	defer func() {
+		exitCode = closeAnomalyStoreOnExit(astore, exitCode, os.Stderr)
+	}()
 
 	// 权威凭据库统一落在受控 0700 数据目录；--agent-credentials 仅作首次初始化种子。
 	credPath := filepath.Join(opt.DataDir, "agent-credentials.json")

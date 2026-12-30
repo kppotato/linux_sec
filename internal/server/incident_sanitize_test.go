@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -238,5 +239,73 @@ func TestIncidentClosePersistenceFailureRollsBackMemory(t *testing.T) {
 	defer st2.Shutdown()
 	if n, ok := st2.Get("web-01", "inc-persist-fail"); !ok || n.State != model.StateOpen {
 		t.Fatalf("关闭持久化失败后磁盘状态必须保持原样: ok=%v state=%s", ok, n.State)
+	}
+}
+
+func TestClosedIncidentReopensWhenCountIncreasesWithoutNewEventID(t *testing.T) {
+	st, err := newIncidentStoreWithInterval(t.TempDir(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Shutdown()
+
+	now := time.Now().Truncate(time.Second)
+	initial := sampleIncident("inc-reopen-count", model.StateOngoing, now)
+	report := &model.IncidentReport{AgentID: "web-01", SentAt: now, Nodes: []model.IntrusionNode{initial}}
+	if _, err := st.Apply(report); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := st.Close("web-01", initial.IncidentID, "admin", "已处置", now.Add(time.Second)); err != nil || !ok {
+		t.Fatalf("关闭节点失败: ok=%v err=%v", ok, err)
+	}
+
+	updated := initial
+	updated.Count++
+	updated.State = model.StateOngoing
+	updated.LastSeen = now.Add(2 * time.Second)
+	if _, err := st.Apply(&model.IncidentReport{AgentID: "web-01", SentAt: updated.LastSeen, Nodes: []model.IntrusionNode{updated}}); err != nil {
+		t.Fatal(err)
+	}
+	got, ok := st.Get("web-01", initial.IncidentID)
+	if !ok || got.State != model.StateOngoing || got.Count != initial.Count+1 || got.ClosedBy != "" || !got.ClosedAt.IsZero() {
+		t.Fatalf("Count 增长即使没有新 EventID 也应重新打开并清除关闭信息: ok=%v state=%s count=%d closed_by=%q closed_at=%v", ok, got.State, got.Count, got.ClosedBy, got.ClosedAt)
+	}
+	if len(got.Signals) != len(initial.Signals) || got.Signals[0].EventID != initial.Signals[0].EventID {
+		t.Fatalf("测试上报必须复用原 EventID，不应依赖新信号: got=%+v", got.Signals)
+	}
+}
+
+func TestShutdownFlushErrorIsReturnedAndReported(t *testing.T) {
+	inc, err := newIncidentStoreWithInterval(t.TempDir(), time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	astore := &AnomalyStore{inc: inc}
+	now := time.Now().Truncate(time.Second)
+	report := &model.IncidentReport{AgentID: "web-01", SentAt: now, Nodes: []model.IntrusionNode{sampleIncident("inc-shutdown-fail", model.StateOpen, now)}}
+	if _, err := inc.Apply(report); err != nil {
+		t.Fatal(err)
+	}
+	persistErr := errors.New("injected shutdown flush failure")
+	inc.writeSnapshot = func(string, []byte) error { return persistErr }
+
+	var stderr bytes.Buffer
+	if code := closeAnomalyStoreOnExit(astore, 0, &stderr); code != 1 {
+		t.Fatalf("最终刷盘失败时正常退出码必须改为非零: %d", code)
+	}
+	if !errors.Is(inc.shutdownErr, persistErr) {
+		t.Fatalf("Shutdown 必须返回最终刷盘错误: %v", inc.shutdownErr)
+	}
+	if !strings.Contains(stderr.String(), "最终刷盘失败") || !strings.Contains(stderr.String(), persistErr.Error()) {
+		t.Fatalf("服务退出必须报告刷盘失败: %s", stderr.String())
+	}
+	if err := inc.Shutdown(); !errors.Is(err, persistErr) {
+		t.Fatalf("重复 Shutdown 应再次返回缓存的最终刷盘错误: %v", err)
+	}
+	inc.mu.RLock()
+	stillDirty := inc.dirty["web-01"]
+	inc.mu.RUnlock()
+	if !stillDirty {
+		t.Fatal("最终刷盘失败的入侵数据必须保留脏状态供诊断/重试")
 	}
 }

@@ -257,7 +257,7 @@ install -m 640 deploy/sentinel-audit.rules /etc/audit/rules.d/sentinel.rules && 
 
 - `data/hosts/<agent>.json`：最新主机画像、评分、在线状态、活动异常数、被控制原因。
 - `data/anomalies/<agent>.json`：异常记录（每台 ≤200 条，优先淘汰已恢复/超 30 天）+ 最近 300 个 `event_id` 幂等记录。
-- `data/incidents/<agent>.json`：入侵节点时间线，单次上报 ≤100 节点、单节点证据序列化 ≤64KB（保证 UTF-8 完整，超限裁剪最旧证据）、后台 500ms 批量刷盘、人工关闭同步落盘。
+- `data/incidents/<agent>.json`：入侵节点时间线，单次上报 ≤100 节点、单节点证据序列化 ≤64KB（保证 UTF-8 完整，超限裁剪最旧证据）、后台 500ms 批量刷盘、人工关闭同步落盘；关闭后出现新 EventID 或 Count 增长时重新打开。
 - 可选旧报告存储：`data/agents.json`、`data/index.json`、`data/reports/<agent>/<reportID>.json`（仅 `--full-report` 时产生）。
 - 安全凭据与审计：`data/agent-credentials.json`（`0600`，仅存 TokenHash / Enabled / CreatedAt / UpdatedAt / LastSeen / RevokedAt / ExpiresAt / LastOperationID，不存 Token 明文）、`data/incidents/<agent>.json` 原子快照含事件关闭操作 ID、`data/security-audit.jsonl` + `data/security-audit.jsonl.state`（均 `0600`、哈希链、逐条 fsync，记录事件关闭与凭据管理操作；哈希链不等同于 root 不可篡改，远端存储需外接实现）。
 
@@ -266,6 +266,8 @@ install -m 640 deploy/sentinel-audit.rules /etc/audit/rules.d/sentinel.rules && 
 服务启动会严格加载 `data/hosts/`、`data/anomalies/` 与 `data/incidents/` 中的 Agent 快照。文件读取失败、非普通文件、JSON 解析失败、必要数组结构缺失/类型错误、关键记录无效，或文件名 Agent 与文件内部 AgentID 不一致，都会报告具体文件路径和 Agent 标识并拒绝正常启动；不会把故障当作空数据，也不会以空 Store 接收后续上报并覆盖原文件。加载失败时原业务文件保留不动，其他 Agent 的文件也不会因启动失败而被批量重写。文件通过一次安全打开后，在同一文件句柄上完成类型检查与读取：Linux 使用 `O_NOFOLLOW`，Windows 拒绝重解析点，避免先检查路径、再打开读取期间被替换为链接的竞态。
 
 遇到该错误时，应先停止重试写入并备份整个 `data/`（包括业务快照及 `security-audit.jsonl`、`.state`），根据日志定位文件后从可信备份恢复或由运维人员核对修复，再重新启动。不要删除损坏文件、清空审计日志或用空 JSON 替换证据。当前校验可发现结构损坏、关键字段错误和 Agent 身份错配；它不是业务快照的数字签名机制，无法单独证明一个语法和结构都有效的 JSON 内容未被有意改写。单独保存的摘要若与快照、审计链处于同一可写信任域，也不能抵御有权同时改写这些文件的攻击者；有意义的密码学完整性需要独立密钥/外部信任锚（例如受限密钥服务或远端不可变审计），需先明确威胁模型与密钥生命周期后再实施。
+
+服务正常退出时，服务端会停止后台刷盘并执行最后一次同步。若入侵快照最终刷盘失败，会向标准错误输出明确告警，并以非零退出码结束；失败主机仍保留脏标记供进程内诊断，运维应检查错误路径与磁盘空间/权限，并在重启前确认快照已恢复持久化。不能把该错误视为正常关闭。
 
 ## 服务端 API
 

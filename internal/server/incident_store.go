@@ -28,8 +28,8 @@ const (
 
 // incidentStore 入侵节点存储：每主机一个文件 data/incidents/<agent>.json。
 // 按 IncidentID 幂等合并、按 EventID 去重信号；已人工关闭的节点不会被旧数据重新打开，
-// 只有出现新的行为信号（新 EventID/Count 增长）才会重新进入 ongoing。
-// 写入采用脏标记 + 后台定时批量刷盘；人工关闭（Close）同步落盘，退出时 Close() 兜底刷盘。
+// 只有出现新的行为信号（新 EventID 或 Count 增长）才会重新进入 ongoing。
+// 写入采用脏标记 + 后台定时批量刷盘；人工关闭（Close）同步落盘，退出时 Shutdown() 兜底刷盘并报告错误。
 type incidentStore struct {
 	mu            sync.RWMutex
 	dir           string
@@ -41,6 +41,7 @@ type incidentStore struct {
 	stopCh        chan struct{}
 	doneCh        chan struct{}
 	closeOnce     sync.Once
+	shutdownErr   error
 }
 
 func newIncidentStore(dir string) (*incidentStore, error) {
@@ -98,15 +99,16 @@ func (s *incidentStore) Flush() error {
 	return s.flushDirtyLocked()
 }
 
-// Shutdown 停止后台刷盘并把剩余脏数据落盘，可重复调用。
-func (s *incidentStore) Shutdown() {
+// Shutdown 停止后台刷盘并把剩余脏数据落盘，可重复调用；最终刷盘失败会返回错误。
+func (s *incidentStore) Shutdown() error {
 	s.closeOnce.Do(func() {
 		if s.flushInterval > 0 {
 			close(s.stopCh)
 			<-s.doneCh
 		}
-		_ = s.Flush()
+		s.shutdownErr = s.Flush()
 	})
+	return s.shutdownErr
 }
 
 // flushDirtyLocked 写入所有标记为脏的主机；失败的主机保留脏标记，下个周期重试。
@@ -370,7 +372,8 @@ func mergeIncident(cur, in *model.IntrusionNode, now time.Time) {
 	if in.LastSeen.After(cur.LastSeen) {
 		cur.LastSeen = in.LastSeen
 	}
-	if in.Count > cur.Count {
+	countIncreased := in.Count > cur.Count
+	if countIncreased {
 		cur.Count = in.Count
 	}
 	if in.EntryRule != "" && cur.EntryRule == "" {
@@ -399,7 +402,7 @@ func mergeIncident(cur, in *model.IntrusionNode, now time.Time) {
 	// 状态合并。
 	switch {
 	case oldClosed:
-		if newSignal || in.Count > cur.Count {
+		if newSignal || countIncreased {
 			// 已关闭后出现新的行为：重新打开。
 			cur.State = in.State
 			if cur.State == model.StateClosed || cur.State == "" {

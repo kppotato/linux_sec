@@ -34,7 +34,7 @@ func newAuditedTestServer(t *testing.T, audit *AuditLog, seed []string) (*httpte
 	}
 	srv := httptest.NewServer(NewHandlerWithAuth(store, astore, am, audit))
 	t.Cleanup(srv.Close)
-	t.Cleanup(astore.Close)
+	t.Cleanup(func() { _ = astore.Close() })
 	return srv, astore, creds
 }
 

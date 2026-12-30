@@ -63,7 +63,9 @@ func NewAnomalyStore(dir string, onlineWindow time.Duration) (*AnomalyStore, err
 		online: onlineWindow,
 	}
 	if err := s.load(); err != nil {
-		inc.Shutdown()
+		if shutdownErr := inc.Shutdown(); shutdownErr != nil {
+			err = errors.Join(err, fmt.Errorf("关闭入侵节点存储失败: %w", shutdownErr))
+		}
 		return nil, fmt.Errorf("加载服务端主机/异常数据失败: %w", err)
 	}
 	return s, nil
@@ -268,11 +270,12 @@ func (s *AnomalyStore) Flush() error {
 	return s.inc.Flush()
 }
 
-// Close 停止后台刷盘并落盘剩余数据；服务端退出与测试清理时调用。
-func (s *AnomalyStore) Close() {
-	if s.inc != nil {
-		s.inc.Shutdown()
+// Close 停止后台刷盘并落盘剩余数据；最终持久化失败会返回错误。
+func (s *AnomalyStore) Close() error {
+	if s.inc == nil {
+		return nil
 	}
+	return s.inc.Shutdown()
 }
 
 // ListIncidents 跨主机查询入侵节点。

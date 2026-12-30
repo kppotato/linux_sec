@@ -164,7 +164,7 @@ func startMTLSServer(t *testing.T, cfg *tls.Config, am *AuthManager, audit *Audi
 	dir := t.TempDir()
 	store, _ := NewStore(dir, 5, 10*time.Minute)
 	astore, _ := NewAnomalyStore(dir, 10*time.Minute)
-	t.Cleanup(astore.Close)
+	t.Cleanup(func() { _ = astore.Close() })
 	srv := httptest.NewUnstartedServer(NewHandlerWithAuth(store, astore, am, audit))
 	srv.TLS = cfg
 	srv.StartTLS()
