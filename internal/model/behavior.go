@@ -402,30 +402,37 @@ type AgentHealth struct {
 // 边界：本地哈希基线只能发现与首次启动基线不一致，无法抵抗可同时修改二进制与状态文件的本机 root；
 // 因此通过独立轻量健康通道上报服务端，由服务端保留接收时间与最后自检结果。
 type SelfHealth struct {
-	State                   string    `json:"state"` // healthy / degraded / integrity_changed / upload_blocked / unknown
-	Reason                  string    `json:"reason,omitempty"`
-	AgentInstanceID         string    `json:"agent_instance_id,omitempty"`
-	ProcessStartTime        uint64    `json:"process_start_time,omitempty"`
-	RestartCount            int       `json:"restart_count,omitempty"`
-	LastRestartAt           time.Time `json:"last_restart_at,omitempty"`
-	BinaryPath              string    `json:"binary_path,omitempty"`
-	BinarySHA256            string    `json:"binary_sha256,omitempty"`
-	BinaryBaselineSHA256    string    `json:"binary_baseline_sha256,omitempty"`
-	BinaryState             string    `json:"binary_state,omitempty"` // first_seen / unchanged / changed / unknown
-	ConfigPath              string    `json:"config_path,omitempty"`
-	ConfigSHA256            string    `json:"config_sha256,omitempty"`
-	ConfigBaselineSHA256    string    `json:"config_baseline_sha256,omitempty"`
-	ConfigState             string    `json:"config_state,omitempty"` // none / first_seen / unchanged / changed / unknown
-	ConfigVersion           int       `json:"config_version,omitempty"`
-	ConfigSignature         string    `json:"config_signature,omitempty"` // not_configured / valid
-	ConfigDigest            string    `json:"config_digest,omitempty"`
-	StateDirState           string    `json:"state_dir_state,omitempty"` // ok / world_writable / symlink / not_writable / unknown
-	UploadState             string    `json:"upload_state,omitempty"`    // ok / failing / blocked / unknown
-	ConsecutivePushFailures int       `json:"consecutive_push_failures,omitempty"`
-	LastPushSuccessAt       time.Time `json:"last_push_success_at,omitempty"`
-	LastPushError           string    `json:"last_push_error,omitempty"`
-	DegradedModules         []string  `json:"degraded_modules,omitempty"`
-	LastCheckAt             time.Time `json:"last_check_at,omitempty"`
+	State                    string    `json:"state"` // healthy / degraded / integrity_changed / upload_blocked / unknown
+	Reason                   string    `json:"reason,omitempty"`
+	AgentInstanceID          string    `json:"agent_instance_id,omitempty"`
+	ProcessStartTime         uint64    `json:"process_start_time,omitempty"`
+	RestartCount             int       `json:"restart_count,omitempty"`
+	LastRestartAt            time.Time `json:"last_restart_at,omitempty"`
+	BinaryPath               string    `json:"binary_path,omitempty"`
+	BinarySHA256             string    `json:"binary_sha256,omitempty"`
+	BinaryBaselineSHA256     string    `json:"binary_baseline_sha256,omitempty"`
+	BinaryState              string    `json:"binary_state,omitempty"` // first_seen / unchanged / changed / unknown
+	BinaryTrustVersion       string    `json:"binary_trust_version,omitempty"`
+	BinaryTrustState         string    `json:"binary_trust_state,omitempty"` // trusted / unverified / invalid / upgraded / rollback_blocked
+	BinarySignatureVerified  bool      `json:"binary_signature_verified,omitempty"`
+	BinaryPublisher          string    `json:"binary_publisher,omitempty"`
+	BinaryTrustSource        string    `json:"binary_trust_source,omitempty"`    // release_signature / external_digest / admin_approval / unverified
+	BinaryApprovalStatus     string    `json:"binary_approval_status,omitempty"` // approved / pending / unverified
+	BinaryTrustInitializedAt time.Time `json:"binary_trust_initialized_at,omitempty"`
+	ConfigPath               string    `json:"config_path,omitempty"`
+	ConfigSHA256             string    `json:"config_sha256,omitempty"`
+	ConfigBaselineSHA256     string    `json:"config_baseline_sha256,omitempty"`
+	ConfigState              string    `json:"config_state,omitempty"` // none / first_seen / unchanged / changed / unknown
+	ConfigVersion            int       `json:"config_version,omitempty"`
+	ConfigSignature          string    `json:"config_signature,omitempty"` // not_configured / valid
+	ConfigDigest             string    `json:"config_digest,omitempty"`
+	StateDirState            string    `json:"state_dir_state,omitempty"` // ok / world_writable / symlink / not_writable / unknown
+	UploadState              string    `json:"upload_state,omitempty"`    // ok / failing / blocked / unknown
+	ConsecutivePushFailures  int       `json:"consecutive_push_failures,omitempty"`
+	LastPushSuccessAt        time.Time `json:"last_push_success_at,omitempty"`
+	LastPushError            string    `json:"last_push_error,omitempty"`
+	DegradedModules          []string  `json:"degraded_modules,omitempty"`
+	LastCheckAt              time.Time `json:"last_check_at,omitempty"`
 }
 
 // AgentHealthBeacon 独立轻量健康通道载荷（POST /api/v1/agent/health）。
@@ -451,46 +458,65 @@ type ServiceRoleStatus struct {
 
 // SensitiveBaselineStatus 敏感文件完整性基线核验状态。
 type SensitiveBaselineStatus struct {
-	State         string    `json:"state"` // disabled / uninitialized / invalid / healthy / partial / mismatch
-	Reason        string    `json:"reason,omitempty"`
-	ApprovedBy    string    `json:"approved_by,omitempty"`
-	ApprovedAt    time.Time `json:"approved_at,omitempty"`
-	TrustAnchor   string    `json:"trust_anchor,omitempty"`
-	Files         int       `json:"files,omitempty"`
-	Checked       int       `json:"checked,omitempty"`
-	Mismatches    []string  `json:"mismatches,omitempty"`
-	Errors        []string  `json:"errors,omitempty"`
-	LastCheckAt   time.Time `json:"last_check_at,omitempty"`
-	LastSuccessAt time.Time `json:"last_success_at,omitempty"`
+	State           string    `json:"state"` // disabled / uninitialized / invalid / healthy / partial / mismatch
+	Reason          string    `json:"reason,omitempty"`
+	ApprovedBy      string    `json:"approved_by,omitempty"`
+	ApprovedAt      time.Time `json:"approved_at,omitempty"`
+	TrustAnchor     string    `json:"trust_anchor,omitempty"`
+	Files           int       `json:"files,omitempty"`
+	Checked         int       `json:"checked,omitempty"`
+	AttemptedFiles  int       `json:"attempted_files,omitempty"`
+	SuccessfulFiles int       `json:"successful_files,omitempty"`
+	FailedFiles     int       `json:"failed_files,omitempty"`
+	UnstableFiles   int       `json:"unstable_files,omitempty"`
+	SkippedFiles    int       `json:"skipped_files,omitempty"`
+	TotalBytes      int64     `json:"total_bytes,omitempty"`
+	ElapsedMS       int64     `json:"elapsed_ms,omitempty"`
+	Mismatches      []string  `json:"mismatches,omitempty"`
+	Errors          []string  `json:"errors,omitempty"`
+	LastCheckAt     time.Time `json:"last_check_at,omitempty"`
+	LastSuccessAt   time.Time `json:"last_success_at,omitempty"`
 }
 
 // AuditHealth Audit 数据源的真实性与端到端采集健康状态。
 // 不使用单一 ok 表达内核、规则、日志、读取与验证链路的全部状态。
 type AuditHealth struct {
-	State               string    `json:"state"` // healthy / partial / unavailable / overloaded / tampered / unknown / disabled
-	Reason              string    `json:"reason,omitempty"`
-	KernelEnabled       bool      `json:"kernel_enabled"`
-	AuditdRunning       bool      `json:"auditd_running"`
-	RuleSetVersion      string    `json:"rule_set_version,omitempty"`
-	Architecture        string    `json:"architecture,omitempty"`
-	ExpectedRules       int       `json:"expected_rules,omitempty"`
-	MatchedRules        int       `json:"matched_rules,omitempty"`
-	MissingRules        []string  `json:"missing_rules,omitempty"`
-	ConflictingRules    []string  `json:"conflicting_rules,omitempty"`
-	NeverRules          []string  `json:"never_rules,omitempty"`
-	Backlog             int64     `json:"backlog,omitempty"`
-	BacklogLimit        int64     `json:"backlog_limit,omitempty"`
-	LostTotal           int64     `json:"lost_total,omitempty"`
-	LostDelta           int64     `json:"lost_delta,omitempty"`
-	LogGapBytes         int64     `json:"log_gap_bytes,omitempty"`
-	LastCheckAt         time.Time `json:"last_check_at,omitempty"`
-	LastReadAt          time.Time `json:"last_read_at,omitempty"`
-	LastEventAt         time.Time `json:"last_event_at,omitempty"`
-	LastCursorAdvanceAt time.Time `json:"last_cursor_advance_at,omitempty"`
-	CursorOffset        int64     `json:"cursor_offset,omitempty"`
-	ProbeState          string    `json:"probe_state,omitempty"` // disabled / not_due / passed / failed / unknown
-	ProbeReason         string    `json:"probe_reason,omitempty"`
-	LastProbeAt         time.Time `json:"last_probe_at,omitempty"`
+	State                  string    `json:"state"` // healthy / partial / unavailable / overloaded / tampered / unknown / disabled
+	Reason                 string    `json:"reason,omitempty"`
+	KernelEnabled          bool      `json:"kernel_enabled"`
+	EnabledValid           bool      `json:"enabled_valid"`
+	AuditdRunning          bool      `json:"auditd_running"`
+	RuleSetVersion         string    `json:"rule_set_version,omitempty"` // 兼容字段，等同 RuleFileDigest
+	RuleFileDigest         string    `json:"rule_file_digest,omitempty"`
+	EffectiveRuleSetDigest string    `json:"effective_rule_set_digest,omitempty"`
+	RuleCheckTime          time.Time `json:"rule_check_time,omitempty"`
+	RuleCheckStatus        string    `json:"rule_check_status,omitempty"` // ok / partial / tampered / unknown
+	RuleReadError          string    `json:"rule_read_error,omitempty"`
+	RulesValid             bool      `json:"rules_valid"`
+	StatusReadAt           time.Time `json:"status_read_at,omitempty"`
+	StatusError            string    `json:"status_error,omitempty"`
+	Architecture           string    `json:"architecture,omitempty"`
+	ExpectedRules          int       `json:"expected_rules,omitempty"`
+	MatchedRules           int       `json:"matched_rules,omitempty"`
+	MissingRules           []string  `json:"missing_rules,omitempty"`
+	ConflictingRules       []string  `json:"conflicting_rules,omitempty"`
+	NeverRules             []string  `json:"never_rules,omitempty"`
+	Backlog                int64     `json:"backlog,omitempty"`
+	BacklogValid           bool      `json:"backlog_valid"`
+	BacklogLimit           int64     `json:"backlog_limit,omitempty"`
+	BacklogLimitValid      bool      `json:"backlog_limit_valid"`
+	LostTotal              int64     `json:"lost_total,omitempty"`
+	LostValid              bool      `json:"lost_valid"`
+	LostDelta              int64     `json:"lost_delta,omitempty"`
+	LogGapBytes            int64     `json:"log_gap_bytes,omitempty"`
+	LastCheckAt            time.Time `json:"last_check_at,omitempty"`
+	LastReadAt             time.Time `json:"last_read_at,omitempty"`
+	LastEventAt            time.Time `json:"last_event_at,omitempty"`
+	LastCursorAdvanceAt    time.Time `json:"last_cursor_advance_at,omitempty"`
+	CursorOffset           int64     `json:"cursor_offset,omitempty"`
+	ProbeState             string    `json:"probe_state,omitempty"` // disabled / not_due / passed / failed / unknown
+	ProbeReason            string    `json:"probe_reason,omitempty"`
+	LastProbeAt            time.Time `json:"last_probe_at,omitempty"`
 }
 
 // ClockStatus 事件时间可信度：分别表达墙上时间、单调时钟、主机时间同步状态、

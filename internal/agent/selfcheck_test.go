@@ -26,10 +26,17 @@ func TestSelfMonitorIntegrityRestartAndUploadBlocked(t *testing.T) {
 	}
 	now := time.Now()
 	m := newSelfMonitor(stateDir, "host-1", binPath, cfgPath, time.Second)
+	binHash, err := hashFileBounded(binPath, selfBinaryMaxBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.InitBinaryTrust(now, binaryTrustOptions{Version: "1.0.0", TrustedDigest: binHash}); err != nil {
+		t.Fatalf("安装摘要应建立可信基线: %v", err)
+	}
 	up := uploadSnapshot{State: "ok"}
 	st, evs := m.Observe(now, "inst-1", up, nil)
-	if len(evs) != 0 || st.State != "healthy" || st.BinaryState != "first_seen" || st.ConfigState != "first_seen" {
-		t.Fatalf("首次自检应建立基线并健康: %+v events=%+v", st, evs)
+	if len(evs) != 0 || st.State != "healthy" || st.BinaryState != "unchanged" || st.ConfigState != "first_seen" {
+		t.Fatalf("建立可信基线后首次自检应健康: %+v events=%+v", st, evs)
 	}
 	if st.BinaryBaselineSHA256 == "" || st.ConfigBaselineSHA256 == "" || st.StateDirState != "ok" {
 		t.Fatalf("应记录二进制/配置基线与状态目录状态: %+v", st)
@@ -88,6 +95,10 @@ func TestSelfMonitorIntegrityRestartAndUploadBlocked(t *testing.T) {
 		t.Fatalf("连续失败 3 次应判 blocked: %+v", snap)
 	}
 	m2 := newSelfMonitor(t.TempDir(), "host-2", binPath, "", time.Second)
+	binHash2, _ := hashFileBounded(binPath, selfBinaryMaxBytes)
+	if err := m2.InitBinaryTrust(now, binaryTrustOptions{Version: "1.0.0", TrustedDigest: binHash2}); err != nil {
+		t.Fatal(err)
+	}
 	st2, evs2 := m2.Observe(now, "inst-9", snap, nil)
 	if st2.State != "upload_blocked" || st2.UploadState != "blocked" {
 		t.Fatalf("上报阻断应体现在自身状态: %+v", st2)
@@ -102,6 +113,9 @@ func TestSelfMonitorIntegrityRestartAndUploadBlocked(t *testing.T) {
 
 	// 关键模块降级 → degraded。
 	m3 := newSelfMonitor(t.TempDir(), "host-3", binPath, "", time.Second)
+	if err := m3.InitBinaryTrust(now, binaryTrustOptions{Version: "1.0.0", TrustedDigest: binHash2}); err != nil {
+		t.Fatal(err)
+	}
 	st3, _ := m3.Observe(now, "inst-10", uploadSnapshot{State: "ok"}, []string{"audit:tampered"})
 	if st3.State != "degraded" || len(st3.DegradedModules) != 1 {
 		t.Fatalf("模块降级应体现在自身状态: %+v", st3)

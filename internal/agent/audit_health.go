@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -49,6 +51,10 @@ type auditHealthMonitor struct {
 	lastProbe         time.Time
 	lastCursor        int64
 	lastCursorAdvance time.Time
+	lastRuleDigest    string
+	lastRuleMatched   int
+	lastRuleExpected  int
+	lastRuleCheckOK   bool
 }
 
 func newAuditHealthMonitor(root *fsutil.Root, rulesFile string, interval, probeInterval time.Duration, probeEnabled bool) *auditHealthMonitor {
@@ -153,80 +159,135 @@ func (m *auditHealthMonitor) isLive() bool {
 
 func (m *auditHealthMonitor) refreshLocked(now time.Time, tailer *behavior.AuditTailer, ah *model.AuditHealth) {
 	ah.AuditdRunning = auditdRunning(m.root)
-	ah.RuleSetVersion = auditRulesVersion(m.root, m.rulesFile)
+	ah.RuleFileDigest = auditRulesVersion(m.root, m.rulesFile)
+	ah.RuleSetVersion = ah.RuleFileDigest
+
+	// 1) 内核状态：每个字段独立解析与标记有效性，缺失/读取失败不得用 0 代表正常。
+	ah.StatusReadAt = now
 	statusCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	statusOut, statusErr := m.command(statusCtx, "auditctl", "-s")
 	cancel()
-	enabled, backlog, limit, lost, statusOK := parseAuditctlStatus(statusOut)
-	if !statusOK {
-		// 无 auditctl 时退回 /proc 内核计数；enabled 无法确认，不能判 healthy。
-		pBacklog, pLimit, pLost := readAuditKernelStatsFn(m.root)
-		if backlog == 0 {
-			backlog = pBacklog
+	st := parseAuditctlStatusFields(statusOut)
+	if statusErr != nil {
+		ah.StatusError = shortErr(statusErr)
+		// 无 auditctl 时仅对缺失字段退回 /proc 内核计数；enabled 无法确认，不能判 healthy。
+		pBacklog, pLimit, pLost, bOK, lOK, lostOK := readAuditKernelStatsValidFn(m.root)
+		if !st.BacklogValid && bOK {
+			st.Backlog, st.BacklogValid = pBacklog, true
 		}
-		if limit == 0 {
-			limit = pLimit
+		if !st.BacklogLimitValid && lOK {
+			st.BacklogLimit, st.BacklogLimitValid = pLimit, true
 		}
-		if lost == 0 {
-			lost = pLost
+		if !st.LostValid && lostOK {
+			st.Lost, st.LostValid = pLost, true
 		}
-		if statusErr != nil {
-			appendAuditReason(&ah.Reason, "auditctl -s 不可用: "+shortErr(statusErr))
-		} else {
-			appendAuditReason(&ah.Reason, "无法确认内核 Audit enabled 状态")
-		}
+		appendAuditReason(&ah.Reason, "auditctl -s 不可用: "+shortErr(statusErr))
+	} else if len(st.ParseErrors) > 0 {
+		ah.StatusError = strings.Join(st.ParseErrors, "; ")
+		appendAuditReason(&ah.Reason, "auditctl -s 输出字段异常: "+ah.StatusError)
 	}
-	ah.KernelEnabled = enabled > 0
-	ah.Backlog = backlog
-	ah.BacklogLimit = limit
-	ah.LostTotal = lost
-	if m.hasLost && lost >= m.lastLost {
-		ah.LostDelta = lost - m.lastLost
+	ah.EnabledValid = st.EnabledValid
+	ah.KernelEnabled = st.EnabledValid && st.Enabled > 0
+	ah.Backlog, ah.BacklogValid = st.Backlog, st.BacklogValid
+	ah.BacklogLimit, ah.BacklogLimitValid = st.BacklogLimit, st.BacklogLimitValid
+	ah.LostTotal, ah.LostValid = st.Lost, st.LostValid
+	if ah.LostValid {
+		if m.hasLost && ah.LostTotal >= m.lastLost {
+			ah.LostDelta = ah.LostTotal - m.lastLost
+		}
+		m.hasLost = true
+		m.lastLost = ah.LostTotal
 	}
-	m.hasLost = true
-	m.lastLost = lost
 
+	// 2) 有效规则集：读取是否成功 → 能否解析 → 与受控清单比较，三步分离。
+	ah.RuleCheckTime = now
+	expected := expectedAuditRules(ah.Architecture)
+	ah.ExpectedRules = len(expected)
 	rulesCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	rulesOut, rulesErr := m.command(rulesCtx, "auditctl", "-l")
 	cancel()
-	rules := parseAuditctlRules(rulesOut)
-	expected := expectedAuditRules(ah.Architecture)
-	ah.ExpectedRules = len(expected)
-	matched, missing, conflicts, never := evaluateAuditRules(expected, rules)
-	ah.MatchedRules = matched
-	ah.MissingRules = missing
-	ah.ConflictingRules = conflicts
-	ah.NeverRules = never
 	if rulesErr != nil {
-		appendAuditReason(&ah.Reason, "auditctl -l 不可用: "+shortErr(rulesErr))
+		// 命令不存在/执行失败/权限不足：无法确认规则状态，必须是 unknown，不能推定被篡改或正常。
+		ah.RulesValid = false
+		ah.RuleCheckStatus = "unknown"
+		ah.RuleReadError = shortErr(rulesErr)
+		appendAuditReason(&ah.Reason, "无法读取有效规则集（auditctl -l）: "+ah.RuleReadError)
+	} else {
+		rules, parseErrs := parseAuditctlRulesStrict(rulesOut)
+		if len(parseErrs) > 0 {
+			ah.RulesValid = false
+			ah.RuleCheckStatus = "unknown"
+			ah.RuleReadError = "有效规则输出无法解析: " + parseErrs[0]
+			appendAuditReason(&ah.Reason, ah.RuleReadError)
+		} else {
+			ah.RulesValid = true
+			ah.EffectiveRuleSetDigest = effectiveRuleDigest(rules)
+			matched, missing, conflicts, never := evaluateAuditRules(expected, rules)
+			ah.MatchedRules = matched
+			ah.MissingRules = missing
+			ah.ConflictingRules = conflicts
+			ah.NeverRules = never
+			switch {
+			case len(conflicts) > 0:
+				ah.RuleCheckStatus = "tampered"
+			case m.lastRuleCheckOK && m.lastRuleMatched > matched && len(missing) > 0:
+				// 上次核验全部/更多规则存在，本次有效规则减少：可证明有效规则集发生变化。
+				ah.RuleCheckStatus = "tampered"
+			case len(missing) > 0 || len(never) > 0:
+				ah.RuleCheckStatus = "partial"
+			default:
+				ah.RuleCheckStatus = "ok"
+			}
+			m.lastRuleDigest = ah.EffectiveRuleSetDigest
+			m.lastRuleMatched = matched
+			m.lastRuleExpected = len(expected)
+			m.lastRuleCheckOK = true
+		}
 	}
 
 	switch {
+	case !ah.EnabledValid:
+		ah.State = "unknown"
+		appendAuditReason(&ah.Reason, "无法确认内核 Audit enabled 状态（字段缺失或读取失败）")
 	case !ah.KernelEnabled:
 		ah.State = "unavailable"
-		appendAuditReason(&ah.Reason, "内核 Audit 未启用或状态不可确认")
+		appendAuditReason(&ah.Reason, "内核 Audit 未启用")
 	case !ah.AuditdRunning:
 		ah.State = "unavailable"
 		appendAuditReason(&ah.Reason, "未检测到 auditd 进程")
-	case len(missing) > 0 || len(conflicts) > 0:
+	case !ah.RulesValid:
+		ah.State = "unknown"
+		appendAuditReason(&ah.Reason, "无法确认有效规则集（读取/解析失败，状态未知）")
+	case ah.RuleCheckStatus == "tampered":
 		ah.State = "tampered"
-		if len(missing) > 0 {
-			appendAuditReason(&ah.Reason, fmt.Sprintf("有效规则缺少 %d 条必需项（如 %s）", len(missing), missing[0]))
+		if len(ah.ConflictingRules) > 0 {
+			appendAuditReason(&ah.Reason, fmt.Sprintf("有效规则存在 %d 条过滤冲突项（如 %s）", len(ah.ConflictingRules), ah.ConflictingRules[0]))
 		}
-		if len(conflicts) > 0 {
-			appendAuditReason(&ah.Reason, fmt.Sprintf("有效规则存在 %d 条冲突项（如 %s）", len(conflicts), conflicts[0]))
+		if len(ah.MissingRules) > 0 {
+			appendAuditReason(&ah.Reason, fmt.Sprintf("有效规则较上次核验减少/缺少 %d 条必需项（如 %s）", len(ah.MissingRules), ah.MissingRules[0]))
 		}
-		if len(never) > 0 {
-			appendAuditReason(&ah.Reason, fmt.Sprintf("同时存在 %d 条 never 规则", len(never)))
+		if len(ah.NeverRules) > 0 {
+			appendAuditReason(&ah.Reason, fmt.Sprintf("同时存在 %d 条 never 规则", len(ah.NeverRules)))
 		}
-	case len(never) > 0:
-		// never 规则可能是系统合法配置，也可能过滤关键事件；无法证明时标记 partial 而非断言被篡改。
+	case ah.RuleCheckStatus == "partial":
 		ah.State = "partial"
-		appendAuditReason(&ah.Reason, fmt.Sprintf("存在 %d 条 never 规则，可能过滤关键事件（需人工确认）", len(never)))
+		if len(ah.MissingRules) > 0 {
+			appendAuditReason(&ah.Reason, fmt.Sprintf("有效规则缺少 %d 条必需项（如 %s）", len(ah.MissingRules), ah.MissingRules[0]))
+		}
+		if len(ah.NeverRules) > 0 {
+			// never 规则可能是系统合法配置，也可能过滤关键事件；无法证明时标记 partial 而非断言被篡改。
+			appendAuditReason(&ah.Reason, fmt.Sprintf("存在 %d 条 never 规则，可能过滤关键事件（需人工确认）", len(ah.NeverRules)))
+		}
+	case ah.RuleCheckStatus == "unknown":
+		ah.State = "unknown"
+	case !ah.BacklogValid || !ah.BacklogLimitValid || !ah.LostValid:
+		ah.State = "partial"
+		invalid := auditInvalidFields(ah)
+		appendAuditReason(&ah.Reason, "部分内核 Audit 状态字段不可读（不得用 0 代表正常）: "+strings.Join(invalid, ","))
 	case ah.LostDelta > 0:
 		ah.State = "overloaded"
 		appendAuditReason(&ah.Reason, "内核 audit_lost 增长")
-	case limit > 0 && backlog >= limit*8/10:
+	case ah.BacklogLimit > 0 && ah.Backlog >= ah.BacklogLimit*8/10:
 		ah.State = "overloaded"
 		appendAuditReason(&ah.Reason, "Audit backlog 达到上限 80%")
 	default:
@@ -427,26 +488,80 @@ func auditRulesVersion(root *fsutil.Root, path string) string {
 	return sum
 }
 
-func parseAuditctlStatus(data []byte) (enabled int, backlog, limit, lost int64, ok bool) {
+// auditKernelStatus 解析 auditctl -s 的逐字段结果：每个字段独立校验，
+// 缺失/格式异常时对应 Valid=false，绝不把 0 值当作"没有积压/没有丢失"。
+type auditKernelStatus struct {
+	Enabled           int
+	EnabledValid      bool
+	Backlog           int64
+	BacklogValid      bool
+	BacklogLimit      int64
+	BacklogLimitValid bool
+	Lost              int64
+	LostValid         bool
+	ParseErrors       []string
+}
+
+func parseAuditctlStatusFields(data []byte) auditKernelStatus {
+	var st auditKernelStatus
 	for _, line := range strings.Split(string(data), "\n") {
 		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
 		if len(fields) < 2 {
+			st.ParseErrors = append(st.ParseErrors, "字段缺少取值: "+strings.TrimSpace(line))
 			continue
 		}
 		switch fields[0] {
 		case "enabled":
 			if n, err := strconv.Atoi(fields[1]); err == nil {
-				enabled, ok = n, true
+				st.Enabled, st.EnabledValid = n, true
+			} else {
+				st.ParseErrors = append(st.ParseErrors, "enabled 取值非法: "+fields[1])
 			}
 		case "backlog":
-			backlog, _ = strconv.ParseInt(fields[1], 10, 64)
+			if n, err := strconv.ParseInt(fields[1], 10, 64); err == nil && n >= 0 {
+				st.Backlog, st.BacklogValid = n, true
+			} else {
+				st.ParseErrors = append(st.ParseErrors, "backlog 取值非法: "+fields[1])
+			}
 		case "backlog_limit":
-			limit, _ = strconv.ParseInt(fields[1], 10, 64)
+			if n, err := strconv.ParseInt(fields[1], 10, 64); err == nil && n >= 0 {
+				st.BacklogLimit, st.BacklogLimitValid = n, true
+			} else {
+				st.ParseErrors = append(st.ParseErrors, "backlog_limit 取值非法: "+fields[1])
+			}
 		case "lost":
-			lost, _ = strconv.ParseInt(fields[1], 10, 64)
+			if n, err := strconv.ParseInt(fields[1], 10, 64); err == nil && n >= 0 {
+				st.Lost, st.LostValid = n, true
+			} else {
+				st.ParseErrors = append(st.ParseErrors, "lost 取值非法: "+fields[1])
+			}
 		}
 	}
-	return
+	return st
+}
+
+// auditInvalidFields 列出不可读/缺失的内核状态字段，便于在健康原因中明确缺失范围。
+func auditInvalidFields(ah *model.AuditHealth) []string {
+	var out []string
+	if !ah.EnabledValid {
+		out = append(out, "enabled")
+	}
+	if !ah.BacklogValid {
+		out = append(out, "backlog")
+	}
+	if !ah.BacklogLimitValid {
+		out = append(out, "backlog_limit")
+	}
+	if !ah.LostValid {
+		out = append(out, "lost")
+	}
+	if !ah.RulesValid {
+		out = append(out, "rules")
+	}
+	return out
 }
 
 type auditRule struct {
@@ -469,71 +584,118 @@ type auditExpectation struct {
 	key       string
 }
 
+// parseAuditctlRules 兼容包装：忽略逐行解析错误，仅返回可解析规则（测试与旧调用使用）。
 func parseAuditctlRules(data []byte) []auditRule {
+	rules, _ := parseAuditctlRulesStrict(data)
+	return rules
+}
+
+// parseAuditctlRulesStrict 解析 auditctl -l 输出并返回无法解析的行。
+// 有无法解析行时调用方必须将规则状态判为 unknown，不能把部分解析结果当作完整有效规则集。
+func parseAuditctlRulesStrict(data []byte) ([]auditRule, []string) {
 	var out []auditRule
-	for _, line := range strings.Split(string(data), "\n") {
-		line = strings.TrimSpace(line)
+	var parseErrs []string
+	for _, raw := range strings.Split(string(data), "\n") {
+		line := strings.TrimSpace(raw)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		r := auditRule{raw: line, syscalls: map[string]bool{}}
-		fields := strings.Fields(line)
-		for i := 0; i < len(fields); i++ {
-			switch fields[i] {
-			case "-a", "-A":
-				if i+1 < len(fields) {
-					parts := strings.SplitN(fields[i+1], ",", 2)
-					r.action = parts[0]
-					if len(parts) > 1 {
-						r.list = parts[1]
-					}
-					i++
-				}
-			case "-w":
-				if i+1 < len(fields) {
-					r.watchPath = fields[i+1]
-					i++
-				}
-			case "-p", "-k":
-				if i+1 < len(fields) {
-					if fields[i] == "-p" {
-						r.perms = fields[i+1]
-					} else {
-						r.key = fields[i+1]
-					}
-					i++
-				}
-			case "-S":
-				if i+1 < len(fields) {
-					for _, s := range strings.Split(fields[i+1], ",") {
-						if s != "" {
-							r.syscalls[s] = true
-						}
-					}
-					i++
-				}
-			case "-F":
-				if i+1 < len(fields) {
-					kv := strings.SplitN(fields[i+1], "=", 2)
-					if len(kv) == 2 {
-						switch kv[0] {
-						case "arch":
-							r.arch = kv[1]
-						case "key":
-							r.key = kv[1]
-						case "path":
-							r.watchPath = kv[1]
-						case "perm":
-							r.perms = kv[1]
-						}
-					}
-					i++
-				}
+		r, ok := parseAuditRuleLine(line)
+		if !ok {
+			if len(parseErrs) < 10 {
+				parseErrs = append(parseErrs, line)
 			}
+			continue
 		}
 		out = append(out, r)
 	}
-	return out
+	return out, parseErrs
+}
+
+func parseAuditRuleLine(line string) (auditRule, bool) {
+	r := auditRule{raw: line, syscalls: map[string]bool{}}
+	fields := strings.Fields(line)
+	recognized := false
+	for i := 0; i < len(fields); i++ {
+		switch fields[i] {
+		case "-a", "-A":
+			if i+1 < len(fields) {
+				parts := strings.SplitN(fields[i+1], ",", 2)
+				r.action = parts[0]
+				if len(parts) > 1 {
+					r.list = parts[1]
+				}
+				recognized = true
+				i++
+			}
+		case "-w":
+			if i+1 < len(fields) {
+				r.watchPath = fields[i+1]
+				recognized = true
+				i++
+			}
+		case "-p", "-k":
+			if i+1 < len(fields) {
+				if fields[i] == "-p" {
+					r.perms = fields[i+1]
+				} else {
+					r.key = fields[i+1]
+				}
+				recognized = true
+				i++
+			}
+		case "-S":
+			if i+1 < len(fields) {
+				for _, s := range strings.Split(fields[i+1], ",") {
+					if s != "" {
+						r.syscalls[s] = true
+					}
+				}
+				recognized = true
+				i++
+			}
+		case "-F":
+			if i+1 < len(fields) {
+				kv := strings.SplitN(fields[i+1], "=", 2)
+				if len(kv) == 2 {
+					switch kv[0] {
+					case "arch":
+						r.arch = kv[1]
+					case "key":
+						r.key = kv[1]
+					case "path":
+						r.watchPath = kv[1]
+					case "perm":
+						r.perms = kv[1]
+					}
+					recognized = true
+				}
+				i++
+			}
+		}
+	}
+	if !recognized || (r.action == "" && r.watchPath == "" && len(r.syscalls) == 0) {
+		return auditRule{}, false
+	}
+	return r, true
+}
+
+// effectiveRuleDigest 计算有效规则集的顺序无关摘要（与部署规则文件摘要分离，不得混用）。
+func effectiveRuleDigest(rules []auditRule) string {
+	if len(rules) == 0 {
+		return ""
+	}
+	lines := make([]string, 0, len(rules))
+	for _, r := range rules {
+		lines = append(lines, r.raw)
+	}
+	sort.Strings(lines)
+	h := sha256.New()
+	for _, l := range lines {
+		_, _ = h.Write([]byte(l))
+		_, _ = h.Write([]byte{'\n'})
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 func expectedAuditRules(arch string) []auditExpectation {

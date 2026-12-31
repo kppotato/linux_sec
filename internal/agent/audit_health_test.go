@@ -243,3 +243,188 @@ func TestAuditKernelLostAndLogGapMetricsAreSeparate(t *testing.T) {
 			st.AuditBacklog, st.AuditBacklogLimit, st.AuditLost, st.AuditLostDelta, st.AuditLogGapBytes)
 	}
 }
+
+func TestAuditStatusFieldValidityAndMissingFields(t *testing.T) {
+	root, logPath := setupAuditHealthFakeRoot(t)
+	tailer := behavior.NewAuditTailer(logPath)
+	live := true
+	mon := newAuditHealthMonitor(root, "", 15*time.Second, 5*time.Minute, false)
+	mon.live = &live
+	rules := syntheticAuditctlRules("amd64")
+	statusOut := []byte("enabled 1\nfailure 1\npid 123\nrate_limit 0\nloginuid_immutable 0 unlocked\n")
+	mon.command = func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		if len(args) > 0 && args[0] == "-s" {
+			return statusOut, nil
+		}
+		return rules, nil
+	}
+	orig := readAuditKernelStatsValidFn
+	readAuditKernelStatsValidFn = func(_ *fsutil.Root) (int64, int64, int64, bool, bool, bool) {
+		return 0, 0, 0, false, false, false
+	}
+	defer func() { readAuditKernelStatsValidFn = orig }()
+
+	now := time.Now()
+	ah := mon.Observe(now, tailer, nil, 0)
+	if ah.State != "partial" || !ah.EnabledValid || ah.BacklogValid || ah.BacklogLimitValid || ah.LostValid {
+		t.Fatalf("缺失 backlog/backlog_limit/lost 不得判 healthy，应 partial 且字段无效: %+v", ah)
+	}
+	if !strings.Contains(ah.Reason, "backlog") || !strings.Contains(ah.Reason, "lost") {
+		t.Fatalf("健康原因应明确缺失字段: %s", ah.Reason)
+	}
+	if !ah.RulesValid || ah.RuleCheckStatus != "ok" || ah.RuleCheckTime.IsZero() || ah.StatusReadAt.IsZero() {
+		t.Fatalf("规则有效性与检查时间应正确记录: %+v", ah)
+	}
+
+	// enabled 字段缺失/非法：无法确认内核状态，必须 unknown。
+	statusOut = []byte("enabled abc\nbacklog 1\nbacklog_limit 8192\nlost 0\n")
+	ah = mon.Observe(now.Add(20*time.Second), tailer, nil, 0)
+	if ah.State != "unknown" || ah.EnabledValid || ah.KernelEnabled {
+		t.Fatalf("enabled 缺失或非法必须 unknown: %+v", ah)
+	}
+
+	// auditctl -s 执行失败且 /proc 不可读：unknown，不能用 0 值代表正常。
+	mon.command = func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		if len(args) > 0 && args[0] == "-s" {
+			return nil, fmt.Errorf("exit status 1: permission denied")
+		}
+		return rules, nil
+	}
+	ah = mon.Observe(now.Add(40*time.Second), tailer, nil, 0)
+	if ah.State != "unknown" || ah.EnabledValid || ah.BacklogValid || !strings.Contains(ah.StatusError, "permission denied") {
+		t.Fatalf("auditctl -s 权限不足应 unknown 并保留原始错误: %+v", ah)
+	}
+}
+
+func TestAuditRuleReadFailureIsUnknownNotEmptyRules(t *testing.T) {
+	root, logPath := setupAuditHealthFakeRoot(t)
+	tailer := behavior.NewAuditTailer(logPath)
+	live := true
+	mon := newAuditHealthMonitor(root, "", 15*time.Second, 5*time.Minute, false)
+	mon.live = &live
+	status := []byte("enabled 1\nbacklog 0\nbacklog_limit 8192\nlost 0\n")
+	rules := syntheticAuditctlRules("amd64")
+	mon.command = func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		if len(args) > 0 && args[0] == "-s" {
+			return status, nil
+		}
+		return rules, nil
+	}
+	now := time.Now()
+	if ah := mon.Observe(now, tailer, nil, 0); ah.State != "healthy" || ah.RuleCheckStatus != "ok" {
+		t.Fatalf("完整规则应 healthy: %+v", ah)
+	}
+
+	// auditctl 不存在 / 权限不足 / immutable 无法读取：unknown，不能根据空输出判篡改。
+	for _, msg := range []string{"exec: \"auditctl\": executable file not found in $PATH", "exit status 1: Operation not permitted", "exit status 4: permission denied"} {
+		mon.command = func(_ context.Context, _ string, args ...string) ([]byte, error) {
+			if len(args) > 0 && args[0] == "-s" {
+				return status, nil
+			}
+			return nil, fmt.Errorf("%s", msg)
+		}
+		ah := mon.Observe(now.Add(30*time.Second), tailer, nil, 0)
+		if ah.State != "unknown" || ah.RulesValid || ah.RuleCheckStatus != "unknown" || ah.RuleReadError == "" {
+			t.Fatalf("规则读取失败必须 unknown（%s）: %+v", msg, ah)
+		}
+	}
+
+	// 成功读取但输出无法解析：unknown。
+	mon.command = func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		if len(args) > 0 && args[0] == "-s" {
+			return status, nil
+		}
+		return []byte("garbage line without recognized audit rule tokens\n"), nil
+	}
+	ah := mon.Observe(now.Add(60*time.Second), tailer, nil, 0)
+	if ah.State != "unknown" || ah.RulesValid || !strings.Contains(ah.RuleReadError, "无法解析") {
+		t.Fatalf("规则输出无法解析必须 unknown: %+v", ah)
+	}
+}
+
+func TestAuditRuleMissingVsTamperedAndDigests(t *testing.T) {
+	root, logPath := setupAuditHealthFakeRoot(t)
+	tailer := behavior.NewAuditTailer(logPath)
+	rulesPath := filepath.Join(root.Dir(), "rules.rules")
+	if err := os.WriteFile(rulesPath, []byte("-a always,exit -F arch=b64 -S execve -F key=sentinel_exec\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	live := true
+	mon := newAuditHealthMonitor(root, "/rules.rules", 15*time.Second, 5*time.Minute, false)
+	mon.live = &live
+	status := []byte("enabled 1\nbacklog 0\nbacklog_limit 8192\nlost 0\n")
+	rulesOut := syntheticAuditctlRules("amd64")
+	mon.command = func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		if len(args) > 0 && args[0] == "-s" {
+			return status, nil
+		}
+		return rulesOut, nil
+	}
+	now := time.Now()
+	ah := mon.Observe(now, tailer, nil, 0)
+	if ah.State != "healthy" || ah.RuleCheckStatus != "ok" || ah.RuleFileDigest == "" || ah.EffectiveRuleSetDigest == "" {
+		t.Fatalf("规则完整应 healthy 且记录两类摘要: %+v", ah)
+	}
+	if ah.RuleSetVersion != ah.RuleFileDigest {
+		t.Fatalf("兼容字段 RuleSetVersion 应等于 RuleFileDigest: %+v", ah)
+	}
+	// 部署规则文件变化只改变 RuleFileDigest，不应冒充有效规则集摘要。
+	if err := os.WriteFile(rulesPath, []byte("-a always,exit -F arch=b64 -S execve,execveat -F key=sentinel_exec\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ah = mon.Observe(now.Add(20*time.Second), tailer, nil, 0)
+	if ah.RuleFileDigest == "" || ah.EffectiveRuleSetDigest == "" || ah.RuleFileDigest == ah.EffectiveRuleSetDigest {
+		t.Fatalf("部署规则文件摘要与有效规则集摘要不得混用: %+v", ah)
+	}
+
+	// 首次读取即缺少规则：partial（不能证明被篡改），不是 tampered。
+	root2, logPath2 := setupAuditHealthFakeRoot(t)
+	tailer2 := behavior.NewAuditTailer(logPath2)
+	mon2 := newAuditHealthMonitor(root2, "", 15*time.Second, 5*time.Minute, false)
+	mon2.live = &live
+	mon2.command = func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		if len(args) > 0 && args[0] == "-s" {
+			return status, nil
+		}
+		return []byte("-a always,exit -F arch=b64 -S connect -F key=sentinel_net\n"), nil
+	}
+	ah2 := mon2.Observe(now, tailer2, nil, 0)
+	if ah2.State != "partial" || ah2.RuleCheckStatus != "partial" || len(ah2.MissingRules) == 0 {
+		t.Fatalf("首次读取缺少规则应为 partial: %+v", ah2)
+	}
+
+	// 之前全部匹配、本次有效规则减少：可证明规则变化 → tampered。
+	rulesOut = []byte("-a always,exit -F arch=b64 -S connect -F key=sentinel_net\n")
+	ah = mon.Observe(now.Add(40*time.Second), tailer, nil, 0)
+	if ah.State != "tampered" || ah.RuleCheckStatus != "tampered" || len(ah.MissingRules) == 0 {
+		t.Fatalf("规则较上次核验减少应判 tampered: %+v", ah)
+	}
+
+	// 空规则输出（命令成功）：首次场景为 partial，不直接判篡改。
+	mon3 := newAuditHealthMonitor(root2, "", 15*time.Second, 5*time.Minute, false)
+	mon3.live = &live
+	mon3.command = func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		if len(args) > 0 && args[0] == "-s" {
+			return status, nil
+		}
+		return nil, nil
+	}
+	ah3 := mon3.Observe(now, tailer2, nil, 0)
+	if ah3.State != "partial" || ah3.RuleCheckStatus != "partial" || !ah3.RulesValid || ah3.EffectiveRuleSetDigest != "" {
+		t.Fatalf("空规则输出首次应 partial 且摘要为空: %+v", ah3)
+	}
+}
+
+func TestAuditStatusParserFormatCompatibility(t *testing.T) {
+	st := parseAuditctlStatusFields([]byte("enabled 2\nfailure 1\npid 42\nrate_limit 0\nbacklog 5\nbacklog_limit 8192\nlost 3\nloginuid_immutable 0 unlocked\n"))
+	if !st.EnabledValid || st.Enabled != 2 || !st.BacklogValid || st.Backlog != 5 || !st.BacklogLimitValid || st.BacklogLimit != 8192 || !st.LostValid || st.Lost != 3 {
+		t.Fatalf("标准格式应全部解析有效: %+v", st)
+	}
+	if len(st.ParseErrors) != 0 {
+		t.Fatalf("标准格式不应有解析错误: %v", st.ParseErrors)
+	}
+	st = parseAuditctlStatusFields([]byte("enabled 1\nbacklog x\nlost -1\n"))
+	if !st.EnabledValid || st.BacklogValid || st.LostValid || len(st.ParseErrors) != 2 {
+		t.Fatalf("非法字段必须标记无效并保留错误: %+v", st)
+	}
+}

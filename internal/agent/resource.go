@@ -1102,20 +1102,35 @@ func readSelfRSS(root *fsutil.Root) int64 {
 // readAuditKernelStatsFn 供测试注入内核审计统计，生产默认读取 /proc/sys/kernel/audit_*。
 var readAuditKernelStatsFn = readAuditKernelStats
 
+// readAuditKernelStatsValidFn 供 Audit 健康核验逐字段有效性测试注入。
+var readAuditKernelStatsValidFn = readAuditKernelStatsValid
+
 // readAuditKernelStats 读取内核 audit backlog / backlog_limit / audit_lost
 // （区分 Linux 内核事件丢失与 Agent 自身队列丢弃）。
 func readAuditKernelStats(root *fsutil.Root) (backlog, limit, lost int64) {
+	backlog, limit, lost, _, _, _ = readAuditKernelStatsValid(root)
+	return backlog, limit, lost
+}
+
+// readAuditKernelStatsValid 逐字段读取并返回有效性，避免把读取失败/缺失当作 0（正常）。
+func readAuditKernelStatsValid(root *fsutil.Root) (backlog, limit, lost int64, backlogOK, limitOK, lostOK bool) {
 	if root == nil || !root.IsLive() {
-		return 0, 0, 0
+		return 0, 0, 0, false, false, false
 	}
 	if b, err := root.ReadString("/proc/sys/kernel/audit_backlog"); err == nil {
-		backlog, _ = strconv.ParseInt(strings.TrimSpace(b), 10, 64)
+		if v, perr := strconv.ParseInt(strings.TrimSpace(b), 10, 64); perr == nil && v >= 0 {
+			backlog, backlogOK = v, true
+		}
 	}
 	if l, err := root.ReadString("/proc/sys/kernel/audit_backlog_limit"); err == nil {
-		limit, _ = strconv.ParseInt(strings.TrimSpace(l), 10, 64)
+		if v, perr := strconv.ParseInt(strings.TrimSpace(l), 10, 64); perr == nil && v >= 0 {
+			limit, limitOK = v, true
+		}
 	}
 	if v, err := root.ReadString("/proc/sys/kernel/audit_lost"); err == nil {
-		lost, _ = strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+		if n, perr := strconv.ParseInt(strings.TrimSpace(v), 10, 64); perr == nil && n >= 0 {
+			lost, lostOK = n, true
+		}
 	}
-	return backlog, limit, lost
+	return
 }

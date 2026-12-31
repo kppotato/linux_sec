@@ -78,6 +78,12 @@ type Options struct {
 	BaselineApprover             string
 	// ConfigPubKey 配置签名校验公钥文件（Ed25519；配置后必须提供 <config>.sig 且 config_version 单调递增）。
 	ConfigPubKey string
+	// BinaryPubKey Agent 二进制发布签名公钥（Ed25519；配合 <binary>.sig 验证首次信任与升级）。
+	BinaryPubKey string
+	// BinaryTrustDigest 安装阶段提供的外部可信二进制 SHA-256（hex）。
+	BinaryTrustDigest string
+	// ApproveBinarySHA256 管理员显式审批当前二进制摘要（需与当前二进制一致，用于从未验证升级为可信）。
+	ApproveBinarySHA256 string
 	// ProcState 是否启用服务进程自身状态监测（maps/fd/status）。
 	ProcState bool
 	// Performance 是否启用资源预算与三态自适应降级。
@@ -135,6 +141,9 @@ func Execute(args []string) int {
 	fs.BoolVar(&opt.InitSensitiveBaseline, "init-sensitive-baseline", false, "按当前主机状态显式审批初始化敏感文件基线后退出（需配合 --baseline-approver）")
 	fs.StringVar(&opt.BaselineApprover, "baseline-approver", "", "敏感文件基线审批人（初始化必填；本地基线不等同于抗本机 root 篡改）")
 	fs.StringVar(&opt.ConfigPubKey, "config-pubkey", "", "配置签名校验公钥文件（Ed25519；启用后必须提供 <config>.sig 且 config_version 单调递增，拒绝回滚与同版本篡改）")
+	fs.StringVar(&opt.BinaryPubKey, "binary-pubkey", "", "Agent 二进制发布签名公钥（Ed25519；配合 <binary>.sig 验证首次信任与升级，拒绝降级/同版本替换）")
+	fs.StringVar(&opt.BinaryTrustDigest, "binary-trust-digest", "", "安装阶段提供的 Agent 二进制可信 SHA-256（hex；首次运行或授权升级时与当前二进制比对）")
+	fs.StringVar(&opt.ApproveBinarySHA256, "approve-binary-sha256", "", "管理员显式审批当前 Agent 二进制 SHA-256（必须与当前二进制一致，审批后建立可信基线）")
 	fs.BoolVar(&opt.ProcState, "proc-state", true, "启用服务进程自身状态监测（maps/fd/status：异常模块、内存马、身份变化）")
 	fs.BoolVar(&opt.Performance, "perf", true, "启用资源预算与三态自适应降级（normal/pressure/critical，压力下暂停非关键深检）")
 	fs.DurationVar(&opt.ProcStateInterval, "proc-state-interval", 0, "服务进程深度状态检查间隔（默认跟随 -interval；可独立降频）")
@@ -415,6 +424,16 @@ func Execute(args []string) int {
 	selfMon := newSelfMonitor(opt.StateDir, agentID, "", opt.ScanConfig, 0)
 	if configTrust != nil {
 		selfMon.SetConfigTrust(configTrust.Version, configTrust.SignatureState, configTrust.Digest)
+	}
+	// 二进制首次信任/升级校验：无外部信任只标记 unverified，不自动信任当前二进制。
+	if err := selfMon.InitBinaryTrust(time.Now(), binaryTrustOptions{
+		Version:       scan.Version,
+		PubKeyPath:    opt.BinaryPubKey,
+		TrustedDigest: opt.BinaryTrustDigest,
+		ApproveSHA256: opt.ApproveBinarySHA256,
+	}); err != nil {
+		fmt.Fprintf(os.Stderr, "[agent][INTEGRITY] Agent 二进制信任校验失败（拒绝启动）: %v\n", err)
+		return 1
 	}
 	uploadTrack := &uploadTracker{}
 	// auditd 事件源（可选）：execve / 文件操作 / connect；持久化游标 + 轮转处理 + 后台 1s 增量消费。

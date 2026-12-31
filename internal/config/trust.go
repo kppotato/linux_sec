@@ -106,7 +106,7 @@ func LoadVerifiedConfig(path, pubKeyPath, stateDir string, now time.Time) (*Conf
 }
 
 func verifyConfigSignature(data []byte, configPath, pubKeyPath string) error {
-	pub, err := loadEd25519PublicKey(pubKeyPath)
+	pub, err := LoadEd25519PublicKeyFile(pubKeyPath)
 	if err != nil {
 		return fmt.Errorf("加载配置验签公钥失败: %w", err)
 	}
@@ -128,7 +128,37 @@ func verifyConfigSignature(data []byte, configPath, pubKeyPath string) error {
 	return nil
 }
 
-func loadEd25519PublicKey(path string) (ed25519.PublicKey, error) {
+// VerifyDetachedSignature 使用 Ed25519 公钥文件校验分离签名文件（供 Agent 二进制等发布物复用）。
+func VerifyDetachedSignature(data []byte, sigPath, pubKeyPath string) (ed25519.PublicKey, error) {
+	pub, err := LoadEd25519PublicKeyFile(pubKeyPath)
+	if err != nil {
+		return nil, err
+	}
+	rawSig, err := os.ReadFile(sigPath)
+	if err != nil {
+		return nil, err
+	}
+	sig, err := decodeSignature(strings.TrimSpace(string(rawSig)))
+	if err != nil {
+		return nil, err
+	}
+	if !ed25519.Verify(pub, data, sig) {
+		return nil, errors.New("签名校验失败：内容与签名不匹配")
+	}
+	return pub, nil
+}
+
+// PublicKeyFingerprint 返回公钥 SHA-256 前 16 位十六进制指纹，用于标识发布者。
+func PublicKeyFingerprint(pub ed25519.PublicKey) string {
+	if len(pub) == 0 {
+		return ""
+	}
+	sum := sha256.Sum256(pub)
+	return hex.EncodeToString(sum[:])[:16]
+}
+
+// LoadEd25519PublicKeyFile 加载 Ed25519 公钥（32 字节原始内容/hex/base64/PKIX PEM）。
+func LoadEd25519PublicKeyFile(path string) (ed25519.PublicKey, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
