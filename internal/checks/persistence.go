@@ -12,9 +12,55 @@ func init() {
 	Register(Check{
 		Name:   "persistence",
 		Prefix: "PER",
-		Title:  "持久化排查（cron / systemd / rc.local / profile / ld.so.preload / PAM）",
+		Title:  "持久化排查（cron / systemd / timer / drop-in / rc.local / profile / ld.so.preload / PAM）",
 		Run:    runPersistenceCheck,
 	})
+}
+
+// persistenceMaxSystemdFiles 单类 systemd 单元/drop-in 文件的检查上限，防止超大主机巡检无界展开。
+const persistenceMaxSystemdFiles = 256
+
+// checkSystemdExecLines 检查单元或 drop-in 中的 Exec 行。
+// drop-in 可通过 "ExecStart=" 清空原命令再重新指定，是常见绕过主单元审查的持久化手法。
+func checkSystemdExecLines(ctx *Context, f string, isDropIn bool, mitre string) {
+	lines, err := ctx.Root.ReadLines(f)
+	if err != nil {
+		return
+	}
+	for i, raw := range lines {
+		line := strings.TrimSpace(raw)
+		lower := strings.ToLower(line)
+		isExec := false
+		for _, key := range []string{"execstart", "execstartpre", "execstartpost", "execstop"} {
+			if strings.HasPrefix(lower, key) {
+				isExec = true
+				break
+			}
+		}
+		if !isExec {
+			continue
+		}
+		target := fmt.Sprintf("%s:%d", f, i+1)
+		if isDropIn && strings.HasPrefix(lower, "execstart=") && strings.TrimSpace(line[len("execstart="):]) == "" {
+			ctx.AddMITRE("persistence", model.Medium, "systemd drop-in 清空 ExecStart（可能覆盖主单元启动命令）",
+				target, truncate(line, 240), "核对 drop-in 后续是否重新指定 ExecStart；未授权覆盖需立即移除", mitre)
+			continue
+		}
+		hits := MatchSuspicious(line)
+		suspiciousPath := false
+		for _, p := range []string{"/tmp/", "/dev/shm/", "/var/tmp/", "/home/", "/root/"} {
+			if strings.Contains(line, p) {
+				suspiciousPath = true
+			}
+		}
+		if len(hits) > 0 {
+			ctx.AddMITRE("persistence", model.High, "systemd Exec 包含可疑命令特征（"+strings.Join(hits, "、")+")",
+				target, truncate(line, 240), "停用并删除该单元：systemctl disable --now <unit>，删除文件后 daemon-reload", mitre)
+		} else if suspiciousPath {
+			ctx.AddMITRE("persistence", model.Medium, "systemd Exec 指向用户可写/非常规目录", target,
+				truncate(line, 240), "确认该服务来源；非必要迁移到 /usr/local/bin 等受控路径", mitre)
+		}
+	}
 }
 
 func runPersistenceCheck(ctx *Context) {
@@ -108,6 +154,38 @@ func runPersistenceCheck(ctx *Context) {
 				"修改时间 "+info.ModTime().Format("2006-01-02 15:04:05"),
 				"确认单元来源；非本人操作需检查 ExecStart 是否指向异常程序", "T1543.002")
 		}
+		checkSystemdExecLines(ctx, f, false, "T1543.002")
+	}
+	ctx.Note("persistence", fmt.Sprintf("systemd: 检查 %d 个 .service 单元", unitCount))
+
+	// ---------- 2.5 systemd timer 与 drop-in 覆盖 ----------
+	timerFiles := []string{}
+	dropInFiles := []string{}
+	for _, dir := range unitDirs {
+		timerFiles = append(timerFiles, root.Glob(dir+"/*.timer")...)
+		dropInFiles = append(dropInFiles, root.Glob(dir+"/*.service.d/*.conf")...)
+		dropInFiles = append(dropInFiles, root.Glob(dir+"/*.timer.d/*.conf")...)
+		dropInFiles = append(dropInFiles, root.Glob(dir+"/system/*.service.d/*.conf")...)
+		dropInFiles = append(dropInFiles, root.Glob(dir+"/system/*.timer.d/*.conf")...)
+	}
+	timerChecked, dropInChecked := 0, 0
+	seenExtra := map[string]bool{}
+	for _, f := range timerFiles {
+		if timerChecked >= persistenceMaxSystemdFiles {
+			ctx.Note("persistence", "systemd .timer 检查达到上限，存在未覆盖单元")
+			break
+		}
+		if seenExtra[f] || ctx.Excluded(f) {
+			continue
+		}
+		seenExtra[f] = true
+		timerChecked++
+		info, err := root.Stat(f)
+		if err == nil && ctx.IsRecent(info.ModTime()) && strings.HasPrefix(f, "/etc/systemd/system") {
+			ctx.AddMITRE("persistence", model.Low, "systemd timer 近期被新增/修改", f,
+				"修改时间 "+info.ModTime().Format("2006-01-02 15:04:05"),
+				"确认该定时器来源及 Unit= 指向的目标单元", "T1053.006")
+		}
 		lines, err := root.ReadLines(f)
 		if err != nil {
 			continue
@@ -115,28 +193,44 @@ func runPersistenceCheck(ctx *Context) {
 		for i, raw := range lines {
 			line := strings.TrimSpace(raw)
 			lower := strings.ToLower(line)
-			if !strings.HasPrefix(lower, "execstart") && !strings.HasPrefix(lower, "execstartpre") &&
-				!strings.HasPrefix(lower, "execstartpost") && !strings.HasPrefix(lower, "execstop") {
+			if !strings.HasPrefix(lower, "unit=") && !strings.HasPrefix(lower, "oncalendar=") &&
+				!strings.HasPrefix(lower, "onbootsec=") && !strings.HasPrefix(lower, "onunitactivesec=") {
 				continue
 			}
 			target := fmt.Sprintf("%s:%d", f, i+1)
-			hits := MatchSuspicious(line)
-			suspiciousPath := false
-			for _, p := range []string{"/tmp/", "/dev/shm/", "/var/tmp/", "/home/", "/root/"} {
-				if strings.Contains(line, p) {
-					suspiciousPath = true
+			if hits := MatchSuspicious(line); len(hits) > 0 {
+				ctx.AddMITRE("persistence", model.High, "systemd timer 配置含可疑命令/路径（"+strings.Join(hits, "、")+"）",
+					target, truncate(line, 240), "停用并删除该 timer：systemctl disable --now <timer>", "T1053.006")
+			} else if strings.HasPrefix(lower, "unit=") {
+				for _, p := range []string{"/tmp/", "/dev/shm/", "/var/tmp/", "/home/", "/root/"} {
+					if strings.Contains(line, p) {
+						ctx.AddMITRE("persistence", model.Medium, "systemd timer 指向用户可写/非常规目录的单元",
+							target, truncate(line, 240), "确认定时器触发的服务来源；非必要移除", "T1053.006")
+						break
+					}
 				}
-			}
-			if len(hits) > 0 {
-				ctx.AddMITRE("persistence", model.High, "systemd Exec 包含可疑命令特征（"+strings.Join(hits, "、")+")",
-					target, truncate(line, 240), "停用并删除该单元：systemctl disable --now <unit>，删除文件后 daemon-reload", "T1543.002")
-			} else if suspiciousPath {
-				ctx.AddMITRE("persistence", model.Medium, "systemd Exec 指向用户可写/非常规目录", target,
-					truncate(line, 240), "确认该服务来源；非必要迁移到 /usr/local/bin 等受控路径", "T1543.002")
 			}
 		}
 	}
-	ctx.Note("persistence", fmt.Sprintf("systemd: 检查 %d 个 .service 单元", unitCount))
+	for _, f := range dropInFiles {
+		if dropInChecked >= persistenceMaxSystemdFiles {
+			ctx.Note("persistence", "systemd drop-in 检查达到上限，存在未覆盖片段")
+			break
+		}
+		if seenExtra[f] || ctx.Excluded(f) {
+			continue
+		}
+		seenExtra[f] = true
+		dropInChecked++
+		info, err := root.Stat(f)
+		if err == nil && ctx.IsRecent(info.ModTime()) && strings.HasPrefix(f, "/etc/systemd/system") {
+			ctx.AddMITRE("persistence", model.Low, "systemd drop-in 近期被新增/修改", f,
+				"修改时间 "+info.ModTime().Format("2006-01-02 15:04:05"),
+				"确认覆盖来源及 ExecStart 是否被重新指定", "T1543.002")
+		}
+		checkSystemdExecLines(ctx, f, true, "T1543.002")
+	}
+	ctx.Note("persistence", fmt.Sprintf("systemd: 检查 %d 个 .timer、%d 个 drop-in 片段", timerChecked, dropInChecked))
 
 	// ---------- 3. rc.local 与 profile 脚本 ----------
 	shellFiles := []string{"/etc/rc.local", "/etc/rc.d/rc.local", "/etc/profile", "/etc/bash.bashrc", "/etc/bashrc", "/etc/environment", "/root/.bashrc", "/root/.bash_profile", "/root/.profile"}

@@ -199,19 +199,24 @@ func correlationRank(nodeView, evView identityView, now, lastSeen time.Time, win
 }
 
 // containerInstanceScope 返回容器实例去重作用域；宿主机事件共用 "host"。
+// 优先使用显式 InstanceKey，兼容旧上报回退到 ID。
 func containerInstanceScope(c *model.ContainerRef) string {
-	if c == nil || c.ID == "" {
+	if c == nil {
 		return "host"
 	}
-	return c.ID
+	if c.InstanceKey != "" {
+		return c.InstanceKey
+	}
+	if c.ID != "" {
+		return c.ID
+	}
+	return "host"
 }
 
 // sameContainerInstance 阻止同一逻辑容器的不同实例（重建后 PID 复用）被合并为一个 Incident。
+// 实例身份缺失时归入 "host" 作用域，不与已确认的容器实例合并。
 func sameContainerInstance(a, b *model.ContainerRef) bool {
-	if a == nil || b == nil {
-		return true
-	}
-	return a.ID == "" || b.ID == "" || a.ID == b.ID
+	return containerInstanceScope(a) == containerInstanceScope(b)
 }
 
 // seenSignal 跨源去重记录（保留原始 EventID 与采集来源，便于优先保留 auditd 证据）。

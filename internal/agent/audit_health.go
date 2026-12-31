@@ -684,7 +684,8 @@ func buildModuleCoverage(now time.Time, root *fsutil.Root, opt Options, cs model
 			Supported:     root != nil,
 			Effective:     root != nil,
 			Health:        model.HealthHealthy,
-			Scope:         "周期持久化状态检查（cron/systemd/profile/ld.so.preload/PAM 等）",
+			Scope:         "周期持久化状态检查（cron/systemd .service/.timer/drop-in/profile/ld.so.preload/PAM/sshrc/authorized_keys）",
+			Gaps:          []string{"未覆盖 at 作业、systemd generator、容器镜像内持久化及内核级 rootkit"},
 			LastSuccessAt: now,
 		},
 	}

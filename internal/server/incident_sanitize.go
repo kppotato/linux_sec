@@ -52,6 +52,7 @@ func sanitizeContainer(c *model.ContainerRef) *model.ContainerRef {
 	c.Pod = truncateBytes(c.Pod, incidentMaxShortBytes)
 	c.Image = truncateBytes(c.Image, incidentMaxTitleBytes)
 	c.Key = truncateBytes(c.Key, incidentMaxShortBytes)
+	c.InstanceKey = truncateBytes(c.InstanceKey, incidentMaxShortBytes)
 	return c
 }
 

@@ -68,6 +68,26 @@ func MakeContainerKey(runtime, pod, name string) string {
 	return strings.Join(parts, "|")
 }
 
+// MakeContainerInstanceKey 生成容器运行实例身份（runtime|pod|id），与逻辑 Key 分离。
+// 容器重建后逻辑 Key 可能相同，但实例 ID 或 Pod UID 变化会产生不同的 InstanceKey，
+// 用于阻止 Incident 跨实例合并；信息不足时返回空字符串，不得伪造实例身份。
+func MakeContainerInstanceKey(runtime, pod, id string) string {
+	parts := make([]string, 0, 3)
+	if runtime != "" {
+		parts = append(parts, runtime)
+	}
+	if pod != "" {
+		parts = append(parts, pod)
+	}
+	if id != "" {
+		parts = append(parts, id)
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return strings.Join(parts, "|")
+}
+
 func looksLikeContainerID(s string) bool {
 	s = strings.TrimSpace(strings.ToLower(s))
 	if len(s) == 12 || len(s) == 64 {
@@ -123,6 +143,7 @@ func ResolveContainerFromCgroup(root *fsutil.Root, pid int, cg string) *model.Co
 	}
 	ref.Name = name
 	ref.Key = MakeContainerKey(runtime, pod, name)
+	ref.InstanceKey = MakeContainerInstanceKey(runtime, pod, id)
 	return ref
 }
 

@@ -59,15 +59,17 @@ func utoa(n uint64) string {
 	return string(b[i:])
 }
 
-// ContainerRef 容器引用：ID 为当前实例，Key 为逻辑身份（runtime|pod|name，不含实例 ID/IP/PID）。
+// ContainerRef 容器引用：ID 为当前实例，Key 为逻辑身份（runtime|pod|name，不含实例 ID/IP/PID），
+// InstanceKey 为运行实例身份（runtime|pod|id）；重建后 Key 可相同，InstanceKey 必须不同。
 type ContainerRef struct {
-	ID      string `json:"id,omitempty"`
-	ShortID string `json:"short_id,omitempty"`
-	Name    string `json:"name,omitempty"`
-	Runtime string `json:"runtime,omitempty"`
-	Pod     string `json:"pod,omitempty"`
-	Image   string `json:"image,omitempty"`
-	Key     string `json:"key,omitempty"`
+	ID          string `json:"id,omitempty"`
+	ShortID     string `json:"short_id,omitempty"`
+	Name        string `json:"name,omitempty"`
+	Runtime     string `json:"runtime,omitempty"`
+	Pod         string `json:"pod,omitempty"`
+	Image       string `json:"image,omitempty"`
+	Key         string `json:"key,omitempty"`
+	InstanceKey string `json:"instance_key,omitempty"`
 }
 
 // ProcRef 进程引用（用于告警与入侵节点展示）。

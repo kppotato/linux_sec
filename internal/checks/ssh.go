@@ -153,17 +153,19 @@ func runSSHCheck(ctx *Context) {
 		if ctx.Excluded(e.Home) {
 			continue
 		}
-		ak := path.Join(e.Home, ".ssh", "authorized_keys")
-		if seen[ak] {
-			continue
-		}
-		seen[ak] = true
-		if root.Exists(ak) {
-			files = append(files, keyFile{logical: ak, owner: e.Name})
+		for _, name := range []string{"authorized_keys", "authorized_keys2"} {
+			ak := path.Join(e.Home, ".ssh", name)
+			if seen[ak] {
+				continue
+			}
+			seen[ak] = true
+			if root.Exists(ak) {
+				files = append(files, keyFile{logical: ak, owner: e.Name})
+			}
 		}
 	}
 	// 兜底：passwd 未覆盖但存在常见目录。
-	for _, extra := range []string{"/root/.ssh/authorized_keys", "/home/*/.ssh/authorized_keys"} {
+	for _, extra := range []string{"/root/.ssh/authorized_keys", "/root/.ssh/authorized_keys2", "/home/*/.ssh/authorized_keys", "/home/*/.ssh/authorized_keys2"} {
 		for _, p := range root.Glob(extra) {
 			if seen[p] {
 				continue
@@ -229,6 +231,53 @@ func runSSHCheck(ctx *Context) {
 		}
 	}
 	ctx.Note("ssh", fmt.Sprintf("共检查 %d 个 authorized_keys 文件、%d 条公钥", len(files), totalKeys))
+
+	// 3. SSH 登录时执行的脚本：/etc/ssh/sshrc 与用户 ~/.ssh/rc（常被忽略的持久化点）。
+	loginScripts := []string{"/etc/ssh/sshrc"}
+	for _, e := range entries {
+		if e.Home == "" || !strings.HasPrefix(e.Home, "/") || ctx.Excluded(e.Home) {
+			continue
+		}
+		loginScripts = append(loginScripts, path.Join(e.Home, ".ssh", "rc"))
+	}
+	for _, extra := range []string{"/etc/ssh/sshrc.d/*", "/root/.ssh/rc", "/home/*/.ssh/rc"} {
+		loginScripts = append(loginScripts, root.Glob(extra)...)
+	}
+	seenScript := map[string]bool{}
+	checkedScripts := 0
+	for _, f := range loginScripts {
+		if seenScript[f] || ctx.Excluded(f) || !root.Exists(f) {
+			continue
+		}
+		seenScript[f] = true
+		checkedScripts++
+		if m, ok := fsutil.Perm(root.Path(f)); ok && fsutil.IsWorldWritable(m) {
+			ctx.AddMITRE("ssh", model.High, "SSH 登录脚本任意用户可写", f,
+				"权限为 "+m.String(), "chmod 600 "+f+" 并审计内容是否被植入命令", "T1546.004")
+		}
+		if info, err := root.Stat(f); err == nil && ctx.IsRecent(info.ModTime()) {
+			ctx.AddMITRE("ssh", model.Medium, "SSH 登录脚本近期被修改", f,
+				"修改时间 "+info.ModTime().Format("2006-01-02 15:04:05"),
+				"确认修改来源；非本人变更需排查是否植入登录后命令", "T1546.004")
+		}
+		lines, err := root.ReadLines(f)
+		if err != nil {
+			continue
+		}
+		for i, raw := range lines {
+			line := strings.TrimSpace(raw)
+			if line == "" || strings.HasPrefix(line, "#") {
+				continue
+			}
+			if hits := MatchSuspicious(line); len(hits) > 0 {
+				ctx.AddMITRE("ssh", model.High, "SSH 登录脚本含可疑命令特征（"+strings.Join(hits, "、")+"）",
+					fmt.Sprintf("%s:%d", f, i+1), truncate(line, 220),
+					"确认脚本来源，删除可疑行并排查关联账户与登录记录", "T1546.004")
+				break
+			}
+		}
+	}
+	ctx.Note("ssh", fmt.Sprintf("共检查 %d 个 SSH 登录脚本（sshrc / ~/.ssh/rc）", checkedScripts))
 }
 
 func truncate(s string, n int) string {

@@ -143,8 +143,8 @@ go build -o bin/linux_Sentinel_Sec .
 | 检查项 | 前缀 | 内容 |
 |---|---|---|
 | `account` | ACC | UID 0 后门账号、空口令、弱哈希、口令策略、sudoers（NOPASSWD / 可逃逸命令） |
-| `ssh` | SSH | sshd_config（缺失项按 OpenSSH 默认评估）、authorized_keys 权限/近期变更/可疑 `command=` |
-| `persistence` | PER | cron、systemd `.service` Exec、rc.local/profile、`/etc/ld.so.preload`、PAM `pam_exec` |
+| `ssh` | SSH | sshd_config（缺失项按 OpenSSH 默认评估）、authorized_keys/authorized_keys2 权限/近期变更/可疑 `command=`、sshrc 与 `~/.ssh/rc` 登录脚本 |
+| `persistence` | PER | cron、systemd `.service`/`.timer`/drop-in Exec 与覆盖、rc.local/profile、`/etc/ld.so.preload`、PAM `pam_exec`（单类 systemd 文件上限 256；未覆盖 at 作业、systemd generator、镜像内持久化） |
 | `process` | PROC | 已删除 exe、可写目录执行、挖矿进程名、反弹 Shell 命令行、LD_PRELOAD、监听端口与进程映射 |
 | `behavior` | BEH | 进程树父子链、服务派生 Shell/下载工具/解释器内联代码；运行时 10s 快照差分 |
 | `file` | FILE | SUID/SGID、`/etc` 全局可写、临时目录 sticky 位与隐藏目录、近期变更、可疑脚本 |
@@ -177,7 +177,7 @@ go build -o bin/linux_Sentinel_Sec .
   - **服务进程自身状态**（`procstate.go`）：仅对 Web/DB/缓存/中间件进程限量读取 `maps/fd/fdinfo/status`，发现异常 `.so`、可执行匿名映射/memfd、运行期身份/权限变化、写模式敏感文件；JIT 运行时（Java/V8/PHP）匿名可执行映射不误报 BEH-024。
 - **规则体系**（`internal/behavior/rules.go`，BEH-001~031）：覆盖 Web/数据库服务派生 Shell、下载执行、解释器内联代码、可写目录执行、已删除 exe、反弹 Shell/挖矿、容器逃逸、隧道代理、Web 目录脚本落地、持久化篡改等；auditd 与 `/proc` 快照按 `EventID` 与完整 `ProcessKey` 去重并优先保留 auditd 精确证据。
 - **入侵节点状态机**（`incident.go`）：`EventID`（一次行为）→ `CorrelationKey`（主机+容器逻辑身份+服务）→ `IncidentID`（一次入侵）；状态 `open → ongoing → quiet → closed`，进程退出/容器消失/采集不完整/Agent 离线只转 `unknown`，**绝不自动 closed**；活动节点达上限不删除，超限通过 `incident_overflow` 告警。
-- **误合并防护与关联置信度**（`incident.go`）：跨源去重与节点合并以完整 `ProcessKey` 为准；不同 `StartTime` 的同 PID（PID 复用）、未确认身份与已确认身份的同 PID、不同容器实例 ID（容器重建后逻辑 Key 相同）均禁止合并；仅在双方该 PID 都未确认身份时允许进程链短窗弱重叠，无身份证据时只做同关联键时间窗弱关联。节点输出 `correlation_confidence`（`strong` / `weak` / `time_only`），Web 卡片对非 strong 关联显式标注；文件 `dev`/`inode` 纳入事件指纹与证据，避免同路径重建被当作同一文件。
+- **误合并防护与关联置信度**（`incident.go`）：跨源去重与节点合并以完整 `ProcessKey` 为准；不同 `StartTime` 的同 PID（PID 复用）、未确认身份与已确认身份的同 PID、不同容器实例（容器重建后逻辑 `Key` 相同）均禁止合并。容器身份区分逻辑 `Key`（`runtime|pod|name`）与运行实例 `InstanceKey`（`runtime|pod|id`，由 cgroup 解析填充）；仅在双方该 PID 都未确认身份时允许进程链短窗弱重叠，无身份证据时只做同关联键时间窗弱关联。节点输出 `correlation_confidence`（`strong` / `weak` / `time_only`），Web 卡片对非 strong 关联显式标注；文件 `dev`/`inode` 纳入事件指纹与证据，避免同路径重建被当作同一文件。
 - **Audit 真实性与覆盖率报告**（`collect_status.audit`、`collect_status.coverage`，`internal/agent/audit_health.go`）：Audit 专用状态区分 `healthy / partial / unavailable / overloaded / tampered / unknown / disabled`，按周期核验内核 enabled、auditd 运行、有效规则集与必需清单（含 x86_64/i386/aarch64 ABI）、`never`/冲突规则、backlog（≥80% 判过载）、内核 `audit_lost` 累计与增量，以及最近真实事件时间和游标推进时间；**日志存在、auditd 进程存在或无事件均不再单独判健康**。`audit_lost`（内核事件丢失）与 `audit_log_gap_bytes`（日志轮转/读取缺口字节）分别上报，不再互相替代。`coverage` 按 `audit / process / file / network / proc_state / persistence` 模块给出 `configured / supported / effective / health / scope / gaps`，明确“没有发现异常 ≠ 没有攻击、没有能力观察 ≠ 安全”。可选 `--audit-probe`（配置 `audit_probe_enabled`）在允许测试的环境低频执行无害 `/bin/true <token>` 正向验证，确认测试事件真正从内核进入日志并可被 Agent 解析器还原；默认关闭，且不会推进 Agent 游标。
 - **采集可信度**：`collect_status.health` 区分 `healthy / partial / degraded / overloaded / unavailable` 并给出 `health_reasons`（未知 syscall、轮转缺口、队列丢弃、内核 audit lost、预算截断、WAL/spool 异常等），明确“没有发现异常 ≠ 没有攻击”。
 - **单次检测结果可信度**：`collect_status.confidence` 明确区分 `complete`（完整采集）/ `partial`（部分采集）/ `budget_skipped`（预算跳过：时间/数量/资源压力）/ `source_unavailable`（数据源不可用）/ `persist_failed`（发现了事件但尚未可靠保存），不把“未检查”解释成“安全”。

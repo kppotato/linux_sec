@@ -85,8 +85,8 @@ func TestIncidentPIDReuseAndUnconfirmedIdentity(t *testing.T) {
 func TestIncidentContainerInstanceIsolation(t *testing.T) {
 	tr := NewIncidentTracker("", "h1", "node-1", DefaultIncidentOptions())
 	t0 := time.Now()
-	c1 := &model.ContainerRef{ID: "cid-aaa", Name: "web", Runtime: "docker", Key: "docker|web"}
-	c2 := &model.ContainerRef{ID: "cid-bbb", Name: "web", Runtime: "docker", Key: "docker|web"}
+	c1 := &model.ContainerRef{ID: "cid-aaa", Name: "web", Runtime: "docker", Key: "docker|web", InstanceKey: "docker|cid-aaa"}
+	c2 := &model.ContainerRef{ID: "cid-bbb", Name: "web", Runtime: "docker", Key: "docker|web", InstanceKey: "docker|cid-bbb"}
 	key := model.ProcessKey{HostID: "h1", PID: 77, StartTime: 555}
 	ev := func(id string, c *model.ContainerRef, at time.Time) model.BehaviorEvent {
 		return model.BehaviorEvent{
@@ -103,6 +103,17 @@ func TestIncidentContainerInstanceIsolation(t *testing.T) {
 	}
 	if all[0].CorrelationKey != all[1].CorrelationKey {
 		t.Fatalf("不同实例仍应共享逻辑 CorrelationKey")
+	}
+	// 即使 ID 字段相同，InstanceKey 不同（如 Pod UID 变化）也必须隔离。
+	tr2 := NewIncidentTracker("", "h1", "node-1", DefaultIncidentOptions())
+	p1 := &model.ContainerRef{ID: "same-id", Name: "web", Runtime: "containerd", Key: "containerd|pod-1|web", InstanceKey: "containerd|pod-1|same-id"}
+	p2 := &model.ContainerRef{ID: "same-id", Name: "web", Runtime: "containerd", Key: "containerd|pod-2|web", InstanceKey: "containerd|pod-2|same-id"}
+	e1 := model.BehaviorEvent{EventID: "p1", Time: t0, Rule: "BEH-001", Severity: model.High, Title: "sh", Target: "sh", Container: p1}
+	e2 := model.BehaviorEvent{EventID: "p2", Time: t0.Add(time.Second), Rule: "BEH-001", Severity: model.High, Title: "sh", Target: "sh", Container: p2}
+	tr2.Feed([]model.BehaviorEvent{e1}, t0, true)
+	tr2.Feed([]model.BehaviorEvent{e2}, t0.Add(time.Second), true)
+	if len(tr2.List()) != 2 {
+		t.Fatalf("InstanceKey 不同不得合并: got %d", len(tr2.List()))
 	}
 }
 
