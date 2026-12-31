@@ -5,6 +5,7 @@ package config
 
 import (
 	"bufio"
+	"bytes"
 	"fmt"
 	"os"
 	"strconv"
@@ -13,6 +14,8 @@ import (
 
 // Config 巡检配置。
 type Config struct {
+	// ConfigVersion 配置版本号（用于签名校验后的单调递增/防回滚核对，默认 0 表示未启用版本核对）。
+	ConfigVersion int `yaml:"config_version"`
 	// RecentDays 判定“近期变更”的天数窗口，默认 7。
 	RecentDays int `yaml:"recent_days"`
 	// LogDays 日志回溯天数（仅用于提示），默认 7。
@@ -173,23 +176,27 @@ func Default() *Config {
 
 // Load 加载配置文件；路径不存在时返回默认配置与 nil 错误。
 func Load(path string) (*Config, error) {
-	cfg := Default()
 	if strings.TrimSpace(path) == "" {
-		return cfg, nil
+		return Default(), nil
 	}
-	f, err := os.Open(path)
+	data, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return cfg, nil
+			return Default(), nil
 		}
 		return nil, err
 	}
-	defer f.Close()
+	return Parse(data)
+}
 
+// Parse 从已读取的配置字节解析配置。
+// 与 Load 分离以便 Agent 对同一份字节先做签名校验再解析，避免验签与解析之间的 TOCTOU。
+func Parse(data []byte) (*Config, error) {
+	cfg := Default()
 	kv := map[string][]string{}
 	var serviceRoleLines []string
 	inServiceRoles := false
-	sc := bufio.NewScanner(f)
+	sc := bufio.NewScanner(bytes.NewReader(data))
 	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	currentKey := ""
 	for sc.Scan() {
@@ -266,6 +273,10 @@ func Load(path string) (*Config, error) {
 		}
 		v := vs[0]
 		switch k {
+		case "config_version":
+			if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+				cfg.ConfigVersion = n
+			}
 		case "recent_days":
 			if n, err := strconv.Atoi(v); err == nil && n > 0 {
 				cfg.RecentDays = n

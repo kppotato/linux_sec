@@ -76,6 +76,8 @@ type Options struct {
 	SensitiveBaselineFiles       string
 	InitSensitiveBaseline        bool
 	BaselineApprover             string
+	// ConfigPubKey 配置签名校验公钥文件（Ed25519；配置后必须提供 <config>.sig 且 config_version 单调递增）。
+	ConfigPubKey string
 	// ProcState 是否启用服务进程自身状态监测（maps/fd/status）。
 	ProcState bool
 	// Performance 是否启用资源预算与三态自适应降级。
@@ -132,6 +134,7 @@ func Execute(args []string) int {
 	fs.StringVar(&opt.SensitiveBaselineFiles, "sensitive-baseline-files", "", "敏感文件基线核验清单（逗号分隔；留空使用默认清单）")
 	fs.BoolVar(&opt.InitSensitiveBaseline, "init-sensitive-baseline", false, "按当前主机状态显式审批初始化敏感文件基线后退出（需配合 --baseline-approver）")
 	fs.StringVar(&opt.BaselineApprover, "baseline-approver", "", "敏感文件基线审批人（初始化必填；本地基线不等同于抗本机 root 篡改）")
+	fs.StringVar(&opt.ConfigPubKey, "config-pubkey", "", "配置签名校验公钥文件（Ed25519；启用后必须提供 <config>.sig 且 config_version 单调递增，拒绝回滚与同版本篡改）")
 	fs.BoolVar(&opt.ProcState, "proc-state", true, "启用服务进程自身状态监测（maps/fd/status：异常模块、内存马、身份变化）")
 	fs.BoolVar(&opt.Performance, "perf", true, "启用资源预算与三态自适应降级（normal/pressure/critical，压力下暂停非关键深检）")
 	fs.DurationVar(&opt.ProcStateInterval, "proc-state-interval", 0, "服务进程深度状态检查间隔（默认跟随 -interval；可独立降频）")
@@ -180,9 +183,10 @@ func Execute(args []string) int {
 		fmt.Fprintln(os.Stderr, "[agent] 警告: 配置了 TLS 参数但 --server 是 http:// 地址，TLS 参数不会生效")
 	}
 
-	scanCfg, err := config.Load(opt.ScanConfig)
+	// 配置信任校验：同一份字节先验签（可选）再解析，并执行 config_version 防回滚。
+	scanCfg, configTrust, err := config.LoadVerifiedConfig(opt.ScanConfig, opt.ConfigPubKey, opt.StateDir, time.Now())
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "[agent] 加载巡检配置失败: %v\n", err)
+		fmt.Fprintf(os.Stderr, "[agent] 配置信任校验失败（拒绝启动）: %v\n", err)
 		return 1
 	}
 	// 服务角色策略：默认只观察；仅命中精确、有期限且校验通过的例外才降级保留审计记录。
@@ -409,6 +413,9 @@ func Execute(args []string) int {
 	clockMon := newClockMonitor(root, opt.StateDir, 30*time.Second)
 	// Agent 自身安全自检：二进制/配置基线、重启、状态目录、上报阻断与模块降级。
 	selfMon := newSelfMonitor(opt.StateDir, agentID, "", opt.ScanConfig, 0)
+	if configTrust != nil {
+		selfMon.SetConfigTrust(configTrust.Version, configTrust.SignatureState, configTrust.Digest)
+	}
 	uploadTrack := &uploadTracker{}
 	// auditd 事件源（可选）：execve / 文件操作 / connect；持久化游标 + 轮转处理 + 后台 1s 增量消费。
 	var tailer *behavior.AuditTailer

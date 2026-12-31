@@ -48,12 +48,27 @@ type selfMonitor struct {
 	configPath string
 	interval   time.Duration
 
-	mu        sync.Mutex
-	lastCheck time.Time
-	state     model.SelfHealth
-	persisted selfMonitorState
-	loaded    bool
-	startTime uint64
+	mu              sync.Mutex
+	lastCheck       time.Time
+	state           model.SelfHealth
+	persisted       selfMonitorState
+	loaded          bool
+	startTime       uint64
+	configVersion   int
+	configSignature string
+	configDigest    string
+}
+
+// SetConfigTrust 注入启动时配置信任校验结果（版本、签名状态、摘要），随自身健康状态上报。
+func (m *selfMonitor) SetConfigTrust(version int, signature, digest string) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.configVersion = version
+	m.configSignature = signature
+	m.configDigest = digest
 }
 
 func newSelfMonitor(stateDir, agentID, binaryPath, configPath string, interval time.Duration) *selfMonitor {
@@ -143,6 +158,9 @@ func (m *selfMonitor) Observe(now time.Time, instanceID string, up uploadSnapsho
 		ProcessStartTime:     m.startTime,
 		BinaryPath:           m.binaryPath,
 		ConfigPath:           m.configPath,
+		ConfigVersion:        m.configVersion,
+		ConfigSignature:      m.configSignature,
+		ConfigDigest:         m.configDigest,
 		LastCheckAt:          now,
 		DegradedModules:      append([]string(nil), degradedModules...),
 		BinaryBaselineSHA256: m.persisted.BinaryBaselineSHA256,

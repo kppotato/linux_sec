@@ -108,6 +108,13 @@ func (s *Store) SaveReport(rep *model.AgentReport) (*model.ReportIndex, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	// 主机身份绑定：已有 Agent 档案的 machine_id 与本次上报不一致时拒绝，防止凭据跨主机挪用。
+	if existing, ok := s.agents[rep.AgentID]; ok {
+		if mid := strings.TrimSpace(rep.System.MachineID); mid != "" && existing.MachineID != "" && existing.MachineID != mid {
+			return nil, fmt.Errorf("主机身份不匹配：上报 machine_id 与已绑定值不一致，拒绝上报")
+		}
+	}
+
 	if err := os.MkdirAll(filepath.Dir(s.reportFile(rep.AgentID, rep.ReportID)), 0o755); err != nil {
 		return nil, err
 	}
@@ -137,6 +144,9 @@ func (s *Store) SaveReport(rep *model.AgentReport) (*model.ReportIndex, error) {
 	a.Events = rep.Events
 	a.LastSeen = rep.SentAt
 	a.ServerReceivedAt = now
+	if mid := strings.TrimSpace(rep.System.MachineID); mid != "" && a.MachineID == "" {
+		a.MachineID = mid
+	}
 	a.LastReportID = rep.ReportID
 	a.LastReportAt = rep.SentAt
 	a.LastScore = rep.Report.Score

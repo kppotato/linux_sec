@@ -272,6 +272,34 @@ func (s *AnomalyStore) flushFileLocked(agentID string) error {
 	return atomicWrite(s.anomalyPath(agentID), data)
 }
 
+// bindHostMachineID 将 Agent 身份与主机身份（machine-id）绑定：
+//   - 首次上报绑定并持久化；
+//   - 后续不一致时标记 mismatch 并拒绝更新（fail-closed），避免 Token 被挪用到其他主机；
+//   - 空 machine-id（旧 Agent/无法读取）不参与绑定，保持兼容但显式标记 unbound。
+func bindHostMachineID(h *model.HostState, machineID string) error {
+	mid := strings.TrimSpace(machineID)
+	if h == nil {
+		return nil
+	}
+	if mid == "" {
+		if h.IdentityState == "" {
+			h.IdentityState = "unbound"
+		}
+		return nil
+	}
+	if h.MachineID == "" {
+		h.MachineID = mid
+		h.IdentityState = "bound"
+		return nil
+	}
+	if h.MachineID != mid {
+		h.IdentityState = "mismatch"
+		return fmt.Errorf("主机身份不匹配：上报 machine_id 与已绑定值不一致，拒绝更新（需管理员核对并重新绑定）")
+	}
+	h.IdentityState = "bound"
+	return nil
+}
+
 // ApplyHeartbeat 更新主机在线状态与摘要（不产生异常记录）。
 func (s *AnomalyStore) ApplyHeartbeat(hb *model.Heartbeat) error {
 	if hb == nil || hb.AgentID == "" {
@@ -293,6 +321,10 @@ func (s *AnomalyStore) ApplyHeartbeat(hb *model.Heartbeat) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	h := s.hostLocked(hb.AgentID, now)
+	if err := bindHostMachineID(h, hb.System.MachineID); err != nil {
+		_ = s.flushHostLocked(hb.AgentID)
+		return err
+	}
 	if hb.Hostname != "" {
 		h.Hostname = hb.Hostname
 	}

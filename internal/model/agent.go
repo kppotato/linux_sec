@@ -45,6 +45,7 @@ type AgentInfo struct {
 	FirstSeen        time.Time   `json:"first_seen"`
 	LastSeen         time.Time   `json:"last_seen"`
 	ServerReceivedAt time.Time   `json:"server_received_at,omitempty"` // 服务端接收时间，独立于 Agent 本机时钟
+	MachineID        string      `json:"machine_id,omitempty"`         // 首次绑定的主机身份
 	LastReportID     string      `json:"last_report_id,omitempty"`
 	LastReportAt     time.Time   `json:"last_report_at,omitempty"`
 	LastScore        int         `json:"last_score"`

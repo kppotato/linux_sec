@@ -113,6 +113,8 @@ type HostState struct {
 	ReportedUnknownIncidents int            `json:"reported_unknown_incidents,omitempty"`
 	IncidentSnapshotVersion  uint64         `json:"incident_snapshot_version,omitempty"` // 与 incident 快照提交记录核对
 	HostSnapshotVersion      uint64         `json:"host_snapshot_version,omitempty"`     // 与 incident 快照配对的主机快照版本
+	MachineID                string         `json:"machine_id,omitempty"`                // 首次绑定的主机身份（/etc/machine-id）
+	IdentityState            string         `json:"identity_state,omitempty"`            // bound / unbound / mismatch
 	CollectDegraded          bool           `json:"collect_degraded,omitempty"`
 	CollectStatus            *CollectStatus `json:"collect_status,omitempty"`
 	SelfHealth               *SelfHealth    `json:"self_health,omitempty"`

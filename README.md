@@ -186,6 +186,7 @@ go build -o bin/linux_Sentinel_Sec .
 - **服务角色与短期例外**（`internal/config/service_roles.go`、`internal/behavior/servicepolicy.go`、`internal/agent/service_role_audit.go`）：`service_roles:` 采用与精简 YAML 解析器兼容的显式缩进块（支持行内/块列表），加载时严格校验并拒绝宽泛通配、无期限/超过 30 天例外、缺所有者/理由/时间、`0.0.0.0/0` 或仅用端口单值表达网络策略、非绝对路径/根目录等配置；可配置进程名、可执行路径、容器范围、允许子进程与命令特征、网络方向/协议/CIDR/端口、允许写入与动态库目录。**默认只观察**：未配置例外时不豁免任何事件，也绝不自动把新观察到的行为加入白名单；命中精确且未过期例外仅降一级并扣 20 分（最低 Low，保留完整证据与 `service_role_exception` 审计记录），BEH-029/032/033 永不降级。策略版本 + 规范化 SHA-256 摘要持久化核对，变更时产生 BEH-029 审计事件，`agent_health.service_roles` 暴露版本/摘要/生效与过期例外数及 `observe_only` 模式。
 - **事件时间可信度**（`internal/agent/clock.go`）：`collect_status.clock` 分别上报墙上时间、`/proc/uptime` 单调时钟、`boot_id`、时间同步来源与状态（仅 `systemd-timesyncd` 正向标记判 `synced`；仅检测到 chrony/ntpd 进程时明确为 `unknown`，不推定已同步）、墙上与单调增量偏差（>5s 判 `jump_detected`，同一 boot 内才判定，重启不误报）、Audit 事件时间相对本机时间滞后/超前（超前 >60s 判 `future_event_time`）。跳变或未来事件时间产生 BEH-034（10 分钟冷却）并使采集健康降级为 `partial`；行为事件带 `time_source`（`audit_ts` / `agent_wall` / `agent_monotonic`），服务端在主机状态中记录 `server_received_at` 与 `clock_skew_sec`，与 Agent `sent_at` 分离。
 - **Agent 自身安全检测与独立健康通道**（`internal/agent/selfcheck.go`）：首次启动记录二进制与配置文件 SHA-256 基线（二进制 ≤64MB、配置 ≤4MB 有界流式读取），后续与基线不一致产生 BEH-035（二进制/配置/状态目录/上报阻断），状态持续标记 `integrity_changed` 而非自动接受新基线；统计进程重启次数（实例 ID 变化）；检查 StateDir 是否为符号链接、Unix 语义下 world-writable 或不可写；主上报连续失败 ≥3 次标记 `upload_blocked`；汇总未生效/降级关键模块。`agent_health.self` 随采集健康上报，并通过独立轻量端点 `POST /api/v1/agent/health`（5s 超时客户端、≤64KB、不经过 WAL/Spool/异常/入侵链路）同步到服务端 `host.self_health` / `last_self_health_at`。边界：本地哈希基线无法抵抗可同时修改二进制与状态文件的本机 root；独立通道仍复用同一网络与凭据，网络整体阻断时无法送达，服务端可据 `last_self_health_at` 判断失联。
+- **配置签名、防回滚与主机身份绑定**：`--config-pubkey` 启用 Ed25519 分离签名（`<config>.sig`，base64/hex），Agent 对同一份配置字节先验签再解析（避免 TOCTOU）；`config_version` 单调递增并持久化摘要到 `state-dir/config-trust-state.json`，低版本回滚、同版本内容变化、信任状态损坏均拒绝启动；未启用签名但 `config_version>0` 时仍执行单调防回滚。服务端在心跳与报告中把 Agent 身份与主机 `machine_id` 绑定，首次绑定后不一致直接拒绝更新并标记 `identity_state=mismatch`（fail-closed）；空 `machine_id` 兼容旧 Agent 并标记 `unbound`。配置信任结果随 `agent_health.self`（`config_version` / `config_signature` / `config_digest`）上报。边界：本地信任状态无法抵抗可同时修改配置/签名/状态文件的本机 root，生产应配合只读或远端受控公钥。durable ACK 语义保持既有实现：仅当入侵事件快照、主机快照与提交记录均落盘后才返回 `ack: "durable"`。
 
 auditd 规则安装：
 
@@ -333,6 +334,7 @@ install -m 640 deploy/sentinel-audit.rules /etc/audit/rules.d/sentinel.rules && 
 | `--baseline-days` | - | 7 | 本地每日备份保留天数（0 关闭） |
 | `--full-report` | - | false | 同时上报完整报告到旧接口（调试用） |
 | `--config` | - | `config.yaml` | 巡检配置路径 |
+| `--config-pubkey` | - | 空 | 配置签名校验公钥（Ed25519，32 字节/hex/base64/PEM）；启用后必须提供 `<config>.sig` 且 `config_version` 单调递增，拒绝回滚与同版本篡改 |
 | `--tags` | `SENTINEL_TAGS` | 空 | 自定义标签，逗号分隔 |
 | `--no-docker-api` / `--no-container-scan` | - | false | 关闭 Docker API / 关闭容器发现 |
 | `--proc-watch` / `--proc-watch-interval` | - | true / `10s` | 进程树实时监控与快照间隔（高负载自动退避至 60s） |
@@ -369,6 +371,7 @@ install -m 640 deploy/sentinel-audit.rules /etc/audit/rules.d/sentinel.rules && 
 
 | 分组 | 配置项（默认值） |
 |---|---|
+| 配置信任 | `config_version: 1`（单调递增；启用 `--config-pubkey` 时必填，回滚或同版本内容变化拒绝启动） |
 | 行为与入侵节点 | `dedup_window_min: 5`、`quiet_after_min: 15`、`incident_window_sec: 60`、`audit_log: /var/log/audit/audit.log`、`audit_enabled: true`、`proc_state_enabled: true`、`max_events_per_container_per_min: 20`、`sensitive_baseline_enabled: false`、`sensitive_baseline_interval_sec: 60`、`sensitive_baseline_files: []`、`service_roles_version: v1`、`service_roles: []`（默认只观察；精确短期例外格式见 `config.yaml` 注释） |
 | 资源预算 | `performance_enabled: true`、`max_proc_scan_ms: 150`、`max_proc_scan: 2000`、`pressure_rss_mb: 120`、`critical_rss_mb: 200`、`max_spool_per_round: 64`、`max_memory_mb: 128`、`max_memory_percent: 2` |
 | 服务进程深检 | `max_proc_state_procs: 64`、`max_proc_maps_bytes: 1048576`、`max_proc_fds: 512`、`max_workers: 2` |

@@ -137,3 +137,21 @@ func TestDegradedModuleNamesBounded(t *testing.T) {
 		t.Fatalf("应汇总未生效模块与 Audit 状态: %v", got)
 	}
 }
+
+func TestSelfMonitorExposesConfigTrust(t *testing.T) {
+	dir := t.TempDir()
+	stateDir := filepath.Join(dir, "state")
+	if err := os.MkdirAll(stateDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(dir, "agent-bin")
+	if err := os.WriteFile(bin, []byte("bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	m := newSelfMonitor(stateDir, "host-trust", bin, "", time.Second)
+	m.SetConfigTrust(4, "valid", "deadbeef")
+	st, _ := m.Observe(time.Now(), "inst-1", uploadSnapshot{State: "ok"}, nil)
+	if st.ConfigVersion != 4 || st.ConfigSignature != "valid" || st.ConfigDigest != "deadbeef" {
+		t.Fatalf("自身健康状态应包含配置信任校验结果: %+v", st)
+	}
+}

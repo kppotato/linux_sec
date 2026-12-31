@@ -415,7 +415,10 @@ type SelfHealth struct {
 	ConfigPath              string    `json:"config_path,omitempty"`
 	ConfigSHA256            string    `json:"config_sha256,omitempty"`
 	ConfigBaselineSHA256    string    `json:"config_baseline_sha256,omitempty"`
-	ConfigState             string    `json:"config_state,omitempty"`    // none / first_seen / unchanged / changed / unknown
+	ConfigState             string    `json:"config_state,omitempty"` // none / first_seen / unchanged / changed / unknown
+	ConfigVersion           int       `json:"config_version,omitempty"`
+	ConfigSignature         string    `json:"config_signature,omitempty"` // not_configured / valid
+	ConfigDigest            string    `json:"config_digest,omitempty"`
 	StateDirState           string    `json:"state_dir_state,omitempty"` // ok / world_writable / symlink / not_writable / unknown
 	UploadState             string    `json:"upload_state,omitempty"`    // ok / failing / blocked / unknown
 	ConsecutivePushFailures int       `json:"consecutive_push_failures,omitempty"`
