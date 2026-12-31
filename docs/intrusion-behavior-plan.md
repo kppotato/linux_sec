@@ -613,7 +613,9 @@ Nginx 容器（CorrelationKey 固定）
 | `internal/server/anomaly_store.go` | Incident 存储、`event_id` 幂等、信号追加、状态历史、保留策略 |
 | `internal/server/server.go` | 新增 `/api/v1/agent/incident`、`/api/v1/incidents*`、关闭接口 |
 | `internal/web/index.html` | 入侵节点面板、时间线、采集健康状态条、历史入侵折叠 |
-| `internal/config/config.go`、`config.yaml` | 新增 `behavior:` 与 `audit:` 配置段：采集间隔、墓碑 TTL、窗口、去重窗口、限流阈值、监控路径、白名单、基线开关 |
+| `internal/config/config.go`、`config.yaml` | 新增 `behavior:` 与 `audit:` 配置段：采集间隔、墓碑 TTL、窗口、去重窗口、限流阈值、监控路径、白名单、基线开关；`service_roles:` 显式缩进块（兼容精简 YAML 子集）配置精确服务角色与 ≤30 天短期例外，加载时校验并计算规范化摘要 |
+| `internal/behavior/servicepolicy.go`（新增） | 服务角色例外评估：默认只观察，不自动加白；命中精确且未过期例外仅降一级/扣 20 分并保留 `service_role_exception` 证据；BEH-029/032/033 永不降级 |
+| `internal/agent/service_role_audit.go`（新增） | 服务角色策略版本/摘要状态持久化与配置变更审计（产生 BEH-029 事件） |
 | `deploy/` | 新增 auditd 规则模板 `sentinel-audit.rules` 与安装说明 |
 | `internal/agent/anomaly_test.go`、`behavior/*_test.go`、`server/server_test.go` | 新增场景测试（第 8 节） |
 

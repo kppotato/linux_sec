@@ -59,6 +59,31 @@ sensitive_baseline_interval_sec: 60
 # 参与基线核验的敏感文件清单（留空使用默认清单）
 sensitive_baseline_files: []
 
+# ---------------- 服务角色与短期例外（默认只观察） ----------------
+# 默认空：不豁免任何事件，仅观察与告警；不自动把新观察到的行为加入白名单。
+# 例外必须精确（禁止通配符/全网 CIDR/单端口策略）、有所有者/理由/创建与过期时间（有效期 ≤30 天），
+# 命中后仅降级保留审计记录（最低 Low，不删除事件）；BEH-029/032/033 永不降级。
+# 配置变更通过版本 + 规范化摘要审计，变更时产生 BEH-029 事件。
+service_roles_version: v1
+service_roles: []
+# 示例（取消注释并按实际环境修改；当前精简解析器支持该缩进块与行内/块列表）：
+# service_roles:
+#   - name: nginx
+#     process_names: [nginx, openresty]
+#     exec_paths: [/usr/sbin/nginx]
+#     container_scope: docker|prod|nginx
+#     allowed_children: [nginx, php-fpm]
+#     allowed_command_patterns: ["nginx -s reload"]
+#     allowed_network: [outbound:tcp:10.0.0.0/8:443]
+#     allowed_write_dirs:
+#       - /var/log/nginx
+#     allowed_lib_dirs: [/usr/lib/nginx/modules]
+#     exception_owner: ops-team
+#     exception_reason: TLS 上游迁移窗口
+#     exception_created_at: 2026-12-31T00:00:00Z
+#     exception_expires_at: 2027-01-07T00:00:00Z
+#     version: r1
+
 # ---------------- 性能保护与自适应降级（P0） ----------------
 # 是否启用资源预算与三态降级（normal / pressure / critical）
 performance_enabled: true

@@ -388,6 +388,18 @@ type AgentHealth struct {
 	IncidentBatchLockReason string `json:"incident_batch_lock_reason,omitempty"`
 	// SensitiveBaseline 敏感文件完整性基线状态；未审批初始化时明确为 uninitialized，不表示"未篡改"。
 	SensitiveBaseline *SensitiveBaselineStatus `json:"sensitive_baseline,omitempty"`
+	// ServiceRoles 服务角色与短期例外策略状态（版本、摘要、生效/过期例外数）。
+	ServiceRoles *ServiceRoleStatus `json:"service_roles,omitempty"`
+}
+
+// ServiceRoleStatus 服务角色策略状态。
+type ServiceRoleStatus struct {
+	Version           string `json:"version"`
+	Digest            string `json:"digest,omitempty"`
+	Roles             int    `json:"roles,omitempty"`
+	ActiveExceptions  int    `json:"active_exceptions,omitempty"`
+	ExpiredExceptions int    `json:"expired_exceptions,omitempty"`
+	Mode              string `json:"mode"` // observe_only（默认只观察，命中精确短期例外仅降级保留审计记录）
 }
 
 // SensitiveBaselineStatus 敏感文件完整性基线核验状态。

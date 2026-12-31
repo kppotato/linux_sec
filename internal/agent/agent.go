@@ -185,6 +185,8 @@ func Execute(args []string) int {
 		fmt.Fprintf(os.Stderr, "[agent] 加载巡检配置失败: %v\n", err)
 		return 1
 	}
+	// 服务角色策略：默认只观察；仅命中精确、有期限且校验通过的例外才降级保留审计记录。
+	servicePolicy := behavior.NewServicePolicy(scanCfg.ServiceRoles)
 
 	// Agent ID：参数 > 状态文件 > 生成并持久化。
 	if err := os.MkdirAll(opt.StateDir, 0o755); err != nil {
@@ -530,6 +532,25 @@ func Execute(args []string) int {
 			rep.Events = append(rep.Events, baseEvents...)
 			fmt.Printf("[agent][INTEGRITY] 敏感文件完整性基线偏离: %v\n", baseStatus.Mismatches)
 		}
+		// 服务角色短期例外：命中仅降级保留审计记录，绝不删除事件或自动加白。
+		servicePolicy.Apply(rep.Events, now)
+		srChanged, srOldVer, srOldDigest, srErr := observeServiceRoleConfig(opt.StateDir, scanCfg.ServiceRolesVersion, scanCfg.ServiceRolesDigest, now)
+		if srErr != nil {
+			fmt.Fprintf(os.Stderr, "[agent][INTEGRITY] 服务角色策略状态记录失败: %v\n", srErr)
+		} else if srChanged {
+			rep.Events = append(rep.Events, serviceRoleConfigChangeEvent(agentID, scanCfg.ServiceRolesVersion, scanCfg.ServiceRolesDigest, srOldVer, srOldDigest, now))
+			fmt.Printf("[agent][INTEGRITY] 服务角色策略配置变更: %s(%s) -> %s(%s)\n",
+				srOldVer, shortDigest(srOldDigest), scanCfg.ServiceRolesVersion, shortDigest(scanCfg.ServiceRolesDigest))
+		}
+		srActive, srExpired := servicePolicy.Status(now)
+		srStatus := &model.ServiceRoleStatus{
+			Version:           scanCfg.ServiceRolesVersion,
+			Digest:            scanCfg.ServiceRolesDigest,
+			Roles:             len(scanCfg.ServiceRoles),
+			ActiveExceptions:  srActive,
+			ExpiredExceptions: srExpired,
+			Mode:              "observe_only",
+		}
 		// 采集自身性能指标并更新三态模式（带滞回）。
 		scanDur, scanCount, scanTruncated := eng.ScanStats()
 		queueLen, queueCap, queueDropped, _ := pump.QueueStats()
@@ -638,6 +659,7 @@ func Execute(args []string) int {
 			BatchLocked:        batchLocked,
 			BatchLockReason:    batchLockReason,
 		}, &baseStatus)
+		status.AgentHealth.ServiceRoles = srStatus
 		deepSkippedThisRound := procRes.Truncated || procRes.Partial || deepSkipped > lastDeepSkipped
 		EvaluateCollectHealth(&status, perf, scanTruncated, deepSkippedThisRound)
 		lastDeepSkipped = deepSkipped
@@ -882,6 +904,7 @@ func Execute(args []string) int {
 				BatchSeq:           batchSeq,
 				BatchLastError:     batchLastErr,
 			}, &baseStatus)
+			status.AgentHealth.ServiceRoles = srStatus
 			EvaluateCollectHealth(&status, perf, scanTruncated, deepSkippedThisRound)
 			rep.CollectStatus = &status
 			hb.CollectStatus = &status

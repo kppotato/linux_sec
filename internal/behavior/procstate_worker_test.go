@@ -67,8 +67,12 @@ func TestProcStateWorkerPoolMatchesSequential(t *testing.T) {
 	root := fsutil.NewRoot(dir)
 	optSeq := DefaultProcStateOptions()
 	optSeq.MaxWorkers = 1
+	// 本测试校验并发 worker 池与串行扫描的语义/计数一致性，不校验单进程 100ms 延迟上限；
+	// 在 Windows 开发机磁盘抖动时 100ms 上限会让单个进程偶发超时，放宽以避免测试误报（生产默认仍为 100ms）。
+	optSeq.PerProcMax = 5 * time.Second
 	optPar := DefaultProcStateOptions()
 	optPar.MaxWorkers = 4
+	optPar.PerProcMax = 5 * time.Second
 	wSeq := NewProcStateWatcherWithOptions(optSeq)
 	wPar := NewProcStateWatcherWithOptions(optPar)
 	t0 := time.Now()

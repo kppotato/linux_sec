@@ -43,6 +43,12 @@ type Config struct {
 	Behavior BehaviorConfig `yaml:"behavior"`
 	// Performance 性能保护与自适应降级参数（P0）。
 	Performance PerformanceConfig `yaml:"performance"`
+	// ServiceRoles 可配置服务角色与短期例外（默认空：只观察不豁免）。
+	ServiceRoles []ServiceRoleConfig `yaml:"service_roles"`
+	// ServiceRolesVersion 服务角色策略版本（默认 v1）。
+	ServiceRolesVersion string `yaml:"service_roles_version"`
+	// ServiceRolesDigest 服务角色策略规范化摘要（配置变更审计）。
+	ServiceRolesDigest string `yaml:"-"`
 }
 
 // PerformanceConfig 性能保护参数。
@@ -140,6 +146,7 @@ func Default() *Config {
 			SensitiveBaselineEnabled:     false,
 			SensitiveBaselineIntervalSec: 60,
 		},
+		ServiceRolesVersion: serviceRolesDigestVersion,
 		Performance: PerformanceConfig{
 			Enabled:              true,
 			MaxProcScanMS:        150,
@@ -180,14 +187,32 @@ func Load(path string) (*Config, error) {
 	defer f.Close()
 
 	kv := map[string][]string{}
+	var serviceRoleLines []string
+	inServiceRoles := false
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	currentKey := ""
 	for sc.Scan() {
 		raw := sc.Text()
+		indent := len(raw) - len(strings.TrimLeft(raw, " \t"))
 		line := strings.TrimSpace(stripComment(raw))
 		if line == "" {
 			continue
+		}
+		if indent == 0 {
+			inServiceRoles = line == "service_roles:" || strings.HasPrefix(line, "service_roles: ")
+			if inServiceRoles {
+				currentKey = ""
+				continue
+			}
+		}
+		if inServiceRoles {
+			if indent == 0 {
+				inServiceRoles = false
+			} else {
+				serviceRoleLines = append(serviceRoleLines, raw)
+				continue
+			}
 		}
 		if strings.HasPrefix(line, "- ") || line == "-" {
 			if currentKey == "" {
@@ -224,6 +249,15 @@ func Load(path string) (*Config, error) {
 	}
 	if err := sc.Err(); err != nil {
 		return nil, err
+	}
+	roles, err := parseServiceRoles(serviceRoleLines)
+	if err != nil {
+		return nil, fmt.Errorf("service_roles 配置校验失败: %w", err)
+	}
+	cfg.ServiceRoles = roles
+	cfg.ServiceRolesDigest = ServiceRolesDigest(roles)
+	if v := kv["service_roles_version"]; len(v) > 0 && strings.TrimSpace(v[0]) != "" {
+		cfg.ServiceRolesVersion = strings.TrimSpace(v[0])
 	}
 
 	for k, vs := range kv {
