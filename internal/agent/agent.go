@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"syscall"
@@ -61,6 +62,14 @@ type Options struct {
 	AuditLog string
 	// AuditEnabled 是否启用 auditd 事件采集（无日志时自动降级）。
 	AuditEnabled bool
+	// AuditRulesFile 受控 Audit 规则清单路径。
+	AuditRulesFile string
+	// AuditHealthIntervalSec 有效规则/内核 Audit 状态核验周期（秒）。
+	AuditHealthIntervalSec int
+	// AuditProbeEnabled 是否启用受控端到端采集验证。
+	AuditProbeEnabled bool
+	// AuditProbeIntervalSec 受控端到端采集验证周期（秒）。
+	AuditProbeIntervalSec int
 	// ProcState 是否启用服务进程自身状态监测（maps/fd/status）。
 	ProcState bool
 	// Performance 是否启用资源预算与三态自适应降级。
@@ -108,6 +117,10 @@ func Execute(args []string) int {
 	fs.BoolVar(&opt.FullReport, "full-report", false, "同时上报完整巡检报告到旧接口（调试用；默认只上报心跳与异常事件）")
 	fs.StringVar(&opt.AuditLog, "audit-log", envOr("SENTINEL_AUDIT_LOG", ""), "auditd 日志路径（默认取 config.yaml 的 behavior.audit_log，缺省 /var/log/audit/audit.log）")
 	fs.BoolVar(&opt.AuditEnabled, "audit", true, "启用 auditd 事件采集（execve/文件/connect；日志不可用时自动降级）")
+	fs.StringVar(&opt.AuditRulesFile, "audit-rules-file", "", "受控 Audit 规则清单路径（默认取 config.yaml 的 behavior.audit_rules_file）")
+	fs.IntVar(&opt.AuditHealthIntervalSec, "audit-health-interval", 0, "有效规则与内核 Audit 状态核验周期（秒，默认 15）")
+	fs.BoolVar(&opt.AuditProbeEnabled, "audit-probe", false, "启用受控端到端 Audit 采集验证（默认关闭；仅执行无害测试事件）")
+	fs.IntVar(&opt.AuditProbeIntervalSec, "audit-probe-interval", 0, "受控端到端 Audit 采集验证周期（秒，默认 300）")
 	fs.BoolVar(&opt.ProcState, "proc-state", true, "启用服务进程自身状态监测（maps/fd/status：异常模块、内存马、身份变化）")
 	fs.BoolVar(&opt.Performance, "perf", true, "启用资源预算与三态自适应降级（normal/pressure/critical，压力下暂停非关键深检）")
 	fs.DurationVar(&opt.ProcStateInterval, "proc-state-interval", 0, "服务进程深度状态检查间隔（默认跟随 -interval；可独立降频）")
@@ -252,6 +265,16 @@ func Execute(args []string) int {
 	if opt.AuditLog == "" {
 		opt.AuditLog = scanCfg.Behavior.AuditLog
 	}
+	if opt.AuditRulesFile == "" {
+		opt.AuditRulesFile = scanCfg.Behavior.AuditRulesFile
+	}
+	if opt.AuditHealthIntervalSec <= 0 {
+		opt.AuditHealthIntervalSec = scanCfg.Behavior.AuditHealthIntervalSec
+	}
+	if opt.AuditProbeIntervalSec <= 0 {
+		opt.AuditProbeIntervalSec = scanCfg.Behavior.AuditProbeIntervalSec
+	}
+	opt.AuditProbeEnabled = opt.AuditProbeEnabled || scanCfg.Behavior.AuditProbeEnabled
 	if !scanCfg.Behavior.AuditEnabled {
 		opt.AuditEnabled = false
 	}
@@ -338,6 +361,11 @@ func Execute(args []string) int {
 		go watchProcs(ctx, root, eng, opt.ProcWatchInterval, opt.Verbose, rm)
 	}
 
+	// Audit 健康核验：有效规则、内核状态、backlog/lost 与可选端到端正向验证。
+	auditMon := newAuditHealthMonitor(root, opt.AuditRulesFile,
+		time.Duration(opt.AuditHealthIntervalSec)*time.Second,
+		time.Duration(opt.AuditProbeIntervalSec)*time.Second,
+		opt.AuditProbeEnabled)
 	// auditd 事件源（可选）：execve / 文件操作 / connect；持久化游标 + 轮转处理 + 后台 1s 增量消费。
 	var tailer *behavior.AuditTailer
 	var pump *auditPump
@@ -403,39 +431,52 @@ func Execute(args []string) int {
 
 		// 0) 采集健康状态 + auditd 事件（后台队列）+ 服务进程自身状态（统一并入本轮行为事件）。
 		status := buildCollectStatus(root, tailer, opt, now)
+		if status.Audit == nil {
+			status.Audit = &model.AuditHealth{
+				State:        auditStateFromSource(status.AuditSource.State),
+				Reason:       status.AuditSource.Reason,
+				Architecture: runtime.GOARCH,
+			}
+		}
 		if pump != nil {
 			if opt.Once {
 				pump.pollOnce()
 			}
 			rep.Events = append(rep.Events, pump.Drain()...)
-			if evs, ok, reason := pump.Status(); ok {
-				srcState := "ok"
-				if reason != "" {
-					srcState = "partial" // 存在未知 syscall/轮转缺口/队列丢弃，检测能力局部下降
-				}
-				status.AuditSource = model.SourceStatus{State: srcState, Events: evs, LastEvent: now, Reason: reason}
-				status.FileSource = model.SourceStatus{State: srcState, Events: evs, LastEvent: now, Reason: reason}
-				status.NetworkSource = model.SourceStatus{State: srcState, Events: evs, LastEvent: now, Reason: reason}
-			} else {
-				if reason == "" {
-					reason = "audit 采集异常"
-				}
-				status.AuditSource = model.SourceStatus{State: "unavailable", Reason: reason}
-				status.FileSource = model.SourceStatus{State: "unavailable", Reason: reason}
-				status.NetworkSource = model.SourceStatus{State: "unavailable", Reason: reason}
-			}
 			status.LostEvents += pump.LostBytes()
+			ah := auditMon.Observe(now, tailer, pump, status.LostEvents)
+			status.Audit = &ah
+			evs, ok, reason := pump.Status()
+			srcState, srcReason := auditSourceState(ah)
+			if !ok {
+				srcState = "unavailable"
+				appendAuditReason(&srcReason, reason)
+			} else if reason != "" {
+				if srcState == "ok" {
+					srcState = "partial"
+				}
+				appendAuditReason(&srcReason, reason)
+			}
+			status.AuditSource = model.SourceStatus{State: srcState, Events: evs, LastEvent: ah.LastEventAt, Reason: srcReason}
+			status.FileSource = model.SourceStatus{State: srcState, Events: evs, LastEvent: ah.LastEventAt, Reason: srcReason}
+			status.NetworkSource = model.SourceStatus{State: srcState, Events: evs, LastEvent: ah.LastEventAt, Reason: srcReason}
 			// audit 事件完整率：超时未完整 / 缓存淘汰事件不得当作完整事件，单独统计上报。
 			if as := tailer.AssemblyStats(); as.ExpiredPending > 0 || as.EvictedPending > 0 {
 				status.AuditIncompleteEvents = as.ExpiredPending
 				status.AuditEvictedEvents = as.EvictedPending
-				evs := status.AuditSource.Events
 				if total := evs + as.ExpiredPending + as.EvictedPending; total > 0 {
 					status.AuditCompleteRatio = float64(evs) / float64(total)
 				}
 			} else {
 				status.AuditCompleteRatio = 1
 			}
+		} else if opt.AuditEnabled && root.IsLive() {
+			ah := auditMon.Observe(now, tailer, pump, status.LostEvents)
+			status.Audit = &ah
+			srcState, srcReason := auditSourceState(ah)
+			status.AuditSource = model.SourceStatus{State: srcState, Reason: srcReason}
+			status.FileSource = model.SourceStatus{State: srcState, Reason: srcReason}
+			status.NetworkSource = model.SourceStatus{State: srcState, Reason: srcReason}
 		}
 		if opt.ProcState && root.IsLive() && defaultBackground.Allow(bgTaskDeepScan) && now.Sub(lastProcStateAt) >= procStateInterval {
 			lastProcStateAt = now
@@ -449,7 +490,8 @@ func Execute(args []string) int {
 		// 采集自身性能指标并更新三态模式（带滞回）。
 		scanDur, scanCount, scanTruncated := eng.ScanStats()
 		queueLen, queueCap, queueDropped, _ := pump.QueueStats()
-		auditLost := status.LostEvents
+		// 内核 audit_lost 由 ResourceManager 从 /proc/sys/kernel/audit_lost 读取，
+		// 不再把 audit 日志轮转缺口字节计入内核丢失事件；二者分别上报。
 		deepSkipped := procWatcher.Skipped()
 		procRes := procWatcher.ScanResult()
 		rel := pump.ReliabilityStats()
@@ -489,7 +531,7 @@ func Execute(args []string) int {
 		bgInFlight, bgMaxTaskMS, bgCrossGen := defaultBackground.IOStats()
 		// 周期触发冷却表过期项清理并统计容量/有效冷却/近期淘汰（不常驻额外 goroutine）。
 		cdCapacity, cdActive, cdRecent5M, cdLastAt := QuarantineCooldownStats()
-		perf := rm.SampleWithProfile(now, queueLen, queueCap, queueDropped, 0, auditLost,
+		perf := rm.SampleWithProfile(now, queueLen, queueCap, queueDropped, 0, 0,
 			scanDur, scanCount, deepSkipped, SampleProfile{
 				QuarantineCooldownFS:           cdActive,
 				QuarantineCooldownEvictions:    QuarantineCooldownEvictions(),
@@ -527,10 +569,19 @@ func Execute(args []string) int {
 				HighAcked:                      rel.HighAcked,
 				HighLost:                       rel.HighLost,
 				LowLost:                        rel.LowLost,
+				AuditLogGapBytes:               status.LostEvents,
 			})
+		if status.Audit != nil {
+			perf.AuditLostDelta = status.Audit.LostDelta
+		}
 		// 采样后同步最新资源模式到统一后台调度器（下一轮生效：CRITICAL 暂停非关键任务）。
 		defaultBackground.SetMode(rm.Mode())
 		status.Perf = perf
+		var auditHealthView model.AuditHealth
+		if status.Audit != nil {
+			auditHealthView = *status.Audit
+		}
+		status.Coverage = buildModuleCoverage(now, root, opt, status, auditHealthView, procRes)
 		status.AgentHealth = buildAgentHealth(now, opt, tailer, pump, procRes, rm, incidentSeqStatus{
 			InstanceID:         agentInstanceID,
 			LastSeq:            incBatchSeq,

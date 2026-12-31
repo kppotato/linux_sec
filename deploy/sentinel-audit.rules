@@ -9,6 +9,8 @@
 -a always,exit -F arch=b64 -S execve -F key=sentinel_exec
 -a always,exit -F arch=b32 -S execve -F key=sentinel_exec
 -a always,exit -F arch=b64 -S execveat -F key=sentinel_exec
+# aarch64 原生 ABI（arm64 主机；auditctl 也接受 arch=c00000b7）
+-a always,exit -F arch=c00000b7 -S execve,execveat -F key=sentinel_exec
 
 # ---------- 文件操作事件（高价值路径，写入/属性修改） ----------
 -w /etc/passwd -p wa -k sentinel_file
@@ -44,3 +46,5 @@
 -a always,exit -F arch=b64 -S accept4 -F key=sentinel_net
 -a always,exit -F arch=b64 -S bind -F key=sentinel_net
 -a always,exit -F arch=b32 -S bind -F key=sentinel_net
+# aarch64 原生 ABI（arm64 主机）
+-a always,exit -F arch=c00000b7 -S connect,accept,accept4,bind -F key=sentinel_net

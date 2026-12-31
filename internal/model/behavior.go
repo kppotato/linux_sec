@@ -251,6 +251,8 @@ type PerfStatus struct {
 	AuditBacklog                    int64            `json:"audit_backlog,omitempty"`
 	AuditBacklogLimit               int64            `json:"audit_backlog_limit,omitempty"`
 	AuditLost                       int64            `json:"audit_lost_total,omitempty"`
+	AuditLostDelta                  int64            `json:"audit_lost_delta,omitempty"`
+	AuditLogGapBytes                int64            `json:"audit_log_gap_bytes,omitempty"` // 日志轮转/读取缺口字节，非内核 lost 事件
 	ProcScanDurationMS              int64            `json:"proc_scan_duration_ms,omitempty"`
 	ProcScanMaxMS                   int64            `json:"proc_scan_max_ms,omitempty"`
 	ProcScanCount                   int              `json:"proc_scan_count,omitempty"`
@@ -367,6 +369,48 @@ type AgentHealth struct {
 	IncidentBatchLockReason string `json:"incident_batch_lock_reason,omitempty"`
 }
 
+// AuditHealth Audit 数据源的真实性与端到端采集健康状态。
+// 不使用单一 ok 表达内核、规则、日志、读取与验证链路的全部状态。
+type AuditHealth struct {
+	State               string    `json:"state"` // healthy / partial / unavailable / overloaded / tampered / unknown / disabled
+	Reason              string    `json:"reason,omitempty"`
+	KernelEnabled       bool      `json:"kernel_enabled"`
+	AuditdRunning       bool      `json:"auditd_running"`
+	RuleSetVersion      string    `json:"rule_set_version,omitempty"`
+	Architecture        string    `json:"architecture,omitempty"`
+	ExpectedRules       int       `json:"expected_rules,omitempty"`
+	MatchedRules        int       `json:"matched_rules,omitempty"`
+	MissingRules        []string  `json:"missing_rules,omitempty"`
+	ConflictingRules    []string  `json:"conflicting_rules,omitempty"`
+	NeverRules          []string  `json:"never_rules,omitempty"`
+	Backlog             int64     `json:"backlog,omitempty"`
+	BacklogLimit        int64     `json:"backlog_limit,omitempty"`
+	LostTotal           int64     `json:"lost_total,omitempty"`
+	LostDelta           int64     `json:"lost_delta,omitempty"`
+	LogGapBytes         int64     `json:"log_gap_bytes,omitempty"`
+	LastCheckAt         time.Time `json:"last_check_at,omitempty"`
+	LastReadAt          time.Time `json:"last_read_at,omitempty"`
+	LastEventAt         time.Time `json:"last_event_at,omitempty"`
+	LastCursorAdvanceAt time.Time `json:"last_cursor_advance_at,omitempty"`
+	CursorOffset        int64     `json:"cursor_offset,omitempty"`
+	ProbeState          string    `json:"probe_state,omitempty"` // disabled / not_due / passed / failed / unknown
+	ProbeReason         string    `json:"probe_reason,omitempty"`
+	LastProbeAt         time.Time `json:"last_probe_at,omitempty"`
+}
+
+// ModuleCoverage 单个检测模块的能力与覆盖情况。
+// 区分已配置、系统支持、实际生效和本轮成功采集，防止把“未检查”表达成“安全”。
+type ModuleCoverage struct {
+	Module        string    `json:"module"`
+	Configured    bool      `json:"configured"`
+	Supported     bool      `json:"supported"`
+	Effective     bool      `json:"effective"`
+	Health        string    `json:"health"` // healthy / partial / degraded / overloaded / unavailable / disabled / unknown
+	Scope         string    `json:"scope,omitempty"`
+	Gaps          []string  `json:"gaps,omitempty"`
+	LastSuccessAt time.Time `json:"last_success_at,omitempty"`
+}
+
 // CollectStatus 统一采集健康状态（随心跳上报）。
 type CollectStatus struct {
 	ProcessSource SourceStatus `json:"process_source"`
@@ -383,12 +427,14 @@ type CollectStatus struct {
 	AgentHealth *AgentHealth `json:"agent_health,omitempty"` // Agent 自身采集能力健康状态
 	LostEvents  int64        `json:"lost_events"`
 	// AuditCompleteRatio 本轮 audit 事件完整率估算（已组装事件 / (已组装事件 + 超时未完整 + 容量淘汰)），1 表示全部完整。
-	AuditCompleteRatio    float64     `json:"audit_complete_ratio,omitempty"`
-	AuditIncompleteEvents int64       `json:"audit_incomplete_events,omitempty"` // 等待 EOE 超时后按不完整输出的事件数
-	AuditEvictedEvents    int64       `json:"audit_evicted_events,omitempty"`    // 组装缓存满被淘汰的未完成事件数
-	IncidentOverflow      int         `json:"incident_overflow,omitempty"`       // 超过本地节点上限的未关闭入侵节点数（不静默删除）
-	Perf                  *PerfStatus `json:"perf,omitempty"`                    // Agent 自身性能与资源预算状态
-	LastSuccess           time.Time   `json:"last_success_time"`
+	AuditCompleteRatio    float64          `json:"audit_complete_ratio,omitempty"`
+	AuditIncompleteEvents int64            `json:"audit_incomplete_events,omitempty"` // 等待 EOE 超时后按不完整输出的事件数
+	AuditEvictedEvents    int64            `json:"audit_evicted_events,omitempty"`    // 组装缓存满被淘汰的未完成事件数
+	IncidentOverflow      int              `json:"incident_overflow,omitempty"`       // 超过本地节点上限的未关闭入侵节点数（不静默删除）
+	Audit                 *AuditHealth     `json:"audit,omitempty"`                   // Audit 真实性与端到端采集验证结果
+	Coverage              []ModuleCoverage `json:"coverage,omitempty"`                // 各检测模块能力/覆盖报告
+	Perf                  *PerfStatus      `json:"perf,omitempty"`                    // Agent 自身性能与资源预算状态
+	LastSuccess           time.Time        `json:"last_success_time"`
 }
 
 // DegradedNow 判断当前是否处于"采集不完整、无法判断"状态。

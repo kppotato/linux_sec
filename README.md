@@ -177,6 +177,7 @@ go build -o bin/linux_Sentinel_Sec .
   - **服务进程自身状态**（`procstate.go`）：仅对 Web/DB/缓存/中间件进程限量读取 `maps/fd/fdinfo/status`，发现异常 `.so`、可执行匿名映射/memfd、运行期身份/权限变化、写模式敏感文件；JIT 运行时（Java/V8/PHP）匿名可执行映射不误报 BEH-024。
 - **规则体系**（`internal/behavior/rules.go`，BEH-001~031）：覆盖 Web/数据库服务派生 Shell、下载执行、解释器内联代码、可写目录执行、已删除 exe、反弹 Shell/挖矿、容器逃逸、隧道代理、Web 目录脚本落地、持久化篡改等；auditd 与 `/proc` 快照按 `EventID` 与完整 `ProcessKey` 去重并优先保留 auditd 精确证据。
 - **入侵节点状态机**（`incident.go`）：`EventID`（一次行为）→ `CorrelationKey`（主机+容器逻辑身份+服务）→ `IncidentID`（一次入侵）；状态 `open → ongoing → quiet → closed`，进程退出/容器消失/采集不完整/Agent 离线只转 `unknown`，**绝不自动 closed**；活动节点达上限不删除，超限通过 `incident_overflow` 告警。
+- **Audit 真实性与覆盖率报告**（`collect_status.audit`、`collect_status.coverage`，`internal/agent/audit_health.go`）：Audit 专用状态区分 `healthy / partial / unavailable / overloaded / tampered / unknown / disabled`，按周期核验内核 enabled、auditd 运行、有效规则集与必需清单（含 x86_64/i386/aarch64 ABI）、`never`/冲突规则、backlog（≥80% 判过载）、内核 `audit_lost` 累计与增量，以及最近真实事件时间和游标推进时间；**日志存在、auditd 进程存在或无事件均不再单独判健康**。`audit_lost`（内核事件丢失）与 `audit_log_gap_bytes`（日志轮转/读取缺口字节）分别上报，不再互相替代。`coverage` 按 `audit / process / file / network / proc_state / persistence` 模块给出 `configured / supported / effective / health / scope / gaps`，明确“没有发现异常 ≠ 没有攻击、没有能力观察 ≠ 安全”。可选 `--audit-probe`（配置 `audit_probe_enabled`）在允许测试的环境低频执行无害 `/bin/true <token>` 正向验证，确认测试事件真正从内核进入日志并可被 Agent 解析器还原；默认关闭，且不会推进 Agent 游标。
 - **采集可信度**：`collect_status.health` 区分 `healthy / partial / degraded / overloaded / unavailable` 并给出 `health_reasons`（未知 syscall、轮转缺口、队列丢弃、内核 audit lost、预算截断、WAL/spool 异常等），明确“没有发现异常 ≠ 没有攻击”。
 - **单次检测结果可信度**：`collect_status.confidence` 明确区分 `complete`（完整采集）/ `partial`（部分采集）/ `budget_skipped`（预算跳过：时间/数量/资源压力）/ `source_unavailable`（数据源不可用）/ `persist_failed`（发现了事件但尚未可靠保存），不把“未检查”解释成“安全”。
 - **Agent 自身采集能力健康**（`collect_status.agent_health`）：`audit_last_read_at`、`audit_cursor_offset`、`wal_last_write_at`（重启后从已有 WAL 文件恢复）、`wal_pending` / `wal_oldest_wait_sec`、`wal_index_error` / `wal_quarantined_total` / `wal_quarantine_failed_total`、`spool_pending` / `spool_high_pending` / `spool_bytes` / `spool_high_dropped_total` / `spool_quarantined_total` / `spool_quarantine_failed_total` / `spool_delete_sync_failed_total`、`last_proc_snapshot_at` / `last_proc_snapshot_complete`（最近一次实际枚举的完整性，与当前轮 `SnapshotComplete` 分离）、`last_maps_check_at` / `last_fd_check_at`、`degraded_since` / `degraded_duration_sec`、`delivery_cleanup_uncertain`（**当前**清理状态：最近一次删除目录同步失败后尚无成功同步才为 true，后续成功即恢复；累计失败次数与 `last_cleanup_sync_failed_at` / `last_cleanup_sync_success_at` 仅作历史指标；WAL 写入阶段目录 fsync 失败与 ACK 删除后目录 fsync 失败拆分为 `wal_sync_failed_total` / `wal_ack_sync_failed_total`，不混同高危持久化失败）；Web 主机详情新增“采集能力健康”面板。
@@ -332,6 +333,8 @@ install -m 640 deploy/sentinel-audit.rules /etc/audit/rules.d/sentinel.rules && 
 | `--proc-state` / `--proc-state-interval` | - | true / 0 | 服务进程状态监测与深检周期（0 跟随 `--interval`） |
 | `--maps-interval` / `--fd-interval` | - | 0 | maps / FD 独立检查周期（0 跟随深检周期） |
 | `--audit` / `--audit-log` | `SENTINEL_AUDIT_LOG` | true / 取 `config.yaml` | auditd 事件采集与日志路径 |
+| `--audit-rules-file` / `--audit-health-interval` | - | 取 `config.yaml` / `15s` | 有效规则清单核验路径与周期 |
+| `--audit-probe` / `--audit-probe-interval` | - | false / `300s` | 受控端到端 Audit 采集正向验证（仅测试环境启用） |
 | `--perf` | - | true | 资源预算与三态自适应降级 |
 | `--verbose` / `--no-color` / `--print` | - | false / false / true | 本地输出控制 |
 
@@ -362,6 +365,7 @@ install -m 640 deploy/sentinel-audit.rules /etc/audit/rules.d/sentinel.rules && 
 | 资源预算 | `performance_enabled: true`、`max_proc_scan_ms: 150`、`max_proc_scan: 2000`、`pressure_rss_mb: 120`、`critical_rss_mb: 200`、`max_spool_per_round: 64`、`max_memory_mb: 128`、`max_memory_percent: 2` |
 | 服务进程深检 | `max_proc_state_procs: 64`、`max_proc_maps_bytes: 1048576`、`max_proc_fds: 512`、`max_workers: 2` |
 | audit 组装 | `audit_max_pending: 256`、`audit_max_emitted: 4096`、`audit_pending_ttl_sec: 30`、`audit_max_bytes_per_poll: 1048576` |
+| Audit 健康核验 | `audit_rules_file: /etc/audit/rules.d/sentinel.rules`、`audit_health_interval_sec: 15`、`audit_probe_enabled: false`、`audit_probe_interval_sec: 300` |
 | 本地 spool | `spool_max_bytes: 104857600`、`spool_high_max_bytes: 33554432`、`spool_max_file_bytes: 262144`、`spool_max_age_days: 7` |
 
 ## 部署与单机 CLI

@@ -176,6 +176,8 @@ type SampleProfile struct {
 	BackgroundCrossGenerationTasks int64
 	BackgroundReadBytes            int64
 	BackgroundDurationMS           int64
+	AuditLogGapBytes               int64
+	AuditLostDelta                 int64
 }
 
 // Sample 采集一次自身指标并更新三态模式（带滞回）。
@@ -203,7 +205,7 @@ func (rm *ResourceManager) SampleWithProfile(now time.Time, queueLen, queueCap i
 	if n := runtime.NumCPU(); n > 0 {
 		overhead = cpu / (100 * float64(n))
 	}
-	backlog, limit, kernelLost := readAuditKernelStats(rm.root)
+	backlog, limit, kernelLost := readAuditKernelStatsFn(rm.root)
 	if auditLost > 0 {
 		kernelLost += auditLost
 	}
@@ -282,6 +284,8 @@ func (rm *ResourceManager) SampleWithProfile(now time.Time, queueLen, queueCap i
 		AuditBacklog:                    backlog,
 		AuditBacklogLimit:               limit,
 		AuditLost:                       kernelLost,
+		AuditLostDelta:                  profile.AuditLostDelta,
+		AuditLogGapBytes:                profile.AuditLogGapBytes,
 		ProcScanDurationMS:              scanDur.Milliseconds(),
 		ProcScanMaxMS:                   profile.MaxScanMS,
 		ProcScanCount:                   scanCount,
@@ -732,6 +736,21 @@ func EvaluateCollectHealth(cs *model.CollectStatus, perf *model.PerfStatus, scan
 	if cs.LostEvents > 0 {
 		reasons = append(reasons, "audit 日志轮转存在缺口")
 	}
+	if cs.Audit != nil {
+		switch cs.Audit.State {
+		case "tampered":
+			reasons = append(reasons, "Audit 有效规则与必需清单不一致或存在过滤冲突（采集健康不可信）")
+		case "unavailable":
+			reasons = append(reasons, "Audit 内核状态/auditd/日志读取链路不可用")
+		case "unknown":
+			reasons = append(reasons, "无法确认 Audit 实际采集完整性")
+		case "overloaded":
+			reasons = append(reasons, "Audit backlog 或内核 lost 已达过载阈值")
+		}
+		if cs.Audit.ProbeState == "failed" {
+			reasons = append(reasons, "Audit 受控端到端采集验证未通过: "+cs.Audit.ProbeReason)
+		}
+	}
 	if cs.AuditIncompleteEvents > 0 || cs.AuditEvictedEvents > 0 {
 		reasons = append(reasons, "audit 存在未完整组装事件（超时/缓存淘汰），已按不完整证据标记")
 	}
@@ -799,6 +818,10 @@ func EvaluateCollectHealth(cs *model.CollectStatus, perf *model.PerfStatus, scan
 		if src.st.State == "partial" {
 			reasons = append(reasons, src.name+"部分不可用"+reasonSuffix(src.st.Reason))
 		}
+	}
+	if cs.Audit != nil && cs.Audit.State == "overloaded" {
+		confidence = model.ConfidencePartial
+		return finish(model.HealthOverloaded, reasons)
 	}
 	if len(reasons) > 0 {
 		// 事件已发现但未可靠保存（WAL 持久化失败/损坏隔离/高危 spool 失败）优先标记为 persist_failed；
@@ -1065,6 +1088,9 @@ func readSelfRSS(root *fsutil.Root) int64 {
 	}
 	return 0
 }
+
+// readAuditKernelStatsFn 供测试注入内核审计统计，生产默认读取 /proc/sys/kernel/audit_*。
+var readAuditKernelStatsFn = readAuditKernelStats
 
 // readAuditKernelStats 读取内核 audit backlog / backlog_limit / audit_lost
 // （区分 Linux 内核事件丢失与 Agent 自身队列丢弃）。

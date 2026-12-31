@@ -41,6 +41,13 @@ incident_window_sec: 60
 audit_log: /var/log/audit/audit.log
 # 是否启用 auditd 事件采集
 audit_enabled: true
+# 受控 Audit 规则清单路径（核对有效规则集；与实际部署路径保持一致）
+audit_rules_file: /etc/audit/rules.d/sentinel.rules
+# 有效规则与内核 Audit 状态核验周期（秒）
+audit_health_interval_sec: 15
+# 受控端到端 Audit 采集验证（默认关闭；开启后按周期执行无害测试事件）
+audit_probe_enabled: false
+audit_probe_interval_sec: 300
 # 是否启用服务进程自身状态监测（maps/fd/status）
 proc_state_enabled: true
 # 单容器每分钟普通事件展示上限（Critical/High 证据不丢弃）

@@ -93,6 +93,14 @@ type BehaviorConfig struct {
 	AuditLog string `yaml:"audit_log"`
 	// AuditEnabled 是否启用 auditd 采集（默认 true；无日志时自动降级）。
 	AuditEnabled bool `yaml:"audit_enabled"`
+	// AuditRulesFile 受控 Audit 规则清单路径（用于核对有效规则，默认 /etc/audit/rules.d/sentinel.rules）。
+	AuditRulesFile string `yaml:"audit_rules_file"`
+	// AuditHealthIntervalSec 有效规则和内核 Audit 状态核验周期（秒，默认 15）。
+	AuditHealthIntervalSec int `yaml:"audit_health_interval_sec"`
+	// AuditProbeEnabled 是否启用受控端到端采集验证（默认 false）。
+	AuditProbeEnabled bool `yaml:"audit_probe_enabled"`
+	// AuditProbeIntervalSec 受控端到端采集验证周期（秒，默认 300）。
+	AuditProbeIntervalSec int `yaml:"audit_probe_interval_sec"`
 	// ProcStateEnabled 是否开启服务进程自身状态监测（默认 true）。
 	ProcStateEnabled bool `yaml:"proc_state_enabled"`
 	// MaxEventsPerContainerPerMin 单容器每分钟普通事件展示上限（高危不丢弃）。
@@ -117,6 +125,10 @@ func Default() *Config {
 			IncidentWindowSec:           60,
 			AuditLog:                    "/var/log/audit/audit.log",
 			AuditEnabled:                true,
+			AuditRulesFile:              "/etc/audit/rules.d/sentinel.rules",
+			AuditHealthIntervalSec:      15,
+			AuditProbeEnabled:           false,
+			AuditProbeIntervalSec:       300,
 			ProcStateEnabled:            true,
 			MaxEventsPerContainerPerMin: 20,
 		},
@@ -272,6 +284,20 @@ func Load(path string) (*Config, error) {
 			}
 		case "audit_enabled":
 			cfg.Behavior.AuditEnabled = parseBool(v, cfg.Behavior.AuditEnabled)
+		case "audit_rules_file":
+			if v != "" {
+				cfg.Behavior.AuditRulesFile = v
+			}
+		case "audit_health_interval_sec":
+			if n, err := strconv.Atoi(v); err == nil && n > 0 {
+				cfg.Behavior.AuditHealthIntervalSec = n
+			}
+		case "audit_probe_enabled":
+			cfg.Behavior.AuditProbeEnabled = parseBool(v, cfg.Behavior.AuditProbeEnabled)
+		case "audit_probe_interval_sec":
+			if n, err := strconv.Atoi(v); err == nil && n > 0 {
+				cfg.Behavior.AuditProbeIntervalSec = n
+			}
 		case "proc_state_enabled":
 			cfg.Behavior.ProcStateEnabled = parseBool(v, cfg.Behavior.ProcStateEnabled)
 		case "max_events_per_container_per_min":

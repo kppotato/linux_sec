@@ -84,6 +84,7 @@ type auditPump struct {
 	unsupported int64
 	lostBytes   int64
 	lastReadAt  time.Time
+	lastEventAt time.Time
 	reliability ReliabilityStats
 }
 
@@ -186,6 +187,16 @@ func (p *auditPump) LastReadAt() time.Time {
 	return p.lastReadAt
 }
 
+// LastEventAt 返回最近一次实际解析出 Audit 事件的时间（区别于轮询时间）。
+func (p *auditPump) LastEventAt() time.Time {
+	if p == nil {
+		return time.Time{}
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.lastEventAt
+}
+
 // pollOnce 执行一轮增量读取、规则评估与高危可靠持久化，随后按事件提交游标。
 func (p *auditPump) pollOnce() {
 	if p == nil || p.tailer == nil {
@@ -218,6 +229,9 @@ func (p *auditPump) pollOnce() {
 	}
 	p.mu.Lock()
 	p.lastReadAt = time.Now()
+	if len(execs)+len(files)+len(nets) > 0 {
+		p.lastEventAt = p.lastReadAt
+	}
 	p.mu.Unlock()
 	deep := p.rm == nil || p.rm.AllowDeepScan()
 	events := p.evaluate(execs, files, nets, deep)
