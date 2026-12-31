@@ -115,6 +115,8 @@ type HostState struct {
 	HostSnapshotVersion      uint64         `json:"host_snapshot_version,omitempty"`     // 与 incident 快照配对的主机快照版本
 	CollectDegraded          bool           `json:"collect_degraded,omitempty"`
 	CollectStatus            *CollectStatus `json:"collect_status,omitempty"`
+	SelfHealth               *SelfHealth    `json:"self_health,omitempty"`
+	LastSelfHealthAt         time.Time      `json:"last_self_health_at,omitempty"`
 	Compromised              bool           `json:"compromised"`
 	CompromiseReasons        []string       `json:"compromise_reasons,omitempty"`
 }

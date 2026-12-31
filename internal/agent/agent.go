@@ -407,6 +407,9 @@ func Execute(args []string) int {
 		opt.SensitiveBaselineEnabled)
 	// 事件时间可信度：墙上/单调时钟、同步状态、跳变与 Audit 事件时间超前检测。
 	clockMon := newClockMonitor(root, opt.StateDir, 30*time.Second)
+	// Agent 自身安全自检：二进制/配置基线、重启、状态目录、上报阻断与模块降级。
+	selfMon := newSelfMonitor(opt.StateDir, agentID, "", opt.ScanConfig, 0)
+	uploadTrack := &uploadTracker{}
 	// auditd 事件源（可选）：execve / 文件操作 / connect；持久化游标 + 轮转处理 + 后台 1s 增量消费。
 	var tailer *behavior.AuditTailer
 	var pump *auditPump
@@ -678,8 +681,26 @@ func Execute(args []string) int {
 			BatchLockReason:    batchLockReason,
 		}, &baseStatus)
 		status.AgentHealth.ServiceRoles = srStatus
+		// Agent 自身安全自检：在采集健康评估前生成自身状态，并随独立健康通道上报。
+		selfStatus, selfEvents := selfMon.Observe(now, agentInstanceID, uploadTrack.Snapshot(), degradedModuleNames(status))
+		if len(selfEvents) > 0 {
+			rep.Events = append(rep.Events, selfEvents...)
+			fmt.Printf("[agent][SELF] %s\n", selfStatus.Reason)
+		}
+		status.AgentHealth.Self = &selfStatus
 		deepSkippedThisRound := procRes.Truncated || procRes.Partial || deepSkipped > lastDeepSkipped
 		EvaluateCollectHealth(&status, perf, scanTruncated, deepSkippedThisRound)
+		// 独立轻量健康通道：主上报失败时仍尽量把 Agent 自身状态送达服务端（不进入 WAL/Spool）。
+		if err := pushHealthBeacon(ctx, opt, &model.AgentHealthBeacon{
+			AgentID:           agentID,
+			SentAt:            now,
+			Self:              &selfStatus,
+			CollectHealth:     status.Health,
+			CollectConfidence: status.Confidence,
+			HealthReasons:     status.HealthReasons,
+		}); err != nil {
+			fmt.Fprintf(os.Stderr, "[agent][SELF] 独立健康通道上报失败: %v\n", err)
+		}
 		lastDeepSkipped = deepSkipped
 		rep.CollectStatus = &status
 		complete := !status.DegradedNow()
@@ -706,13 +727,17 @@ func Execute(args []string) int {
 		// 4) 心跳：更新在线状态与主机摘要（正常主机每周期只发这一条）。
 		hb := buildHeartbeat(rep, activeCount)
 		if err := pushHeartbeat(ctx, opt, hb); err != nil {
+			uploadTrack.RecordFailure(now, err)
 			fmt.Fprintf(os.Stderr, "[agent] 心跳上报失败: %v\n", err)
+		} else {
+			uploadTrack.RecordSuccess(now)
 		}
 
 		// 5) 异常事件：有新增/恢复才上报，相同异常不重复报。
 		if len(events) > 0 {
 			ar := &model.AnomalyReport{AgentID: agentID, SentAt: now, Events: events}
 			if err := pushAnomalies(ctx, opt, ar); err != nil {
+				uploadTrack.RecordFailure(now, err)
 				path, serr := spoolAnomalies(opt.SpoolDir, ar)
 				if serr != nil {
 					fmt.Fprintf(os.Stderr, "[agent] 异常上报失败(%v)，暂存也失败: %v；保留 WAL 下轮重试\n", err, serr)
@@ -723,6 +748,7 @@ func Execute(args []string) int {
 					fmt.Fprintf(os.Stderr, "[agent] 异常上报失败(%v)，已暂存到 %s，下个周期重试\n", err, path)
 				}
 			} else {
+				uploadTrack.RecordSuccess(now)
 				opened, resolved := 0, 0
 				for _, ev := range events {
 					if ev.Action == "resolve" {
@@ -819,6 +845,11 @@ func Execute(args []string) int {
 							fmt.Fprintf(os.Stderr, "[agent] 恢复 pending batch 上报失败(%v)，暂存也失败(%v)，保留 pending batch seq=%d 下轮重试\n", pushErr, spoolErr, pb.BatchSeq)
 							pump.ReleaseHigh(highSignalIDs(pb.Report.Nodes))
 						}
+						if state == incidentBatchStateDelivered {
+							uploadTrack.RecordSuccess(now)
+						} else if pushErr != nil {
+							uploadTrack.RecordFailure(now, pushErr)
+						}
 					}
 				}
 			} else if !batchLocked && len(incNodes) > 0 {
@@ -903,6 +934,11 @@ func Execute(args []string) int {
 								batchLastErr = fmt.Sprintf("push=%v spool=%v", pushErr, spoolErr)
 								fmt.Fprintf(os.Stderr, "[agent] 入侵节点上报失败(%v)，暂存也失败(%v)，保留 pending batch seq=%d 下轮重试\n", pushErr, spoolErr, nextSeq)
 								pump.ReleaseHigh(highSignalIDs(incNodes))
+							}
+							if state == incidentBatchStateDelivered {
+								uploadTrack.RecordSuccess(now)
+							} else if pushErr != nil {
+								uploadTrack.RecordFailure(now, pushErr)
 							}
 						}
 					}

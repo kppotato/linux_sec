@@ -505,6 +505,20 @@ func pushHeartbeat(ctx context.Context, opt Options, hb *model.Heartbeat) error 
 	return postJSON(ctx, opt, "/api/v1/agent/heartbeat", hb)
 }
 
+// pushHealthBeacon 通过独立轻量端点上报 Agent 自身安全状态：
+// 使用独立 5s 超时客户端，不经过 WAL/Spool/异常/入侵链路，主上报失败时仍可尝试送达。
+func pushHealthBeacon(ctx context.Context, opt Options, b *model.AgentHealthBeacon) error {
+	bo := opt
+	if opt.HTTPClient != nil {
+		c := *opt.HTTPClient
+		c.Timeout = 5 * time.Second
+		bo.HTTPClient = &c
+	} else {
+		bo.HTTPClient = &http.Client{Timeout: 5 * time.Second}
+	}
+	return postJSON(ctx, bo, "/api/v1/agent/health", b)
+}
+
 func pushAnomalies(ctx context.Context, opt Options, rep *model.AnomalyReport) error {
 	return postJSON(ctx, opt, "/api/v1/agent/anomaly", rep)
 }

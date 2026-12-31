@@ -328,6 +328,51 @@ func (s *AnomalyStore) ApplyHeartbeat(hb *model.Heartbeat) error {
 	return s.flushHostLocked(hb.AgentID)
 }
 
+// ApplyAgentHealthBeacon 更新主机上的 Agent 自身安全状态（独立轻量健康通道）。
+// 不修改主上报统计与异常/入侵计数，只保留最后自检结果与服务端接收时间。
+func (s *AnomalyStore) ApplyAgentHealthBeacon(b *model.AgentHealthBeacon) error {
+	if b == nil || strings.TrimSpace(b.AgentID) == "" {
+		return fmt.Errorf("无效健康上报：缺少 agent_id")
+	}
+	s.incidentApplyMu.Lock()
+	defer s.incidentApplyMu.Unlock()
+	if err := s.resumeIncidentCommit(b.AgentID, false); err != nil {
+		return fmt.Errorf("该 Agent 有未完成的入侵快照提交，拒绝更新自身健康状态: %w", err)
+	}
+	now := b.SentAt
+	if now.IsZero() {
+		now = time.Now()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	h := s.hostLocked(b.AgentID, now)
+	recv := time.Now()
+	h.ServerReceivedAt = recv
+	if !b.SentAt.IsZero() {
+		h.ClockSkewSec = int64(recv.Sub(b.SentAt).Seconds())
+	}
+	if b.Self != nil {
+		self := *b.Self
+		self.DegradedModules = append([]string(nil), b.Self.DegradedModules...)
+		h.SelfHealth = &self
+		h.LastSelfHealthAt = recv
+	}
+	if h.CollectStatus == nil && (b.CollectHealth != "" || b.CollectConfidence != "") {
+		h.CollectStatus = &model.CollectStatus{Health: b.CollectHealth, Confidence: b.CollectConfidence, HealthReasons: append([]string(nil), b.HealthReasons...)}
+	} else if h.CollectStatus != nil {
+		if b.CollectHealth != "" {
+			h.CollectStatus.Health = b.CollectHealth
+		}
+		if b.CollectConfidence != "" {
+			h.CollectStatus.Confidence = b.CollectConfidence
+		}
+		if len(b.HealthReasons) > 0 {
+			h.CollectStatus.HealthReasons = append([]string(nil), b.HealthReasons...)
+		}
+	}
+	return s.flushHostLocked(b.AgentID)
+}
+
 // ApplyIncidents 以 pending journal → 入侵快照 → 主机快照 → committed journal 的顺序提交。
 // durable ACK 只在提交记录和两份快照都可证明一致后返回；任何中间错误都要求重试/启动恢复。
 func (s *AnomalyStore) ApplyIncidents(rep *model.IncidentReport) (accepted int, err error) {

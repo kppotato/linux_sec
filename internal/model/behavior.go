@@ -394,6 +394,46 @@ type AgentHealth struct {
 	SensitiveBaseline *SensitiveBaselineStatus `json:"sensitive_baseline,omitempty"`
 	// ServiceRoles 服务角色与短期例外策略状态（版本、摘要、生效/过期例外数）。
 	ServiceRoles *ServiceRoleStatus `json:"service_roles,omitempty"`
+	// Self Agent 自身安全与运行状态（二进制/配置完整性、重启、状态目录、上报阻断、模块降级）。
+	Self *SelfHealth `json:"self,omitempty"`
+}
+
+// SelfHealth Agent 自身安全状态。
+// 边界：本地哈希基线只能发现与首次启动基线不一致，无法抵抗可同时修改二进制与状态文件的本机 root；
+// 因此通过独立轻量健康通道上报服务端，由服务端保留接收时间与最后自检结果。
+type SelfHealth struct {
+	State                   string    `json:"state"` // healthy / degraded / integrity_changed / upload_blocked / unknown
+	Reason                  string    `json:"reason,omitempty"`
+	AgentInstanceID         string    `json:"agent_instance_id,omitempty"`
+	ProcessStartTime        uint64    `json:"process_start_time,omitempty"`
+	RestartCount            int       `json:"restart_count,omitempty"`
+	LastRestartAt           time.Time `json:"last_restart_at,omitempty"`
+	BinaryPath              string    `json:"binary_path,omitempty"`
+	BinarySHA256            string    `json:"binary_sha256,omitempty"`
+	BinaryBaselineSHA256    string    `json:"binary_baseline_sha256,omitempty"`
+	BinaryState             string    `json:"binary_state,omitempty"` // first_seen / unchanged / changed / unknown
+	ConfigPath              string    `json:"config_path,omitempty"`
+	ConfigSHA256            string    `json:"config_sha256,omitempty"`
+	ConfigBaselineSHA256    string    `json:"config_baseline_sha256,omitempty"`
+	ConfigState             string    `json:"config_state,omitempty"`    // none / first_seen / unchanged / changed / unknown
+	StateDirState           string    `json:"state_dir_state,omitempty"` // ok / world_writable / symlink / not_writable / unknown
+	UploadState             string    `json:"upload_state,omitempty"`    // ok / failing / blocked / unknown
+	ConsecutivePushFailures int       `json:"consecutive_push_failures,omitempty"`
+	LastPushSuccessAt       time.Time `json:"last_push_success_at,omitempty"`
+	LastPushError           string    `json:"last_push_error,omitempty"`
+	DegradedModules         []string  `json:"degraded_modules,omitempty"`
+	LastCheckAt             time.Time `json:"last_check_at,omitempty"`
+}
+
+// AgentHealthBeacon 独立轻量健康通道载荷（POST /api/v1/agent/health）。
+// 仅携带 Agent 自身安全状态与最小采集健康摘要，体积极小，与主上报/异常/入侵链路解耦。
+type AgentHealthBeacon struct {
+	AgentID           string      `json:"agent_id"`
+	SentAt            time.Time   `json:"sent_at"`
+	Self              *SelfHealth `json:"self,omitempty"`
+	CollectHealth     string      `json:"collect_health,omitempty"`
+	CollectConfidence string      `json:"collect_confidence,omitempty"`
+	HealthReasons     []string    `json:"health_reasons,omitempty"`
 }
 
 // ServiceRoleStatus 服务角色策略状态。

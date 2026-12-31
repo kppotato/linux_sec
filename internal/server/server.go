@@ -390,6 +390,10 @@ func NewHandlerWithAuth(store *Store, astore *AnomalyStore, am *AuthManager, aud
 	mux.HandleFunc("POST /api/v1/agent/heartbeat", agentAuth(1<<20, func(w http.ResponseWriter, r *http.Request) {
 		handleHeartbeat(astore, w, r)
 	}))
+	// 独立轻量健康通道：仅携带 Agent 自身安全状态与最小采集摘要，与主上报/异常/入侵链路解耦。
+	mux.HandleFunc("POST /api/v1/agent/health", agentAuth(64<<10, func(w http.ResponseWriter, r *http.Request) {
+		handleAgentHealthBeacon(astore, w, r)
+	}))
 	mux.HandleFunc("POST /api/v1/agent/anomaly", agentAuth(8<<20, func(w http.ResponseWriter, r *http.Request) {
 		handleAnomaly(astore, w, r)
 	}))
@@ -737,6 +741,19 @@ func handleHeartbeat(astore *AnomalyStore, w http.ResponseWriter, r *http.Reques
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "agent_id": hb.AgentID})
+}
+
+func handleAgentHealthBeacon(astore *AnomalyStore, w http.ResponseWriter, r *http.Request) {
+	var b model.AgentHealthBeacon
+	if err := decodeBody(w, r, 64<<10, &b); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json: " + err.Error()})
+		return
+	}
+	if err := astore.ApplyAgentHealthBeacon(&b); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "agent_id": b.AgentID})
 }
 
 func handleAnomaly(astore *AnomalyStore, w http.ResponseWriter, r *http.Request) {
