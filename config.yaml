@@ -52,6 +52,12 @@ audit_probe_interval_sec: 300
 proc_state_enabled: true
 # 单容器每分钟普通事件展示上限（Critical/High 证据不丢弃）
 max_events_per_container_per_min: 20
+# 敏感文件完整性基线核验（默认关闭；需先用 --init-sensitive-baseline --baseline-approver <审批人> 显式初始化）
+# 边界：本地基线与哈希可由可同时修改基线的本机 root 绕过，需配合远端可信锚或只读存储；非全量 FIM
+sensitive_baseline_enabled: false
+sensitive_baseline_interval_sec: 60
+# 参与基线核验的敏感文件清单（留空使用默认清单）
+sensitive_baseline_files: []
 
 # ---------------- 性能保护与自适应降级（P0） ----------------
 # 是否启用资源预算与三态降级（normal / pressure / critical）

@@ -70,6 +70,12 @@ type Options struct {
 	AuditProbeEnabled bool
 	// AuditProbeIntervalSec 受控端到端采集验证周期（秒）。
 	AuditProbeIntervalSec int
+	// SensitiveBaseline 敏感文件完整性基线参数（默认关闭，需显式审批初始化）。
+	SensitiveBaselineEnabled     bool
+	SensitiveBaselineIntervalSec int
+	SensitiveBaselineFiles       string
+	InitSensitiveBaseline        bool
+	BaselineApprover             string
 	// ProcState 是否启用服务进程自身状态监测（maps/fd/status）。
 	ProcState bool
 	// Performance 是否启用资源预算与三态自适应降级。
@@ -121,6 +127,11 @@ func Execute(args []string) int {
 	fs.IntVar(&opt.AuditHealthIntervalSec, "audit-health-interval", 0, "有效规则与内核 Audit 状态核验周期（秒，默认 15）")
 	fs.BoolVar(&opt.AuditProbeEnabled, "audit-probe", false, "启用受控端到端 Audit 采集验证（默认关闭；仅执行无害测试事件）")
 	fs.IntVar(&opt.AuditProbeIntervalSec, "audit-probe-interval", 0, "受控端到端 Audit 采集验证周期（秒，默认 300）")
+	fs.BoolVar(&opt.SensitiveBaselineEnabled, "sensitive-baseline", false, "启用敏感文件完整性基线核验（需先用 --init-sensitive-baseline 显式审批初始化）")
+	fs.IntVar(&opt.SensitiveBaselineIntervalSec, "sensitive-baseline-interval", 0, "敏感文件基线核验周期（秒，默认 60）")
+	fs.StringVar(&opt.SensitiveBaselineFiles, "sensitive-baseline-files", "", "敏感文件基线核验清单（逗号分隔；留空使用默认清单）")
+	fs.BoolVar(&opt.InitSensitiveBaseline, "init-sensitive-baseline", false, "按当前主机状态显式审批初始化敏感文件基线后退出（需配合 --baseline-approver）")
+	fs.StringVar(&opt.BaselineApprover, "baseline-approver", "", "敏感文件基线审批人（初始化必填；本地基线不等同于抗本机 root 篡改）")
 	fs.BoolVar(&opt.ProcState, "proc-state", true, "启用服务进程自身状态监测（maps/fd/status：异常模块、内存马、身份变化）")
 	fs.BoolVar(&opt.Performance, "perf", true, "启用资源预算与三态自适应降级（normal/pressure/critical，压力下暂停非关键深检）")
 	fs.DurationVar(&opt.ProcStateInterval, "proc-state-interval", 0, "服务进程深度状态检查间隔（默认跟随 -interval；可独立降频）")
@@ -196,6 +207,20 @@ func Execute(args []string) int {
 		agentID = sanitizeID(host) + "-" + randomHex(4)
 	}
 	_ = saveAgentID(opt.StateDir, agentID)
+	// 敏感文件基线初始化：必须显式提供审批人，且拒绝覆盖已有基线（避免抹掉偏离证据）。
+	if opt.InitSensitiveBaseline {
+		baseFiles := splitCSV(opt.SensitiveBaselineFiles)
+		if len(baseFiles) == 0 {
+			baseFiles = append([]string(nil), scanCfg.Behavior.SensitiveBaselineFiles...)
+		}
+		mon := newSensitiveBaselineMonitor(fsutil.NewRoot(opt.Root), opt.StateDir, agentID, baseFiles, 0, true)
+		if err := mon.Init(opt.BaselineApprover, time.Now()); err != nil {
+			fmt.Fprintf(os.Stderr, "[agent] 敏感文件基线初始化失败: %v\n", err)
+			return 1
+		}
+		fmt.Printf("[agent] 敏感文件基线已初始化: %s（审批人 %s；%s）\n", mon.path, strings.TrimSpace(opt.BaselineApprover), sensitiveBaselineWarning)
+		return 0
+	}
 	// Agent 上报实例 ID 与批次序号持久化在状态目录：重启后沿用同一实例与单调递增序号，
 	// 使停机前 Spool 中未补发完的历史批次与重启后的新批次处于同一序号空间，
 	// 避免新实例批次与旧 Spool 批次交错导致服务端反复切换序号空间。
@@ -275,6 +300,13 @@ func Execute(args []string) int {
 		opt.AuditProbeIntervalSec = scanCfg.Behavior.AuditProbeIntervalSec
 	}
 	opt.AuditProbeEnabled = opt.AuditProbeEnabled || scanCfg.Behavior.AuditProbeEnabled
+	opt.SensitiveBaselineEnabled = opt.SensitiveBaselineEnabled || scanCfg.Behavior.SensitiveBaselineEnabled
+	if opt.SensitiveBaselineIntervalSec <= 0 {
+		opt.SensitiveBaselineIntervalSec = scanCfg.Behavior.SensitiveBaselineIntervalSec
+	}
+	if len(splitCSV(opt.SensitiveBaselineFiles)) == 0 {
+		opt.SensitiveBaselineFiles = strings.Join(scanCfg.Behavior.SensitiveBaselineFiles, ",")
+	}
 	if !scanCfg.Behavior.AuditEnabled {
 		opt.AuditEnabled = false
 	}
@@ -366,6 +398,11 @@ func Execute(args []string) int {
 		time.Duration(opt.AuditHealthIntervalSec)*time.Second,
 		time.Duration(opt.AuditProbeIntervalSec)*time.Second,
 		opt.AuditProbeEnabled)
+	// 敏感文件完整性基线：默认关闭，且必须已显式审批初始化，否则仅报告 uninitialized。
+	sensitiveMon := newSensitiveBaselineMonitor(root, opt.StateDir, agentID,
+		splitCSV(opt.SensitiveBaselineFiles),
+		time.Duration(opt.SensitiveBaselineIntervalSec)*time.Second,
+		opt.SensitiveBaselineEnabled)
 	// auditd 事件源（可选）：execve / 文件操作 / connect；持久化游标 + 轮转处理 + 后台 1s 增量消费。
 	var tailer *behavior.AuditTailer
 	var pump *auditPump
@@ -487,6 +524,12 @@ func Execute(args []string) int {
 			rep.Events = append(rep.Events, procWatcher.ObserveWithBudget(
 				root, agentID, now, rm.ScanBudget(), rm.AllowDeepScan())...)
 		}
+		// 敏感文件完整性基线核验：偏离事件并入本轮行为事件（有界读取，受独立周期控制）。
+		baseEvents, baseStatus := sensitiveMon.Observe(now)
+		if len(baseEvents) > 0 {
+			rep.Events = append(rep.Events, baseEvents...)
+			fmt.Printf("[agent][INTEGRITY] 敏感文件完整性基线偏离: %v\n", baseStatus.Mismatches)
+		}
 		// 采集自身性能指标并更新三态模式（带滞回）。
 		scanDur, scanCount, scanTruncated := eng.ScanStats()
 		queueLen, queueCap, queueDropped, _ := pump.QueueStats()
@@ -581,7 +624,7 @@ func Execute(args []string) int {
 		if status.Audit != nil {
 			auditHealthView = *status.Audit
 		}
-		status.Coverage = buildModuleCoverage(now, root, opt, status, auditHealthView, procRes)
+		status.Coverage = buildModuleCoverage(now, root, opt, status, auditHealthView, procRes, baseStatus)
 		status.AgentHealth = buildAgentHealth(now, opt, tailer, pump, procRes, rm, incidentSeqStatus{
 			InstanceID:         agentInstanceID,
 			LastSeq:            incBatchSeq,
@@ -594,7 +637,7 @@ func Execute(args []string) int {
 			BatchLastError:     batchLastErr,
 			BatchLocked:        batchLocked,
 			BatchLockReason:    batchLockReason,
-		})
+		}, &baseStatus)
 		deepSkippedThisRound := procRes.Truncated || procRes.Partial || deepSkipped > lastDeepSkipped
 		EvaluateCollectHealth(&status, perf, scanTruncated, deepSkippedThisRound)
 		lastDeepSkipped = deepSkipped
@@ -838,7 +881,7 @@ func Execute(args []string) int {
 				BatchState:         batchState,
 				BatchSeq:           batchSeq,
 				BatchLastError:     batchLastErr,
-			})
+			}, &baseStatus)
 			EvaluateCollectHealth(&status, perf, scanTruncated, deepSkippedThisRound)
 			rep.CollectStatus = &status
 			hb.CollectStatus = &status
@@ -1194,7 +1237,7 @@ type incidentSeqStatus struct {
 	BatchLockReason    string
 }
 
-func buildAgentHealth(now time.Time, opt Options, tailer *behavior.AuditTailer, pump *auditPump, procRes behavior.ProcScanResult, rm *ResourceManager, seq incidentSeqStatus) *model.AgentHealth {
+func buildAgentHealth(now time.Time, opt Options, tailer *behavior.AuditTailer, pump *auditPump, procRes behavior.ProcScanResult, rm *ResourceManager, seq incidentSeqStatus, sensitiveBase *model.SensitiveBaselineStatus) *model.AgentHealth {
 	ah := &model.AgentHealth{
 		LastProcSnapshotAt:       procRes.LastSnapshotAt,
 		LastProcSnapshotComplete: procRes.LastSnapshotComplete,
@@ -1211,6 +1254,7 @@ func buildAgentHealth(now time.Time, opt Options, tailer *behavior.AuditTailer, 
 		IncidentBatchLastError:   seq.BatchLastError,
 		IncidentBatchLocked:      seq.BatchLocked,
 		IncidentBatchLockReason:  seq.BatchLockReason,
+		SensitiveBaseline:        sensitiveBase,
 	}
 	if seq.PersistFailed {
 		ah.IncidentSeqState = "sequence_persistence_failed"

@@ -230,14 +230,14 @@ func TestBuildAgentHealthReportsSequencePersistenceFailure(t *testing.T) {
 		PersistFailed:      true,
 		PersistFailedTotal: 2,
 		LastError:          "injected error",
-	})
+	}, nil)
 	if ah.IncidentSeqState != "sequence_persistence_failed" || ah.IncidentSeqInstanceID != "inst-x" ||
 		ah.IncidentSeqLast != 7 || ah.IncidentSeqPersistFailed != 2 || ah.IncidentSeqLastError != "injected error" {
 		t.Fatalf("健康上报应体现序号持久化失败: %+v", ah)
 	}
 	ok := buildAgentHealth(now, Options{SpoolDir: t.TempDir()}, nil, nil, behavior.ProcScanResult{}, nil, incidentSeqStatus{
 		InstanceID: "inst-x", LastSeq: 8,
-	})
+	}, nil)
 	if ok.IncidentSeqState != "ok" {
 		t.Fatalf("恢复后健康状态应为 ok: %+v", ok)
 	}

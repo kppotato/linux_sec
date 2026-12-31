@@ -619,7 +619,7 @@ func collectNeverRules(rules []auditRule) []string {
 }
 
 // buildModuleCoverage 生成按模块拆分的检测能力/覆盖报告。
-func buildModuleCoverage(now time.Time, root *fsutil.Root, opt Options, cs model.CollectStatus, ah model.AuditHealth, procRes behavior.ProcScanResult) []model.ModuleCoverage {
+func buildModuleCoverage(now time.Time, root *fsutil.Root, opt Options, cs model.CollectStatus, ah model.AuditHealth, procRes behavior.ProcScanResult, sb model.SensitiveBaselineStatus) []model.ModuleCoverage {
 	sourceHealth := func(st model.SourceStatus) string {
 		switch st.State {
 		case "ok":
@@ -688,8 +688,29 @@ func buildModuleCoverage(now time.Time, root *fsutil.Root, opt Options, cs model
 			Gaps:          []string{"未覆盖 at 作业、systemd generator、容器镜像内持久化及内核级 rootkit"},
 			LastSuccessAt: now,
 		},
+		{
+			Module:        "sensitive_integrity",
+			Configured:    sb.State != "disabled",
+			Supported:     root != nil && root.IsLive(),
+			Effective:     sb.State == "healthy" || sb.State == "partial" || sb.State == "mismatch",
+			Health:        sb.State,
+			Scope:         "审批初始化的敏感文件 SHA-256 基线（有界读取；不做全量 FIM）",
+			Gaps:          appendSensitiveCoverageGaps(sb),
+			LastSuccessAt: sb.LastSuccessAt,
+		},
 	}
 	return modules
+}
+
+func appendSensitiveCoverageGaps(sb model.SensitiveBaselineStatus) []string {
+	gaps := []string{"仅核验审批清单内的敏感文件，非全量 FIM；本地基线无法抵抗可同时修改基线的本机 root"}
+	if sb.Reason != "" {
+		gaps = append(gaps, sb.Reason)
+	}
+	if len(sb.Errors) > 0 {
+		gaps = append(gaps, sb.Errors...)
+	}
+	return gaps
 }
 
 func gapFromReason(reason string) []string {

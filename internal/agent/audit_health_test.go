@@ -192,13 +192,16 @@ func TestAuditHealthCoverageAndEvaluateCollectHealth(t *testing.T) {
 	}
 	root, _ := setupAuditHealthFakeRoot(t)
 	opt := Options{AuditEnabled: true, ProcState: true}
-	coverage := buildModuleCoverage(time.Now(), root, opt, cs, *cs.Audit, behavior.ProcScanResult{LastSnapshotComplete: true})
+	coverage := buildModuleCoverage(time.Now(), root, opt, cs, *cs.Audit, behavior.ProcScanResult{LastSnapshotComplete: true}, model.SensitiveBaselineStatus{State: "uninitialized"})
 	byModule := map[string]model.ModuleCoverage{}
 	for _, c := range coverage {
 		byModule[c.Module] = c
 	}
-	if len(coverage) != 6 || byModule["audit"].Health != "tampered" || len(byModule["audit"].Gaps) == 0 {
+	if len(coverage) != 7 || byModule["audit"].Health != "tampered" || len(byModule["audit"].Gaps) == 0 {
 		t.Fatalf("覆盖率报告应包含审计缺口: %+v", coverage)
+	}
+	if byModule["sensitive_integrity"].Health != "uninitialized" || len(byModule["sensitive_integrity"].Gaps) == 0 {
+		t.Fatalf("敏感文件完整性覆盖率应显式暴露未初始化与边界: %+v", byModule["sensitive_integrity"])
 	}
 	health, reasons := EvaluateCollectHealth(&cs, nil, false, false)
 	if health != model.HealthPartial || len(reasons) < 2 {

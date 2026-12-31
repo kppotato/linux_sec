@@ -159,7 +159,7 @@ func TestDeliveryCleanupUncertainIndependent(t *testing.T) {
 		spoolLastCleanupSuccessAt = time.Time{}
 		spoolCleanupMu.Unlock()
 	}()
-	ah := buildAgentHealth(time.Now(), Options{SpoolDir: spool}, nil, nil, behavior.ProcScanResult{}, nil, incidentSeqStatus{})
+	ah := buildAgentHealth(time.Now(), Options{SpoolDir: spool}, nil, nil, behavior.ProcScanResult{}, nil, incidentSeqStatus{}, nil)
 	if !ah.DeliveryCleanupUncertain || ah.LastCleanupSyncFailedAt.IsZero() {
 		t.Fatalf("清理同步失败应标记 delivery_cleanup_uncertain: %+v", ah)
 	}
@@ -184,7 +184,7 @@ func TestDeliveryCleanupUncertainIndependent(t *testing.T) {
 	spoolCleanupMu.Lock()
 	spoolLastCleanupSuccessAt = time.Now().Add(time.Second)
 	spoolCleanupMu.Unlock()
-	ah2 := buildAgentHealth(time.Now(), Options{SpoolDir: spool}, nil, nil, behavior.ProcScanResult{}, nil, incidentSeqStatus{})
+	ah2 := buildAgentHealth(time.Now(), Options{SpoolDir: spool}, nil, nil, behavior.ProcScanResult{}, nil, incidentSeqStatus{}, nil)
 	if ah2.DeliveryCleanupUncertain {
 		t.Fatalf("后续同步成功后 delivery_cleanup_uncertain 应恢复为 false: %+v", ah2)
 	}

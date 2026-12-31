@@ -3,6 +3,7 @@
 package agent
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 )
@@ -17,4 +18,9 @@ func fsKey(dir string) string {
 		return "vol:" + strings.ToUpper(vol)
 	}
 	return "path:" + abs
+}
+
+// fileStatExtra Windows 无 POSIX 属主语义，返回 ok=false。
+func fileStatExtra(os.FileInfo) (mode uint32, uid, gid int, ok bool) {
+	return 0, 0, 0, false
 }

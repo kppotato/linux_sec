@@ -302,7 +302,7 @@ func TestBuildAgentHealthAndConfidence(t *testing.T) {
 		LastSnapshotAt: now, SnapshotComplete: true,
 		LastMapsCheck: now, LastFDCheck: now,
 	}
-	ah := buildAgentHealth(now, Options{SpoolDir: spool}, tailer, p, procRes, nil, incidentSeqStatus{})
+	ah := buildAgentHealth(now, Options{SpoolDir: spool}, tailer, p, procRes, nil, incidentSeqStatus{}, nil)
 	if ah.AuditLastReadAt.IsZero() || ah.WALLastWriteAt.IsZero() || ah.WALPending != 1 ||
 		ah.SpoolPending != 1 || ah.SpoolHighPending != 1 || ah.LastProcSnapshotAt.IsZero() ||
 		ah.LastMapsCheckAt.IsZero() || ah.LastFDCheckAt.IsZero() {

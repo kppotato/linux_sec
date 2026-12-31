@@ -109,6 +109,8 @@ type ExecEvent struct {
 	PGID      int           `json:"pgid,omitempty"`
 	UID       int           `json:"uid"`
 	EUID      int           `json:"euid"`
+	LoginUID  string        `json:"login_uid,omitempty"`  // audit SYSCALL auid：登录身份，不等同于进程 uid
+	SessionID string        `json:"session_id,omitempty"` // audit SYSCALL ses：审计会话
 	Comm      string        `json:"comm"`
 	Exe       string        `json:"exe"`
 	Cmdline   string        `json:"cmdline"` // 上报前脱敏
@@ -128,6 +130,8 @@ type FileEvent struct {
 	Proc         ProcessKey    `json:"proc"`
 	PPID         int           `json:"ppid,omitempty"`
 	UID          int           `json:"uid"`
+	LoginUID     string        `json:"login_uid,omitempty"`  // audit SYSCALL auid：登录身份，不等同于进程 uid
+	SessionID    string        `json:"session_id,omitempty"` // audit SYSCALL ses：审计会话
 	Exe          string        `json:"exe,omitempty"`
 	Comm         string        `json:"comm,omitempty"`
 	Path         string        `json:"path"`
@@ -156,6 +160,8 @@ type NetEvent struct {
 	Time         time.Time     `json:"time"`
 	Proc         ProcessKey    `json:"proc"`
 	PPID         int           `json:"ppid,omitempty"`
+	LoginUID     string        `json:"login_uid,omitempty"`  // audit SYSCALL auid：登录身份
+	SessionID    string        `json:"session_id,omitempty"` // audit SYSCALL ses：审计会话
 	Exe          string        `json:"exe,omitempty"`
 	Comm         string        `json:"comm,omitempty"`
 	Proto        string        `json:"proto"` // tcp / tcp6 / udp / udp6
@@ -380,6 +386,23 @@ type AgentHealth struct {
 	IncidentBatchLastError  string `json:"incident_batch_last_error,omitempty"`
 	IncidentBatchLocked     bool   `json:"incident_batch_locked,omitempty"`
 	IncidentBatchLockReason string `json:"incident_batch_lock_reason,omitempty"`
+	// SensitiveBaseline 敏感文件完整性基线状态；未审批初始化时明确为 uninitialized，不表示"未篡改"。
+	SensitiveBaseline *SensitiveBaselineStatus `json:"sensitive_baseline,omitempty"`
+}
+
+// SensitiveBaselineStatus 敏感文件完整性基线核验状态。
+type SensitiveBaselineStatus struct {
+	State         string    `json:"state"` // disabled / uninitialized / invalid / healthy / partial / mismatch
+	Reason        string    `json:"reason,omitempty"`
+	ApprovedBy    string    `json:"approved_by,omitempty"`
+	ApprovedAt    time.Time `json:"approved_at,omitempty"`
+	TrustAnchor   string    `json:"trust_anchor,omitempty"`
+	Files         int       `json:"files,omitempty"`
+	Checked       int       `json:"checked,omitempty"`
+	Mismatches    []string  `json:"mismatches,omitempty"`
+	Errors        []string  `json:"errors,omitempty"`
+	LastCheckAt   time.Time `json:"last_check_at,omitempty"`
+	LastSuccessAt time.Time `json:"last_success_at,omitempty"`
 }
 
 // AuditHealth Audit 数据源的真实性与端到端采集健康状态。

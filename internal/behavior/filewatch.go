@@ -3,6 +3,7 @@ package behavior
 import (
 	"fmt"
 	"path"
+	"strconv"
 	"strings"
 
 	"mtime.com/linux_Sentinel_Sec/internal/model"
@@ -134,8 +135,15 @@ func EvaluateFileEvent(ev model.FileEvent, hostID string) []model.BehaviorEvent 
 		return nil
 	}
 
+	// 登录身份（audit auid）与进程 uid 不一致地写账户/权限文件，是提权后修改账户的典型链路。
+	// auid 缺失或不可信时绝不猜测提权，沿用原有规则并显式标记证据缺失。
+	loginUID := sanitizeAuditUID(ev.LoginUID)
+	identityMismatch := loginUID != "" && loginUID != strconv.Itoa(ev.UID)
+
 	rule, sev, title := "", model.High, ""
 	switch {
+	case (cat == "credential" || cat == "ssh") && identityMismatch:
+		rule, sev, title = "BEH-033", model.Critical, "账户/权限文件异常写入（登录身份与进程身份不一致）"
 	case cat == "webroot" && isWebScript(ev.Path):
 		rule, sev, title = "BEH-027", model.Critical, "Web 目录异常写入可执行脚本"
 	case cat == "credential" || cat == "ssh" || cat == "persistence":
@@ -164,14 +172,28 @@ func EvaluateFileEvent(ev model.FileEvent, hostID string) []model.BehaviorEvent 
 	if ev.OldPath != "" {
 		target = fmt.Sprintf("%s → %s (%s)", ev.OldPath, ev.Path, opText)
 	}
+	loginText := ""
+	if loginUID != "" {
+		loginText = fmt.Sprintf(", login_uid=%s", loginUID)
+		if ev.SessionID != "" {
+			loginText += fmt.Sprintf(", ses=%s", ev.SessionID)
+		}
+		if identityMismatch {
+			loginText += "（登录身份与进程 uid 不一致，存在提权链路）"
+		}
+	}
+	advice := "核对该写入是否为合法变更；非预期时立即保留文件副本/日志，排查来源进程与登录记录"
+	if rule == "BEH-033" {
+		advice = "按 login_uid 与 ses 回溯登录会话和提权命令，核对是否为授权账户变更；非授权时隔离节点并保留 audit 日志"
+	}
 	e := model.BehaviorEvent{
 		Time:         now,
 		Rule:         rule,
 		Severity:     sev,
 		Title:        title,
 		Target:       target,
-		Detail:       fmt.Sprintf("进程 %s(pid=%d, uid=%d) 对 %s 执行 %s（成功）", comm, ev.Proc.PID, ev.UID, ev.Path, opText),
-		Advice:       "核对该写入是否为合法变更；非预期时立即保留文件副本/日志，排查来源进程与登录记录",
+		Detail:       fmt.Sprintf("进程 %s(pid=%d, uid=%d%s) 对 %s 执行 %s（成功）", comm, ev.Proc.PID, ev.UID, loginText, ev.Path, opText),
+		Advice:       advice,
 		MITRE:        RuleMetaOf(rule).MITRE,
 		Container:    ev.Container,
 		Proc:         &ev.Proc,
@@ -191,6 +213,22 @@ func EvaluateFileEvent(ev model.FileEvent, hostID string) []model.BehaviorEvent 
 	if ev.Exe != "" {
 		e.Evidence = append(e.Evidence, model.Evidence{Kind: "exe", Value: ev.Exe})
 	}
+	if loginUID != "" {
+		e.Evidence = append(e.Evidence, model.Evidence{Kind: "login_uid", Value: loginUID})
+		if ev.SessionID != "" {
+			e.Evidence = append(e.Evidence, model.Evidence{Kind: "audit_session", Value: ev.SessionID})
+		}
+	}
 	attachContext(&e, hostID, nil)
 	return []model.BehaviorEvent{e}
+}
+
+// sanitizeAuditUID 过滤 audit auid 未设置哨兵值；仅返回可归因的真实登录 UID。
+func sanitizeAuditUID(s string) string {
+	s = strings.TrimSpace(s)
+	switch s {
+	case "", "4294967295", "-1", "unset", "?":
+		return ""
+	}
+	return s
 }

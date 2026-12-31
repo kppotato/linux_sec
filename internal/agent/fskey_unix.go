@@ -21,3 +21,14 @@ func fsKey(dir string) string {
 	}
 	return "path:" + clean
 }
+
+// fileStatExtra 返回文件权限与属主信息（仅 Unix 平台可用）。
+func fileStatExtra(info os.FileInfo) (mode uint32, uid, gid int, ok bool) {
+	if info == nil {
+		return 0, 0, 0, false
+	}
+	if st, ok := info.Sys().(*syscall.Stat_t); ok && st != nil {
+		return uint32(st.Mode), int(st.Uid), int(st.Gid), true
+	}
+	return 0, 0, 0, false
+}

@@ -105,6 +105,12 @@ type BehaviorConfig struct {
 	ProcStateEnabled bool `yaml:"proc_state_enabled"`
 	// MaxEventsPerContainerPerMin 单容器每分钟普通事件展示上限（高危不丢弃）。
 	MaxEventsPerContainerPerMin int `yaml:"max_events_per_container_per_min"`
+	// SensitiveBaselineEnabled 是否启用敏感文件完整性基线核验（默认 false；需显式审批初始化）。
+	SensitiveBaselineEnabled bool `yaml:"sensitive_baseline_enabled"`
+	// SensitiveBaselineIntervalSec 敏感文件基线核验周期（秒，默认 60）。
+	SensitiveBaselineIntervalSec int `yaml:"sensitive_baseline_interval_sec"`
+	// SensitiveBaselineFiles 参与基线核验的敏感文件清单（为空时用默认清单）。
+	SensitiveBaselineFiles []string `yaml:"sensitive_baseline_files"`
 }
 
 // Default 返回默认配置。
@@ -120,17 +126,19 @@ func Default() *Config {
 		SuspiciousPorts:     []int{4444, 4445, 1337, 31337, 6667, 6666, 5555, 8888, 9001, 1080, 3389, 5900, 6379, 11211, 27017},
 		WhitelistUsers:      []string{"root"},
 		Behavior: BehaviorConfig{
-			DedupWindowMin:              5,
-			QuietAfterMin:               15,
-			IncidentWindowSec:           60,
-			AuditLog:                    "/var/log/audit/audit.log",
-			AuditEnabled:                true,
-			AuditRulesFile:              "/etc/audit/rules.d/sentinel.rules",
-			AuditHealthIntervalSec:      15,
-			AuditProbeEnabled:           false,
-			AuditProbeIntervalSec:       300,
-			ProcStateEnabled:            true,
-			MaxEventsPerContainerPerMin: 20,
+			DedupWindowMin:               5,
+			QuietAfterMin:                15,
+			IncidentWindowSec:            60,
+			AuditLog:                     "/var/log/audit/audit.log",
+			AuditEnabled:                 true,
+			AuditRulesFile:               "/etc/audit/rules.d/sentinel.rules",
+			AuditHealthIntervalSec:       15,
+			AuditProbeEnabled:            false,
+			AuditProbeIntervalSec:        300,
+			ProcStateEnabled:             true,
+			MaxEventsPerContainerPerMin:  20,
+			SensitiveBaselineEnabled:     false,
+			SensitiveBaselineIntervalSec: 60,
 		},
 		Performance: PerformanceConfig{
 			Enabled:              true,
@@ -303,6 +311,22 @@ func Load(path string) (*Config, error) {
 		case "max_events_per_container_per_min":
 			if n, err := strconv.Atoi(v); err == nil && n > 0 {
 				cfg.Behavior.MaxEventsPerContainerPerMin = n
+			}
+		case "sensitive_baseline_enabled":
+			cfg.Behavior.SensitiveBaselineEnabled = parseBool(v, cfg.Behavior.SensitiveBaselineEnabled)
+		case "sensitive_baseline_interval_sec":
+			if n, err := strconv.Atoi(v); err == nil && n > 0 {
+				cfg.Behavior.SensitiveBaselineIntervalSec = n
+			}
+		case "sensitive_baseline_files":
+			var files []string
+			for _, s := range vs {
+				if p := strings.TrimSpace(s); strings.HasPrefix(p, "/") {
+					files = append(files, p)
+				}
+			}
+			if len(files) > 0 {
+				cfg.Behavior.SensitiveBaselineFiles = files
 			}
 		case "performance_enabled":
 			cfg.Performance.Enabled = parseBool(v, cfg.Performance.Enabled)

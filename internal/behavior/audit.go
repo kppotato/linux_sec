@@ -47,6 +47,8 @@ type auditEntry struct {
 	ppid        int
 	uid         int
 	euid        int
+	auid        string // 登录 UID（audit SYSCALL auid），与进程 uid 分离
+	ses         string // 审计会话（audit SYSCALL ses）
 	exit        int
 	exe         string
 	key         string
@@ -316,6 +318,7 @@ func parseAuditEntries(content string) []*auditEntry {
 			e.ppid, _ = strconv.Atoi(e.fields["ppid"])
 			e.uid, _ = strconv.Atoi(e.fields["uid"])
 			e.euid, _ = strconv.Atoi(e.fields["euid"])
+			e.auid, e.ses = auditLoginFields(e.fields)
 			e.exit, _ = strconv.Atoi(e.fields["exit"])
 			e.success = e.fields["success"] == "yes"
 			e.exe = e.fields["exe"]
@@ -416,6 +419,7 @@ func parseAuditEntriesIncremental(content string, offsets []int64, pending map[s
 			e.ppid, _ = strconv.Atoi(e.fields["ppid"])
 			e.uid, _ = strconv.Atoi(e.fields["uid"])
 			e.euid, _ = strconv.Atoi(e.fields["euid"])
+			e.auid, e.ses = auditLoginFields(e.fields)
 			e.exit, _ = strconv.Atoi(e.fields["exit"])
 			e.success = e.fields["success"] == "yes"
 			e.exe = e.fields["exe"]
@@ -655,6 +659,22 @@ func isHexString(s string) bool {
 	return true
 }
 
+// auditLoginFields 提取登录 UID 与审计会话；过滤 audit 的"未设置"哨兵值，
+// 避免把 4294967295（auid=-1）误认为真实登录身份。
+func auditLoginFields(fields map[string]string) (auid, ses string) {
+	auid = strings.TrimSpace(fields["auid"])
+	switch auid {
+	case "", "4294967295", "-1", "unset", "?":
+		auid = ""
+	}
+	ses = strings.TrimSpace(fields["ses"])
+	switch ses {
+	case "", "4294967295", "-1", "unset", "?":
+		ses = ""
+	}
+	return auid, ses
+}
+
 // procKey 返回 audit 日志中的进程身份；audit 记录不含 StartTime，
 // 因此初始标记 Incomplete，需由 EnrichProcessKeys 从 /proc/<pid>/stat 补齐后才视为已确认身份。
 func (e *auditEntry) procKey() model.ProcessKey {
@@ -691,6 +711,8 @@ func (e *auditEntry) toExecEvent(sys string) (model.ExecEvent, bool) {
 		PPID:         e.ppid,
 		UID:          e.uid,
 		EUID:         e.euid,
+		LoginUID:     e.auid,
+		SessionID:    e.ses,
 		Comm:         e.comm(),
 		Exe:          e.exe,
 		Cmdline:      Redact(cmd),
@@ -769,6 +791,8 @@ func (e *auditEntry) fileEvent(meta auditPathInfo, oldPath, op, sys string) mode
 		Proc:         e.procKey(),
 		PPID:         e.ppid,
 		UID:          e.uid,
+		LoginUID:     e.auid,
+		SessionID:    e.ses,
 		Exe:          e.exe,
 		Comm:         e.comm(),
 		Path:         path,
@@ -797,6 +821,8 @@ func (e *auditEntry) toNetEvent(sys string) (model.NetEvent, bool) {
 		Time:         e.ts,
 		Proc:         e.procKey(),
 		PPID:         e.ppid,
+		LoginUID:     e.auid,
+		SessionID:    e.ses,
 		Exe:          e.exe,
 		Comm:         e.comm(),
 		Proto:        "tcp",
@@ -1656,6 +1682,12 @@ func EvaluateExecEvent(ev model.ExecEvent, root *fsutil.Root, hostID string) []m
 	out.Completeness = ev.Completeness
 	if ev.EventID != "" {
 		out.EventID = ev.EventID
+	}
+	if loginUID := sanitizeAuditUID(ev.LoginUID); loginUID != "" {
+		out.Evidence = append(out.Evidence, model.Evidence{Kind: "login_uid", Value: loginUID})
+		if ev.SessionID != "" {
+			out.Evidence = append(out.Evidence, model.Evidence{Kind: "audit_session", Value: ev.SessionID})
+		}
 	}
 	attachContext(out, hostID, &p)
 	out.Source = "auditd"
