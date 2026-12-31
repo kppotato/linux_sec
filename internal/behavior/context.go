@@ -46,6 +46,9 @@ func attachContext(ev *model.BehaviorEvent, hostID string, p *Proc) {
 		}
 		ev.EventID = EventID(ev.Rule, ev.Pattern+"|"+ev.Target, key, ev.Time)
 	}
+	if ev.TimeSource == "" {
+		ev.TimeSource = "agent_wall"
+	}
 }
 
 func procEvidence(p *Proc) []model.Evidence {

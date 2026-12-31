@@ -200,6 +200,7 @@ func EvaluateFileEvent(ev model.FileEvent, hostID string) []model.BehaviorEvent 
 		Comm:         comm,
 		Files:        []model.FileEvent{ev},
 		Source:       ev.Source,
+		TimeSource:   ev.TimeSource,
 		Completeness: ev.Completeness,
 	}
 	if ev.EventID != "" {

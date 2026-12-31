@@ -136,6 +136,7 @@ func (s *Store) SaveReport(rep *model.AgentReport) (*model.ReportIndex, error) {
 	a.Containers = rep.Containers
 	a.Events = rep.Events
 	a.LastSeen = rep.SentAt
+	a.ServerReceivedAt = now
 	a.LastReportID = rep.ReportID
 	a.LastReportAt = rep.SentAt
 	a.LastScore = rep.Report.Score

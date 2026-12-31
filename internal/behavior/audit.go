@@ -718,6 +718,7 @@ func (e *auditEntry) toExecEvent(sys string) (model.ExecEvent, bool) {
 		Cmdline:      Redact(cmd),
 		Cwd:          e.cwd,
 		Source:       "auditd",
+		TimeSource:   "audit_ts",
 		Completeness: e.completeness(),
 		ExitCode:     -1,
 	}
@@ -802,6 +803,7 @@ func (e *auditEntry) fileEvent(meta auditPathInfo, oldPath, op, sys string) mode
 		Dev:          meta.dev,
 		Inode:        meta.inode,
 		Source:       "auditd",
+		TimeSource:   "audit_ts",
 		Completeness: e.completeness(),
 	}
 	ev.EventID = auditEventID("file", e, sys, op+"|"+oldPath+"|"+path)
@@ -828,6 +830,7 @@ func (e *auditEntry) toNetEvent(sys string) (model.NetEvent, bool) {
 		Proto:        "tcp",
 		Success:      e.success,
 		Source:       "auditd",
+		TimeSource:   "audit_ts",
 		Completeness: e.completeness(),
 	}
 	if family == 10 {
@@ -1680,6 +1683,11 @@ func EvaluateExecEvent(ev model.ExecEvent, root *fsutil.Root, hostID string) []m
 	}
 	out.Source = "auditd"
 	out.Completeness = ev.Completeness
+	if ev.TimeSource != "" {
+		out.TimeSource = ev.TimeSource
+	} else {
+		out.TimeSource = "audit_ts"
+	}
 	if ev.EventID != "" {
 		out.EventID = ev.EventID
 	}

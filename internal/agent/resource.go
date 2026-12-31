@@ -819,6 +819,16 @@ func EvaluateCollectHealth(cs *model.CollectStatus, perf *model.PerfStatus, scan
 			reasons = append(reasons, src.name+"部分不可用"+reasonSuffix(src.st.Reason))
 		}
 	}
+	if cs.Clock != nil {
+		switch cs.Clock.State {
+		case "unavailable":
+			reasons = append(reasons, "无法读取单调时钟 /proc/uptime，事件时间可信度无法评估")
+		case "jump_detected":
+			reasons = append(reasons, "主机时钟检测到跳变，事件时间线仅作参考（需结合服务端接收时间与 Audit 原始时间）")
+		case "future_event_time":
+			reasons = append(reasons, "Audit 事件时间显著超前于本机时钟，事件时间线不可信")
+		}
+	}
 	if cs.Audit != nil && cs.Audit.State == "overloaded" {
 		confidence = model.ConfidencePartial
 		return finish(model.HealthOverloaded, reasons)

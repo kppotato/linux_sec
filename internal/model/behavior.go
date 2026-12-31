@@ -117,6 +117,8 @@ type ExecEvent struct {
 	Cwd       string        `json:"cwd,omitempty"`
 	Container *ContainerRef `json:"container,omitempty"`
 	Source    string        `json:"source"` // proc-host / proc-container / auditd / ebpf
+	// TimeSource 事件时间基准：audit_ts（audit 记录时间戳）/ agent_wall（Agent 采集本机时间）。
+	TimeSource string `json:"time_source,omitempty"`
 	// Completeness 事件完整性：complete（收到 EOE）/ unverified（日志未启用 EOE，无法确认）/
 	// expired（等待 EOE 超时，按不完整事件输出，不得当作完整事件）。仅 auditd 来源填写。
 	Completeness string `json:"completeness,omitempty"`
@@ -142,6 +144,7 @@ type FileEvent struct {
 	Inode        uint64        `json:"inode,omitempty"` // audit PATH 记录中的 inode（文件身份，区分同路径重建）
 	Container    *ContainerRef `json:"container,omitempty"`
 	Source       string        `json:"source"` // auditd / ebpf
+	TimeSource   string        `json:"time_source,omitempty"`
 	Completeness string        `json:"completeness,omitempty"`
 }
 
@@ -175,6 +178,7 @@ type NetEvent struct {
 	FD           int           `json:"fd,omitempty"` // 进程 fd（用于反查 socket 类型 tcp/udp）
 	Container    *ContainerRef `json:"container,omitempty"`
 	Source       string        `json:"source"` // auditd / ebpf / proc-snapshot
+	TimeSource   string        `json:"time_source,omitempty"`
 	Completeness string        `json:"completeness,omitempty"`
 }
 
@@ -446,6 +450,28 @@ type AuditHealth struct {
 	LastProbeAt         time.Time `json:"last_probe_at,omitempty"`
 }
 
+// ClockStatus 事件时间可信度：分别表达墙上时间、单调时钟、主机时间同步状态、
+// 时钟跳变与 Audit 事件时间超前，避免把不可信时间线当作准确时间线。
+// State：synced（存在正向同步标记）/ unknown（无法确认同步状态）/ jump_detected（检测到墙上时间跳变）/
+// future_event_time（Audit 事件时间显著超前于本机时钟）/ unavailable（单调时钟或时间源不可读）。
+type ClockStatus struct {
+	State              string    `json:"state"`
+	Reason             string    `json:"reason,omitempty"`
+	SyncSource         string    `json:"sync_source,omitempty"` // systemd-timesyncd / chrony / ntpd / none / unknown
+	WallTime           time.Time `json:"wall_time,omitempty"`
+	MonotonicUptimeSec float64   `json:"monotonic_uptime_sec,omitempty"`
+	BootID             string    `json:"boot_id,omitempty"`
+	WallDeltaMS        int64     `json:"wall_delta_ms,omitempty"`
+	MonotonicDeltaMS   int64     `json:"monotonic_delta_ms,omitempty"`
+	SkewMS             int64     `json:"skew_ms,omitempty"` // 墙上时间增量 - 单调时钟增量
+	JumpDetected       bool      `json:"jump_detected,omitempty"`
+	LastJumpAt         time.Time `json:"last_jump_at,omitempty"`
+	LastSampleAt       time.Time `json:"last_sample_at,omitempty"`
+	AuditEventLagSec   int64     `json:"audit_event_lag_sec,omitempty"`
+	EventTimeFuture    bool      `json:"event_time_future,omitempty"`
+	EventTimeSource    string    `json:"event_time_source,omitempty"` // 行为事件时间主要来源：audit_ts / agent_wall / mixed
+}
+
 // ModuleCoverage 单个检测模块的能力与覆盖情况。
 // 区分已配置、系统支持、实际生效和本轮成功采集，防止把“未检查”表达成“安全”。
 type ModuleCoverage struct {
@@ -480,6 +506,7 @@ type CollectStatus struct {
 	AuditEvictedEvents    int64            `json:"audit_evicted_events,omitempty"`    // 组装缓存满被淘汰的未完成事件数
 	IncidentOverflow      int              `json:"incident_overflow,omitempty"`       // 超过本地节点上限的未关闭入侵节点数（不静默删除）
 	Audit                 *AuditHealth     `json:"audit,omitempty"`                   // Audit 真实性与端到端采集验证结果
+	Clock                 *ClockStatus     `json:"clock,omitempty"`                   // 事件时间可信度（墙上/单调时钟/同步状态/跳变/未来事件时间）
 	Coverage              []ModuleCoverage `json:"coverage,omitempty"`                // 各检测模块能力/覆盖报告
 	Perf                  *PerfStatus      `json:"perf,omitempty"`                    // Agent 自身性能与资源预算状态
 	LastSuccess           time.Time        `json:"last_success_time"`

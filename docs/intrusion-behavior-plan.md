@@ -488,8 +488,9 @@ type CollectStatus struct {
 | BEH-031 | 服务角色业务目录异常写入 | FileEvent 写入服务业务目录且进程非该服务自身/发布工具 | 20 | P1 |
 | BEH-032 | 敏感文件完整性基线偏离 | 审批初始化的敏感文件 SHA-256 与基线不一致（本地基线，不等同于抗本机 root 篡改） | 35 | P1 |
 | BEH-033 | 账户/权限文件异常写入（登录身份链路） | FileEvent 写入 credential/ssh 类文件，且 audit `auid` 与进程 `uid` 不一致；附 `login_uid`/`audit_session` 证据 | 35 | P1 |
+| BEH-034 | 主机时钟异常/事件时间不可信 | 墙上时间增量与单调时钟增量偏差超过 5s，或 Audit 事件时间超前本机时间超过 60s；状态进入 `collect_status.clock` 并降级采集健康 | 25 | P1 |
 
-> 说明：BEH-009/017 保留为"命令行视角"的快速信号；BEH-021/027/028/030 由真实 FileEvent 驱动，证据更强，两者可同时命中并聚合。BEH-032 由 `sensitive_baseline` 独立核验产生，BEH-033 仅在登录身份可确认且与进程 uid 不一致时触发，避免 `auid` 缺失时臆测提权。
+> 说明：BEH-009/017 保留为"命令行视角"的快速信号；BEH-021/027/028/030 由真实 FileEvent 驱动，证据更强，两者可同时命中并聚合。BEH-032 由 `sensitive_baseline` 独立核验产生，BEH-033 仅在登录身份可确认且与进程 uid 不一致时触发，避免 `auid` 缺失时臆测提权。BEH-034 由时钟监控产生（10 分钟冷却），事件时间基准通过 `time_source`（`audit_ts`/`agent_wall`/`agent_monotonic`）与服务端接收时间 `server_received_at` 分离。
 
 ### 5.4 Incident 聚合与身份分层
 

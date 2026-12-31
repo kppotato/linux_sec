@@ -19,7 +19,7 @@ type RuleMeta struct {
 	BaseScore int
 }
 
-// ruleMetas 规则表（v1.1：BEH-001~033）。规则 ID 固定，不随顺序变化。
+// ruleMetas 规则表（v1.1：BEH-001~034）。规则 ID 固定，不随顺序变化。
 var ruleMetas = map[string]RuleMeta{
 	"BEH-001": {ID: "BEH-001", Title: "服务进程派生 Shell", Kind: "entry", MITRE: "T1059.004", BaseScore: 30},
 	"BEH-002": {ID: "BEH-002", Title: "服务进程派生下载/网络工具", Kind: "entry", MITRE: "T1105", BaseScore: 30},
@@ -54,6 +54,7 @@ var ruleMetas = map[string]RuleMeta{
 	"BEH-031": {ID: "BEH-031", Title: "服务角色业务目录异常写入", Kind: "file", MITRE: "T1105", BaseScore: 20},
 	"BEH-032": {ID: "BEH-032", Title: "敏感文件完整性基线偏离", Kind: "file", MITRE: "T1565.001", BaseScore: 35},
 	"BEH-033": {ID: "BEH-033", Title: "账户/权限文件异常写入（登录身份链路）", Kind: "file", MITRE: "T1098", BaseScore: 35},
+	"BEH-034": {ID: "BEH-034", Title: "主机时钟异常/事件时间不可信", Kind: "health", MITRE: "T1070.006", BaseScore: 25},
 }
 
 // RuleMetaOf 返回规则元数据。

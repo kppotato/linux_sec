@@ -405,6 +405,8 @@ func Execute(args []string) int {
 		splitCSV(opt.SensitiveBaselineFiles),
 		time.Duration(opt.SensitiveBaselineIntervalSec)*time.Second,
 		opt.SensitiveBaselineEnabled)
+	// 事件时间可信度：墙上/单调时钟、同步状态、跳变与 Audit 事件时间超前检测。
+	clockMon := newClockMonitor(root, opt.StateDir, 30*time.Second)
 	// auditd 事件源（可选）：execve / 文件操作 / connect；持久化游标 + 轮转处理 + 后台 1s 增量消费。
 	var tailer *behavior.AuditTailer
 	var pump *auditPump
@@ -532,6 +534,22 @@ func Execute(args []string) int {
 			rep.Events = append(rep.Events, baseEvents...)
 			fmt.Printf("[agent][INTEGRITY] 敏感文件完整性基线偏离: %v\n", baseStatus.Mismatches)
 		}
+		// 事件时间可信度：区分墙上/单调时钟与 Audit 事件时间，跳变或事件时间超前时告警。
+		var lastAuditEvent time.Time
+		if status.Audit != nil {
+			lastAuditEvent = status.Audit.LastEventAt
+		}
+		clockStatus, clockEvents := clockMon.Observe(now, lastAuditEvent)
+		if len(clockEvents) > 0 {
+			rep.Events = append(rep.Events, clockEvents...)
+			fmt.Printf("[agent][CLOCK] %s\n", clockStatus.Reason)
+		}
+		if opt.AuditEnabled {
+			clockStatus.EventTimeSource = "audit_ts+agent_wall"
+		} else {
+			clockStatus.EventTimeSource = "agent_wall"
+		}
+		status.Clock = &clockStatus
 		// 服务角色短期例外：命中仅降级保留审计记录，绝不删除事件或自动加白。
 		servicePolicy.Apply(rep.Events, now)
 		srChanged, srOldVer, srOldDigest, srErr := observeServiceRoleConfig(opt.StateDir, scanCfg.ServiceRolesVersion, scanCfg.ServiceRolesDigest, now)

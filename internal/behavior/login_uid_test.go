@@ -21,6 +21,9 @@ func TestAuditLoginUIDPropagationAndBEH033(t *testing.T) {
 	if len(execs) != 1 || execs[0].LoginUID != "1000" || execs[0].SessionID != "42" {
 		t.Fatalf("ExecEvent 应携带 auid/ses: %+v", execs)
 	}
+	if execs[0].TimeSource != "audit_ts" || files[0].TimeSource != "audit_ts" || nets[0].TimeSource != "audit_ts" {
+		t.Fatalf("audit 事件必须标记时间基准为 audit_ts: exec=%s file=%s net=%s", execs[0].TimeSource, files[0].TimeSource, nets[0].TimeSource)
+	}
 	if len(files) != 2 || files[0].LoginUID != "1000" || files[0].SessionID != "42" {
 		t.Fatalf("FileEvent 应携带 auid/ses: %+v", files)
 	}
@@ -35,6 +38,9 @@ func TestAuditLoginUIDPropagationAndBEH033(t *testing.T) {
 	evs := EvaluateFileEvent(files[0], "host-1")
 	if len(evs) != 1 || evs[0].Rule != "BEH-033" || evs[0].Severity != model.Critical {
 		t.Fatalf("提权写账户文件应触发 BEH-033: %+v", evs)
+	}
+	if evs[0].TimeSource != "audit_ts" {
+		t.Fatalf("行为事件应继承 audit_ts 时间基准: %+v", evs[0])
 	}
 	if !strings.Contains(evs[0].Detail, "login_uid=1000") || !strings.Contains(evs[0].Detail, "ses=42") {
 		t.Fatalf("事件详情应包含登录身份链路: %+v", evs[0])

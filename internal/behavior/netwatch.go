@@ -76,6 +76,7 @@ func EvaluateNetEvent(ev model.NetEvent, hostID string) []model.BehaviorEvent {
 		Comm:         comm,
 		Network:      []model.NetEvent{ev},
 		Source:       ev.Source,
+		TimeSource:   ev.TimeSource,
 		Completeness: ev.Completeness,
 	}
 	if ev.EventID != "" {

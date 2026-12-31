@@ -88,17 +88,21 @@ type AnomalyRecord struct {
 
 // HostState 服务端保存的主机状态（每台一个文件，心跳/异常上报时更新）。
 type HostState struct {
-	ID                       string         `json:"id"`
-	Hostname                 string         `json:"hostname"`
-	AgentVersion             string         `json:"agent_version,omitempty"`
-	Tags                     []string       `json:"tags,omitempty"`
-	Runtime                  RuntimeInfo    `json:"runtime"`
-	System                   SystemInfo     `json:"system"`
-	Score                    int            `json:"score"`
-	Grade                    string         `json:"grade,omitempty"`
-	Summary                  Summary        `json:"summary"`
-	FirstSeen                time.Time      `json:"first_seen"`
-	LastSeen                 time.Time      `json:"last_seen"`
+	ID           string      `json:"id"`
+	Hostname     string      `json:"hostname"`
+	AgentVersion string      `json:"agent_version,omitempty"`
+	Tags         []string    `json:"tags,omitempty"`
+	Runtime      RuntimeInfo `json:"runtime"`
+	System       SystemInfo  `json:"system"`
+	Score        int         `json:"score"`
+	Grade        string      `json:"grade,omitempty"`
+	Summary      Summary     `json:"summary"`
+	FirstSeen    time.Time   `json:"first_seen"`
+	LastSeen     time.Time   `json:"last_seen"`
+	// ServerReceivedAt 服务端实际接收最近一次上报的时间；与 Agent SentAt（依赖 Agent 本机时钟）分离。
+	ServerReceivedAt time.Time `json:"server_received_at,omitempty"`
+	// ClockSkewSec 服务端接收时间与 Agent SentAt 的差值（秒）；正数表示 Agent 时钟落后于服务端。
+	ClockSkewSec             int64          `json:"clock_skew_sec,omitempty"`
 	Online                   bool           `json:"online"`
 	ActiveAnomalies          int            `json:"active_anomalies"`
 	ResolvedAnomalies        int            `json:"resolved_anomalies"`

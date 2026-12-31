@@ -37,20 +37,21 @@ type SystemInfo struct {
 
 // AgentInfo 服务端保存的 Agent 档案。
 type AgentInfo struct {
-	ID           string      `json:"id"`
-	Hostname     string      `json:"hostname"`
-	Runtime      RuntimeInfo `json:"runtime"`
-	System       SystemInfo  `json:"system"`
-	Tags         []string    `json:"tags,omitempty"`
-	FirstSeen    time.Time   `json:"first_seen"`
-	LastSeen     time.Time   `json:"last_seen"`
-	LastReportID string      `json:"last_report_id,omitempty"`
-	LastReportAt time.Time   `json:"last_report_at,omitempty"`
-	LastScore    int         `json:"last_score"`
-	LastGrade    string      `json:"last_grade,omitempty"`
-	LastSummary  Summary     `json:"last_summary"`
-	ReportCount  int         `json:"report_count"`
-	Online       bool        `json:"online"`
+	ID               string      `json:"id"`
+	Hostname         string      `json:"hostname"`
+	Runtime          RuntimeInfo `json:"runtime"`
+	System           SystemInfo  `json:"system"`
+	Tags             []string    `json:"tags,omitempty"`
+	FirstSeen        time.Time   `json:"first_seen"`
+	LastSeen         time.Time   `json:"last_seen"`
+	ServerReceivedAt time.Time   `json:"server_received_at,omitempty"` // 服务端接收时间，独立于 Agent 本机时钟
+	LastReportID     string      `json:"last_report_id,omitempty"`
+	LastReportAt     time.Time   `json:"last_report_at,omitempty"`
+	LastScore        int         `json:"last_score"`
+	LastGrade        string      `json:"last_grade,omitempty"`
+	LastSummary      Summary     `json:"last_summary"`
+	ReportCount      int         `json:"report_count"`
+	Online           bool        `json:"online"`
 	// Containers 宿主机上发现的容器清单（由宿主机 Agent 采集，容器内无需装 Agent）。
 	Containers []ContainerInfo `json:"containers,omitempty"`
 	// Events 最近一次上报携带的行为事件（进程树差分/父子链异常，仅异常才上报）。
@@ -92,6 +93,9 @@ type BehaviorEvent struct {
 	Files     []FileEvent   `json:"files,omitempty"`
 	Evidence  []Evidence    `json:"evidence,omitempty"`
 	Source    string        `json:"source,omitempty"`
+	// TimeSource 事件时间基准：audit_ts（audit 记录时间戳）/ agent_wall（Agent 采集时本机墙上时间）/
+	// agent_monotonic（由单调时钟推导的 Agent 时间）；用于与服务端接收时间区分，不混为同一时间来源。
+	TimeSource string `json:"time_source,omitempty"`
 	// Completeness 证据完整性（来自 auditd 组装状态）：complete / unverified / expired；
 	// 非 complete 表示事件可能缺少部分记录，需按低置信度/部分证据看待。
 	Completeness string `json:"completeness,omitempty"`

@@ -320,6 +320,11 @@ func (s *AnomalyStore) ApplyHeartbeat(hb *model.Heartbeat) error {
 		h.CollectDegraded = cs.DegradedNow() || cs.AuditSource.State == "unavailable" || cs.FileSource.State == "unavailable" || cs.NetworkSource.State == "unavailable"
 	}
 	h.LastSeen = now
+	recv := time.Now()
+	h.ServerReceivedAt = recv
+	if !hb.SentAt.IsZero() {
+		h.ClockSkewSec = int64(recv.Sub(hb.SentAt).Seconds())
+	}
 	return s.flushHostLocked(hb.AgentID)
 }
 
@@ -490,6 +495,11 @@ func (s *AnomalyStore) ApplyAnomalies(rep *model.AnomalyReport) (accepted int, e
 
 	h := s.hostLocked(rep.AgentID, now)
 	h.LastSeen = now
+	recv := time.Now()
+	h.ServerReceivedAt = recv
+	if !rep.SentAt.IsZero() {
+		h.ClockSkewSec = int64(recv.Sub(rep.SentAt).Seconds())
+	}
 	f := s.fileLocked(rep.AgentID)
 	seen := make(map[string]bool, len(f.SeenEventIDs))
 	for _, id := range f.SeenEventIDs {
