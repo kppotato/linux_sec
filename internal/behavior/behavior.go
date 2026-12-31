@@ -455,9 +455,15 @@ func buildChainWithGrave(snap *Snapshot, p Proc, grave map[int]graveEntry) []mod
 	seen := map[int]bool{}
 	cur := p
 	for depth := 0; depth < maxChainDepth; depth++ {
+		// 仅已确认 StartTime 的进程写入链身份；未确认时保持 0，避免与 PID 复用后的进程误合并。
+		startTime := cur.StartTime
+		if cur.IdentityIncomplete {
+			startTime = 0
+		}
 		chain = append(chain, model.ProcNode{
 			PID: cur.PID, PPID: cur.PPID, Comm: cur.Comm,
 			Cmdline: truncate(cur.Cmdline, 160), Exe: cur.Exe, UID: cur.UID,
+			StartTime: startTime,
 		})
 		if cur.PPID <= 0 || cur.PPID == cur.PID || seen[cur.PID] {
 			break

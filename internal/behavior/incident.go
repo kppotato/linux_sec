@@ -58,6 +58,162 @@ func (o IncidentOptions) withDefaults() IncidentOptions {
 // 视为同一次行为的时间窗口；过长会误合并同一进程的重复执行，过短则无法跨源去重。
 const crossSourceWindow = 2 * time.Second
 
+// 关联置信度：完整 ProcessKey 命中为 strong；仅有不完整身份的进程链 PID 重叠为 weak；
+// 无任何身份证据、仅同关联键时间窗为 time_only（弱关联，不得当作已确认同一攻击链）。
+const (
+	corrStrong   = "strong"
+	corrWeak     = "weak"
+	corrTimeOnly = "time_only"
+)
+
+func corrConfidenceOf(rank int) string {
+	switch rank {
+	case 3:
+		return corrStrong
+	case 2:
+		return corrWeak
+	case 1:
+		return corrTimeOnly
+	default:
+		return ""
+	}
+}
+
+func corrRankOf(conf string) int {
+	switch conf {
+	case corrStrong:
+		return 3
+	case corrWeak:
+		return 2
+	case corrTimeOnly:
+		return 1
+	default:
+		return 0
+	}
+}
+
+// identityView 汇总一条事件或一个入侵节点中可确认的进程身份。
+// 完整身份 = HostID + PID + StartTime；未确认 StartTime 的 PID 只作为弱身份，
+// 绝不与已确认的同一 PID（可能已发生 PID 复用）混为一谈。
+type identityView struct {
+	complete             map[string]bool
+	confirmedPID         map[int]bool
+	weakPID              map[int]bool
+	primaryIncompletePID int
+}
+
+func newIdentityView() identityView {
+	return identityView{
+		complete:     map[string]bool{},
+		confirmedPID: map[int]bool{},
+		weakPID:      map[int]bool{},
+	}
+}
+
+func (v identityView) addKey(k model.ProcessKey, hostID string, primary bool) {
+	if k.PID <= 0 {
+		return
+	}
+	if !k.Incomplete && k.StartTime > 0 {
+		h := k.HostID
+		if h == "" {
+			h = hostID
+		}
+		v.complete[(model.ProcessKey{HostID: h, PID: k.PID, StartTime: k.StartTime}).Key()] = true
+		v.confirmedPID[k.PID] = true
+		return
+	}
+	v.weakPID[k.PID] = true
+	if primary {
+		v.primaryIncompletePID = k.PID
+	}
+}
+
+func (v identityView) addChain(chain []model.ProcNode, hostID string) {
+	for _, c := range chain {
+		v.addKey(model.ProcessKey{HostID: hostID, PID: c.PID, StartTime: c.StartTime, Incomplete: c.StartTime == 0}, hostID, false)
+	}
+}
+
+func eventIdentityView(ev model.BehaviorEvent, hostID string) identityView {
+	v := newIdentityView()
+	if ev.Proc != nil {
+		v.addKey(*ev.Proc, hostID, true)
+	}
+	v.addChain(ev.Chain, hostID)
+	return v
+}
+
+func nodeIdentityView(n *model.IntrusionNode) identityView {
+	v := newIdentityView()
+	if n == nil {
+		return v
+	}
+	hostID := n.AgentID
+	if n.ServiceProc != nil {
+		v.addKey(n.ServiceProc.Key, hostID, false)
+	}
+	if n.EntryProc != nil {
+		v.addKey(n.EntryProc.Key, hostID, true)
+	}
+	v.addChain(n.Chain, hostID)
+	for _, s := range n.Signals {
+		if s.Proc != nil {
+			v.addKey(*s.Proc, hostID, false)
+		}
+		v.addChain(s.Chain, hostID)
+	}
+	return v
+}
+
+// correlationRank 评估事件是否能合并到已有节点：
+//   - 3：完整 ProcessKey 命中（强关联）；
+//   - 2：双方该 PID 均未确认身份，仅进程链/弱 PID 在窗口内重叠（弱关联）；
+//   - 1：双方都没有已确认身份，仅同关联键时间窗（时间关联）；
+//   - 0：身份冲突或超出窗口，禁止合并（防止 PID 复用、容器重建、同名进程误合并）。
+func correlationRank(nodeView, evView identityView, now, lastSeen time.Time, window time.Duration) int {
+	if now.Sub(lastSeen) > window {
+		return 0
+	}
+	for k := range evView.complete {
+		if nodeView.complete[k] {
+			return 3
+		}
+	}
+	// 主身份不完整且 PID 已被对方确认为另一启动时刻：存在 PID 复用风险，禁止按 PID 合并。
+	if evView.primaryIncompletePID > 0 && nodeView.confirmedPID[evView.primaryIncompletePID] {
+		return 0
+	}
+	if nodeView.primaryIncompletePID > 0 && evView.confirmedPID[nodeView.primaryIncompletePID] {
+		return 0
+	}
+	for pid := range evView.weakPID {
+		if nodeView.weakPID[pid] && !nodeView.confirmedPID[pid] && !evView.confirmedPID[pid] {
+			return 2
+		}
+	}
+	if len(evView.complete) == 0 && len(nodeView.complete) == 0 {
+		return 1
+	}
+	return 0
+}
+
+// containerInstanceScope 返回容器实例去重作用域；宿主机事件共用 "host"。
+func containerInstanceScope(c *model.ContainerRef) string {
+	if c == nil || c.ID == "" {
+		return "host"
+	}
+	return c.ID
+}
+
+// sameContainerInstance 阻止同一逻辑容器的不同实例（重建后 PID 复用）被合并为一个 Incident。
+func sameContainerInstance(a, b *model.ContainerRef) bool {
+	if a == nil || b == nil {
+		return true
+	}
+	return a.ID == "" || b.ID == "" || a.ID == b.ID
+}
+
 // seenSignal 跨源去重记录（保留原始 EventID 与采集来源，便于优先保留 auditd 证据）。
 type seenSignal struct {
 	at         time.Time
@@ -161,10 +317,20 @@ func IncidentID(corrKey, entryEventID string) string {
 }
 
 // EventFingerprint 生成事件指纹（去重/聚合用，不含 PID、短 ID、临时端口等不稳定字段）。
+// 文件身份（dev|inode）参与指纹，避免同一路径被删除重建后仍被当作同一文件。
 func EventFingerprint(ev model.BehaviorEvent) string {
 	target := rePIDs.ReplaceAllString(strings.ToLower(ev.Target), "")
 	target = strings.Join(strings.Fields(target), " ")
-	return shortHash(ev.Rule + "|" + ev.Pattern + "|" + ContainerKey(ev.Container) + "|" + target)
+	ids := make([]string, 0, 3)
+	for _, f := range ev.Files {
+		if id := f.FileID(); id != "" {
+			ids = append(ids, id)
+			if len(ids) == 3 {
+				break
+			}
+		}
+	}
+	return shortHash(ev.Rule + "|" + ev.Pattern + "|" + ContainerKey(ev.Container) + "|" + target + "|" + strings.Join(ids, ","))
 }
 
 var rePIDs = regexp.MustCompile(`pid=\d+|ppid=\d+`)
@@ -207,9 +373,12 @@ func (t *IncidentTracker) Feed(events []model.BehaviorEvent, now time.Time, comp
 		ev.Target = Redact(ev.Target)
 		ev.Chain = RedactChain(ev.Chain)
 
+		// 容器实例隔离：同一逻辑容器重建后 PID 可能复用，去重与合并都不得跨实例。
+		scope := containerInstanceScope(ev.Container)
 		// 1) 精确 EventID 去重：auditd 与 /proc 快照重复上报同一事件时只保留一次信号，
 		//    若先前由快照记录、现在由 auditd 捕获，则替换为 auditd 证据。
-		if prev, ok := t.seenEvents[ev.EventID]; ok && now.Sub(prev.at) <= t.opts.DedupWindow {
+		eventKey := scope + "|" + ev.EventID
+		if prev, ok := t.seenEvents[eventKey]; ok && now.Sub(prev.at) <= t.opts.DedupWindow {
 			t.preferAuditSignal(prev, ev)
 			continue
 		}
@@ -218,7 +387,7 @@ func (t *IncidentTracker) Feed(events []model.BehaviorEvent, now time.Time, comp
 		key := derefProc(ev.Proc)
 		identityKey := ""
 		if !key.Incomplete && key.PID > 0 && key.StartTime > 0 {
-			identityKey = ev.Rule + "|" + key.Key()
+			identityKey = ev.Rule + "|" + scope + "|" + key.Key()
 			if prev, ok := t.seenIdentity[identityKey]; ok && now.Sub(prev.at) <= crossSourceWindow {
 				t.preferAuditSignal(prev, ev)
 				continue
@@ -227,14 +396,14 @@ func (t *IncidentTracker) Feed(events []model.BehaviorEvent, now time.Time, comp
 
 		fp := EventFingerprint(ev)
 		corr := correlationOf(t.hostID, ev)
-		node := t.findNode(corr, ev, now)
+		node, rank := t.findNode(corr, ev, now)
 		t.lastSeen[fp] = now
 
 		if node == nil {
-			node = t.newNode(corr, ev, now, complete)
+			node = t.newNode(corr, ev, now, complete, rank)
 			t.nodes[node.IncidentID] = node
 		} else {
-			appendSignal(node, ev, now)
+			appendSignal(node, ev, now, rank)
 			if node.State == model.StateClosed {
 				// 已关闭的入侵再次出现新行为：重新打开。
 				setState(node, model.StateOngoing, "关闭后再次出现关联行为", now)
@@ -251,7 +420,7 @@ func (t *IncidentTracker) Feed(events []model.BehaviorEvent, now time.Time, comp
 			eventID:    ev.EventID,
 			source:     ev.Source,
 		}
-		t.seenEvents[ev.EventID] = rec
+		t.seenEvents[eventKey] = rec
 		if identityKey != "" {
 			t.seenIdentity[identityKey] = rec
 		}
@@ -350,87 +519,70 @@ func correlationOf(hostID string, ev model.BehaviorEvent) string {
 	return CorrelationKey(hostID, ev.Container, service)
 }
 
-func (t *IncidentTracker) findNode(corr string, ev model.BehaviorEvent, now time.Time) *model.IntrusionNode {
+// findNode 返回可合并的节点与关联置信度（0 表示不得合并）。
+func (t *IncidentTracker) findNode(corr string, ev model.BehaviorEvent, now time.Time) (*model.IntrusionNode, int) {
+	evView := eventIdentityView(ev, t.hostID)
 	var best *model.IntrusionNode
+	bestRank := 0
 	for _, n := range t.nodes {
-		if n.CorrelationKey != corr {
+		if n.CorrelationKey != corr || !sameContainerInstance(n.Container, ev.Container) {
+			continue
+		}
+		rank := correlationRank(nodeIdentityView(n), evView, now, n.LastSeen, t.opts.Window)
+		if rank == 0 {
 			continue
 		}
 		if n.State == model.StateClosed {
 			// 已关闭节点只在聚合窗口内出现新行为时重新打开；更晚的攻击视为新的 Incident。
-			if now.Sub(n.LastSeen) <= t.opts.Window {
-				if best == nil {
-					best = n
-				}
+			// correlationRank 已保证 now.Sub(n.LastSeen) <= t.opts.Window。
+			if best == nil || rank > bestRank {
+				best, bestRank = n, rank
 			}
 			continue
 		}
-		// 进程存在祖先/后代关系，或同服务在聚合窗口内。
-		if sharesProcess(n, ev) || now.Sub(n.LastSeen) <= t.opts.Window {
-			if best == nil || n.LastSeen.After(best.LastSeen) {
-				best = n
-			}
+		if rank > bestRank || (rank == bestRank && (best == nil || n.LastSeen.After(best.LastSeen))) {
+			best, bestRank = n, rank
 		}
 	}
-	return best
+	return best, bestRank
 }
 
-func sharesProcess(n *model.IntrusionNode, ev model.BehaviorEvent) bool {
-	if ev.Proc != nil {
-		if n.EntryProc != nil && n.EntryProc.PID == ev.Proc.PID {
-			return true
-		}
-		if n.ServiceProc != nil && n.ServiceProc.PID == ev.Proc.PID {
-			return true
-		}
-	}
-	pids := map[int]bool{}
-	for _, s := range n.Signals {
-		if s.Proc != nil {
-			pids[s.Proc.PID] = true
-		}
-		for _, c := range s.Chain {
-			pids[c.PID] = true
-		}
-	}
-	for _, c := range ev.Chain {
-		if pids[c.PID] {
-			return true
-		}
-	}
-	if ev.Proc != nil && pids[ev.Proc.PID] {
-		return true
-	}
-	return false
-}
-
-func (t *IncidentTracker) newNode(corr string, ev model.BehaviorEvent, now time.Time, complete bool) *model.IntrusionNode {
+func (t *IncidentTracker) newNode(corr string, ev model.BehaviorEvent, now time.Time, complete bool, rank int) *model.IntrusionNode {
 	id := IncidentID(corr, ev.EventID)
+	conf := corrConfidenceOf(rank)
+	if conf == "" {
+		// 独立新节点：以入口事件自身身份的完整度标注置信度，避免留空被误解为"已确认"。
+		conf = entryConfidence(ev)
+	}
 	n := &model.IntrusionNode{
-		IncidentID:     id,
-		CorrelationKey: corr,
-		Fingerprint:    EventFingerprint(ev),
-		AgentID:        t.hostID,
-		Hostname:       t.hostname,
-		Container:      ev.Container,
-		State:          model.StateOpen,
-		Severity:       ev.Severity,
-		Score:          ev.Score,
-		EntryRule:      ev.Rule,
-		EntryTitle:     ev.Title,
-		FirstSeen:      now,
-		LastSeen:       now,
-		Chain:          ev.Chain,
-		Signals:        []model.BehaviorEvent{ev},
-		DataComplete:   complete,
+		IncidentID:            id,
+		CorrelationKey:        corr,
+		CorrelationConfidence: conf,
+		Fingerprint:           EventFingerprint(ev),
+		AgentID:               t.hostID,
+		Hostname:              t.hostname,
+		Container:             ev.Container,
+		State:                 model.StateOpen,
+		Severity:              ev.Severity,
+		Score:                 ev.Score,
+		EntryRule:             ev.Rule,
+		EntryTitle:            ev.Title,
+		FirstSeen:             now,
+		LastSeen:              now,
+		Chain:                 ev.Chain,
+		Signals:               []model.BehaviorEvent{ev},
+		DataComplete:          complete,
 	}
 	if n.Score == 0 {
 		n.Score = ev.BaseScore
 	}
-	// 入口/服务进程定位。
+	// 入口/服务进程定位；链节点缺失 StartTime 时，用事件主身份补齐同一 PID 的身份。
 	idx := serviceFromChain(ev.Chain)
 	if idx >= 0 {
 		n.ServiceProc = ProcRefFromNode(ev.Chain[idx], t.hostID)
+		if n.ServiceProc.Key.StartTime == 0 && ev.Proc != nil && ev.Proc.PID == n.ServiceProc.PID {
+			n.ServiceProc.Key = *ev.Proc
+		}
 	}
 	if IsServiceProc(ev.Comm) && n.ServiceProc == nil {
 		n.ServiceProc = &model.ProcRef{Comm: ev.Comm, Key: derefProc(ev.Proc)}
@@ -438,6 +590,9 @@ func (t *IncidentTracker) newNode(corr string, ev model.BehaviorEvent, now time.
 	if len(ev.Chain) > 0 {
 		last := ev.Chain[len(ev.Chain)-1]
 		n.EntryProc = ProcRefFromNode(last, t.hostID)
+		if n.EntryProc.Key.StartTime == 0 && ev.Proc != nil && ev.Proc.PID == n.EntryProc.PID {
+			n.EntryProc.Key = *ev.Proc
+		}
 	} else if ev.Proc != nil {
 		n.EntryProc = &model.ProcRef{PID: ev.Proc.PID, Comm: ev.Comm, Key: *ev.Proc}
 	}
@@ -454,7 +609,21 @@ func (t *IncidentTracker) newNode(corr string, ev model.BehaviorEvent, now time.
 	return n
 }
 
-func appendSignal(n *model.IntrusionNode, ev model.BehaviorEvent, now time.Time) {
+// entryConfidence 根据入口事件自身身份完整度返回置信度（用于独立新节点）。
+func entryConfidence(ev model.BehaviorEvent) string {
+	if ev.Proc != nil && !ev.Proc.Incomplete && ev.Proc.StartTime > 0 {
+		return corrStrong
+	}
+	if ev.Proc != nil || len(ev.Chain) > 0 {
+		return corrWeak
+	}
+	return corrTimeOnly
+}
+
+func appendSignal(n *model.IntrusionNode, ev model.BehaviorEvent, now time.Time, rank int) {
+	if rank > corrRankOf(n.CorrelationConfidence) {
+		n.CorrelationConfidence = corrConfidenceOf(rank)
+	}
 	n.Signals = append(n.Signals, ev)
 	if len(n.Signals) > 200 {
 		n.Signals = n.Signals[len(n.Signals)-200:]
@@ -502,6 +671,17 @@ func collectNodeArtifacts(n *model.IntrusionNode, ev model.BehaviorEvent) {
 	n.Files = append(n.Files, ev.Files...)
 	if len(n.Files) > 100 {
 		n.Files = n.Files[len(n.Files)-100:]
+	}
+	// 已确认 dev/inode 的文件身份作为结构化证据保留，区分同路径删除重建。
+	added := 0
+	for _, f := range ev.Files {
+		if id := f.FileID(); id != "" {
+			addEvidence(n, []model.Evidence{{Kind: "file_id", Value: f.Path + " " + id}})
+			added++
+			if added >= 3 {
+				break
+			}
+		}
 	}
 }
 

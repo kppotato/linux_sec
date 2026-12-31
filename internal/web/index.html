@@ -206,7 +206,7 @@ function incidentCard(n){
   const chainText = chain.map(c=>`<span class="target">${esc(c.comm)}(${c.pid})</span>`).join(`<span class="arrow">→</span>`);
   const svc = n.service_proc ? `${esc(n.service_proc.comm)}(${n.service_proc.pid})` : "-";
   const cont = n.container ? `容器 ${esc(n.container.name||n.container.short_id||n.container.key)}` : "宿主机";
-  const files = (n.files||[]).slice(-3).map(f=>`<div class="frow"><b>文件</b> <span class="target">${esc(f.operation)} ${esc(f.path)}</span> · ${esc(f.comm||"")}</div>`).join("");
+  const files = (n.files||[]).slice(-3).map(f=>`<div class="frow"><b>文件</b> <span class="target">${esc(f.operation)} ${esc(f.path)}</span> · ${esc(f.comm||"")}${f.dev&&f.inode?` · <span class="fid">dev=${esc(f.dev)} inode=${esc(f.inode)}</span>`:""}</div>`).join("");
   const nets = (n.network||[]).slice(-3).map(x=>`<div class="frow"><b>连接</b> <span class="target">${esc(x.comm||"")} → ${esc(x.remote_ip)}:${x.remote_port}</span></div>`).join("");
   const evs = (n.evidence||[]).slice(-5).map(e=>`<span class="target">${esc(e.kind)}: ${esc(e.value)}</span>`).join(" ");
   const closedBtn = n.state!=="closed" ? `<button class="btn small inc-close" data-id="${esc(n.incident_id)}" data-agent="${esc(n.agent_id)}" style="margin-left:auto">关闭</button>` : `<span class="fid" style="margin-left:auto">${esc(n.closed_by||"")} ${fmtTime(n.closed_at)}</span>`;
@@ -218,7 +218,7 @@ function incidentCard(n){
       <span class="badge ${n.state==="closed"?"":"warnb"}">${STATE_LABEL[n.state]||esc(n.state)}</span>
       ${closedBtn}
     </div>
-    <div class="frow"><b>主机</b> ${esc(n.hostname||n.agent_id)} · <b>环境</b> ${cont} · <b>入口服务</b> ${svc} · <b>评分</b> ${n.score||0} · <b>累计</b> ${n.count||1} 次</div>
+    <div class="frow"><b>主机</b> ${esc(n.hostname||n.agent_id)} · <b>环境</b> ${cont} · <b>入口服务</b> ${svc} · <b>评分</b> ${n.score||0} · <b>累计</b> ${n.count||1} 次${n.correlation_confidence&&n.correlation_confidence!=="strong"?` · <b>关联置信度</b> ${esc(n.correlation_confidence)}`:""}</div>
     <div class="frow"><b>时间</b> 首次 ${fmtTime(n.first_seen)} · 最近 ${fmtTime(n.last_seen)}${n.state_reason?` · ${esc(n.state_reason)}`:""}</div>
     ${chainText?`<div class="frow"><b>进程链</b> <span class="chain">${chainText}</span></div>`:""}
     ${files}${nets}

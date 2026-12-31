@@ -173,7 +173,7 @@ func ProcRefFromProc(p Proc, hostID string) *model.ProcRef {
 		Cmdline: Redact(p.Cmdline),
 		UID:     p.UID,
 		Cwd:     p.Cwd,
-		Key:     model.ProcessKey{HostID: hostID, PID: p.PID, StartTime: p.StartTime},
+		Key:     model.ProcessKey{HostID: hostID, PID: p.PID, StartTime: p.StartTime, Incomplete: p.IdentityIncomplete || p.StartTime == 0},
 	}
 }
 
@@ -186,7 +186,7 @@ func ProcRefFromNode(n model.ProcNode, hostID string) *model.ProcRef {
 		Exe:     n.Exe,
 		Cmdline: Redact(n.Cmdline),
 		UID:     n.UID,
-		Key:     model.ProcessKey{HostID: hostID, PID: n.PID},
+		Key:     model.ProcessKey{HostID: hostID, PID: n.PID, StartTime: n.StartTime, Incomplete: n.StartTime == 0},
 	}
 }
 

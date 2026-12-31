@@ -59,12 +59,13 @@ type AgentInfo struct {
 
 // ProcNode 进程树上的一个节点（用于攻击链溯源展示）。
 type ProcNode struct {
-	PID     int    `json:"pid"`
-	PPID    int    `json:"ppid,omitempty"`
-	Comm    string `json:"comm"`
-	Cmdline string `json:"cmdline,omitempty"`
-	Exe     string `json:"exe,omitempty"`
-	UID     int    `json:"uid"`
+	PID       int    `json:"pid"`
+	PPID      int    `json:"ppid,omitempty"`
+	Comm      string `json:"comm"`
+	Cmdline   string `json:"cmdline,omitempty"`
+	Exe       string `json:"exe,omitempty"`
+	UID       int    `json:"uid"`
+	StartTime uint64 `json:"start_time,omitempty"` // /proc/<pid>/stat 第 22 字段；0 表示未能确认身份
 }
 
 // BehaviorEvent 行为监控事件：由进程树父子链规则、新进程差分规则、文件/网络/服务自身行为规则产生，

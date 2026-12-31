@@ -318,3 +318,30 @@ func TestShutdownRetriesFinalFlushAfterFailure(t *testing.T) {
 		t.Fatal("重试成功后脏标记应清除")
 	}
 }
+
+func TestIncidentSanitizePreservesIdentityFields(t *testing.T) {
+	_, astore, _ := newTestServer(t, "")
+	now := time.Now().Truncate(time.Second)
+	node := sampleIncident("inc-identity", model.StateOpen, now)
+	node.CorrelationConfidence = strings.Repeat("x", 100)
+	node.Files = []model.FileEvent{{EventID: "f-1", Time: now, Path: "/etc/cron.d/x", Operation: "create", Dev: 2053, Inode: 1234, Source: "auditd"}}
+	node.Chain = []model.ProcNode{{PID: 100, Comm: "nginx", StartTime: 111}, {PID: 101, Comm: "sh", StartTime: 222}}
+	rep := model.IncidentReport{AgentID: "web-01", SentAt: now, Nodes: []model.IntrusionNode{node}}
+	accepted, err := astore.ApplyIncidents(&rep)
+	if err != nil || accepted != 1 {
+		t.Fatalf("带身份字段的上报应被接受: accepted=%d err=%v", accepted, err)
+	}
+	got, ok := astore.GetIncident("web-01", "inc-identity")
+	if !ok {
+		t.Fatal("应能查询到上报节点")
+	}
+	if len(got.CorrelationConfidence) > 32 {
+		t.Fatalf("关联置信度应被截断: %d", len(got.CorrelationConfidence))
+	}
+	if len(got.Files) != 1 || got.Files[0].Dev != 2053 || got.Files[0].Inode != 1234 {
+		t.Fatalf("文件 dev/inode 身份应保留: %+v", got.Files)
+	}
+	if len(got.Chain) != 2 || got.Chain[1].StartTime != 222 {
+		t.Fatalf("进程链 StartTime 应保留: %+v", got.Chain)
+	}
+}

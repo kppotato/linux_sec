@@ -167,6 +167,7 @@ func sanitizeIncident(n *model.IntrusionNode) {
 	}
 	n.IncidentID = truncateBytes(n.IncidentID, incidentMaxShortBytes)
 	n.CorrelationKey = truncateBytes(n.CorrelationKey, incidentMaxShortBytes)
+	n.CorrelationConfidence = truncateBytes(n.CorrelationConfidence, 32)
 	n.Fingerprint = truncateBytes(n.Fingerprint, incidentMaxShortBytes)
 	n.AgentID = truncateBytes(n.AgentID, incidentMaxShortBytes)
 	n.Hostname = truncateBytes(n.Hostname, incidentMaxShortBytes)

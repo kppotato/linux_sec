@@ -23,6 +23,14 @@ import (
 // SYSCALL / EXECVE / PATH / CWD / SOCKADDR 记录还原为统一的 ExecEvent / FileEvent / NetEvent。
 // 纯 Go 标准库实现，不依赖 auditd 工具；无 auditd 时由上层自动降级。
 
+// auditPathInfo 保存 audit PATH 记录的路径与文件身份（dev/inode）。
+// dev/inode 用于区分"同一路径被删除后重建"的不同文件，缺失时为 0，不视为已确认身份。
+type auditPathInfo struct {
+	name  string
+	dev   uint64
+	inode uint64
+}
+
 // auditEntry 一条 audit 事件（同一 msg=audit(ts:seq) 的多条记录合并）。
 type auditEntry struct {
 	ts          time.Time
@@ -30,7 +38,7 @@ type auditEntry struct {
 	order       int
 	typ         string
 	fields      map[string]string
-	paths       []string
+	paths       []auditPathInfo
 	saddr       string
 	args        []string
 	argc        int
@@ -321,7 +329,7 @@ func parseAuditEntries(content string) []*auditEntry {
 			}
 		case "PATH":
 			fields := parseAuditKV(rest)
-			e.paths = append(e.paths, decodeAuditValue(fields["name"]))
+			e.paths = append(e.paths, parseAuditPath(fields))
 		case "CWD":
 			fields := parseAuditKV(rest)
 			e.cwd = decodeAuditValue(fields["cwd"])
@@ -421,7 +429,7 @@ func parseAuditEntriesIncremental(content string, offsets []int64, pending map[s
 			}
 		case "PATH":
 			fields := parseAuditKV(rest)
-			e.paths = append(e.paths, decodeAuditValue(fields["name"]))
+			e.paths = append(e.paths, parseAuditPath(fields))
 		case "CWD":
 			fields := parseAuditKV(rest)
 			e.cwd = decodeAuditValue(fields["cwd"])
@@ -543,6 +551,30 @@ func parseAuditMsg(line string) (ts time.Time, seq, rest string, ok bool) {
 }
 
 // parseAuditKV 解析 audit 的 key=value 字段（值可带双引号、可含空格）。
+// parseAuditPath 从 PATH 记录中提取路径与 dev/inode 文件身份。
+func parseAuditPath(fields map[string]string) auditPathInfo {
+	inode, _ := strconv.ParseUint(fields["inode"], 10, 64)
+	return auditPathInfo{
+		name:  decodeAuditValue(fields["name"]),
+		dev:   parseAuditDev(fields["dev"]),
+		inode: inode,
+	}
+}
+
+// parseAuditDev 解析 audit 的 dev=major:minor（十六进制）形式，作为稳定的设备身份。
+func parseAuditDev(raw string) uint64 {
+	parts := strings.Split(raw, ":")
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return 0
+	}
+	hi, err1 := strconv.ParseUint(parts[0], 16, 32)
+	lo, err2 := strconv.ParseUint(parts[1], 16, 32)
+	if err1 != nil || err2 != nil {
+		return 0
+	}
+	return hi<<32 | lo
+}
+
 func parseAuditKV(s string) map[string]string {
 	out := map[string]string{}
 	i := 0
@@ -677,7 +709,7 @@ func (e *auditEntry) toOpenEvent(sys string) (model.FileEvent, bool) {
 	if len(e.paths) == 0 {
 		return model.FileEvent{}, false
 	}
-	path := e.paths[0]
+	meta := e.paths[0]
 	switch sys {
 	case "open", "openat":
 		flags := int64(0)
@@ -696,11 +728,11 @@ func (e *auditEntry) toOpenEvent(sys string) (model.FileEvent, bool) {
 		if flags&64 != 0 {
 			op = "create"
 		}
-		return e.fileEvent(path, "", op, sys), true
+		return e.fileEvent(meta, "", op, sys), true
 	case "openat2":
 		// openat2 的打开标志在 struct open_how 指针里，audit 不直接给出；
 		// 无法确定是否写入时标记为 unknown，交由规则层忽略（不产生高危告警）。
-		return e.fileEvent(path, "", "unknown", sys), true
+		return e.fileEvent(meta, "", "unknown", sys), true
 	}
 	return model.FileEvent{}, false
 }
@@ -713,21 +745,19 @@ func (e *auditEntry) toFileEvent(sys, op string) (model.FileEvent, bool) {
 }
 
 func (e *auditEntry) toRenameEvent(sys string) (model.FileEvent, bool) {
-	if len(e.paths) == 0 {
+	if len(e.paths) < 2 {
 		return model.FileEvent{}, false
 	}
-	oldPath := e.paths[0]
-	newPath := ""
-	if len(e.paths) > 1 {
-		newPath = e.paths[1]
-	}
-	if newPath == "" {
+	oldMeta := e.paths[0]
+	newMeta := e.paths[1]
+	if newMeta.name == "" {
 		return model.FileEvent{}, false
 	}
-	return e.fileEvent(newPath, oldPath, "rename", sys), true
+	return e.fileEvent(newMeta, oldMeta.name, "rename", sys), true
 }
 
-func (e *auditEntry) fileEvent(path, oldPath, op, sys string) model.FileEvent {
+func (e *auditEntry) fileEvent(meta auditPathInfo, oldPath, op, sys string) model.FileEvent {
+	path := meta.name
 	if path != "" && !strings.HasPrefix(path, "/") && e.cwd != "" {
 		path = strings.TrimRight(e.cwd, "/") + "/" + path
 	}
@@ -745,6 +775,8 @@ func (e *auditEntry) fileEvent(path, oldPath, op, sys string) model.FileEvent {
 		Operation:    op,
 		Success:      e.success,
 		OldPath:      oldPath,
+		Dev:          meta.dev,
+		Inode:        meta.inode,
 		Source:       "auditd",
 		Completeness: e.completeness(),
 	}
